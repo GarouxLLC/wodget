@@ -1003,3 +1003,1042 @@ fn real_chromium_ssr_and_hydrated_computed_styles_parity_and_live_announcer_hydr
     // After disposal, clicking the button must NOT advance to "Saved item 3"
     assert_ne!(gate_check["liveAfterDispose"], "Saved item 3");
 }
+
+fn serve_csr_wasm_bundle(
+    bundle: &wodget::wasm::WasmBundle,
+    prefix: &str,
+) -> BTreeMap<String, (String, Vec<u8>)> {
+    let mut routes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+    let rt_dir = stage_runtime_dir();
+    let actor_wasm = fs::read(rt_dir.join("actor_wasm_runtime.wasm")).unwrap();
+    let broker_wasm = fs::read(rt_dir.join("fetch_broker_wasm.wasm")).unwrap();
+
+    let index_html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>P0-1 CSR {prefix}</title>
+<link rel="stylesheet" href="/{prefix}/app.css">
+</head><body>
+<div id="app"></div>
+<script type="module">
+  import {{ mount }} from '/{prefix}/dom-shell.mjs';
+  globalThis.__P0_1_MOUNT__ = (async () => {{
+    const handle = await mount(document.getElementById('app'), {{
+      config: '/{prefix}/manifest.json',
+      disableAmbientFetch: true,
+    }});
+    globalThis.__P0_1_HANDLE__ = handle;
+    return handle;
+  }})();
+</script>
+</body></html>"#
+    );
+    routes.insert(
+        format!("/{prefix}/"),
+        ("text/html; charset=utf-8".into(), index_html.into_bytes()),
+    );
+    routes.insert(
+        format!("/{prefix}/app.css"),
+        (
+            "text/css; charset=utf-8".into(),
+            bundle.app_css.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        format!("/{prefix}/dom-shell.mjs"),
+        (
+            "application/javascript; charset=utf-8".into(),
+            bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        format!("/{prefix}/manifest.json"),
+        (
+            "application/json".into(),
+            bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        format!("/{prefix}/actor_wasm_runtime.wasm"),
+        ("application/wasm".into(), actor_wasm),
+    );
+    routes.insert(
+        format!("/{prefix}/fetch_broker_wasm.wasm"),
+        ("application/wasm".into(), broker_wasm),
+    );
+    if let Some(wir) = &bundle.app_wir {
+        routes.insert(
+            format!("/{prefix}/app.wir"),
+            ("application/octet-stream".into(), wir.clone()),
+        );
+    }
+    for (name, bytes) in &bundle.binary_files {
+        let ct = if name.ends_with(".wasm") {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        };
+        routes.insert(format!("/{prefix}/{name}"), (ct.to_owned(), bytes.clone()));
+    }
+    routes
+}
+
+#[test]
+#[ignore = "requires real Chromium; run explicitly"]
+fn p0_1_fresh_csr_wasm_renders_actor_roots_across_all_modes_and_mutations() {
+    // 1. Minimal single-actor app without slots using NONE of the new CSS/a11y features:
+    //    covers top-level element + top-level text node, nested elements, click handler,
+    //    conditional {#if} insert/remove, and keyed-list {#each} insert/delete/reorder.
+    const MINIMAL_SINGLE_APP: &str = r#"
+app "MinimalSingleCsr" {
+  layout workspace;
+
+  actor counter {
+    state count: number = 0;
+    state show_banner: bool = true;
+    state items: list<text> = ["alpha", "beta"];
+
+    action inc() {
+      set count = count + 1;
+    }
+    action toggle_banner() {
+      set show_banner = !show_banner;
+    }
+    action add_item() {
+      set items = append(items, "gamma");
+    }
+    action reorder_items() {
+      set items = ["gamma", "alpha"];
+    }
+
+    view {
+      top-level-text:
+      <section class="counter-box">
+        <h1 class="title">Minimal Counter</h1>
+        <p class="count-val">{count}</p>
+        <button class="inc-btn" type="button" on:click={inc()}>Inc</button>
+        <button class="toggle-btn" type="button" on:click={toggle_banner()}>Toggle</button>
+        <button class="add-btn" type="button" on:click={add_item()}>Add</button>
+        <button class="reorder-btn" type="button" on:click={reorder_items()}>Reorder</button>
+        {#if show_banner}
+          <p class="cond-banner">Visible banner</p>
+        {/if}
+        <ul class="item-list">
+          {#each items as item key item}
+            <li class="item-row">{item}</li>
+          {/each}
+        </ul>
+      </section>
+    }
+  }
+}
+"#;
+    let single_policy = WodgetPolicy::from_json(
+        r#"{
+          "schema_version": 3,
+          "data": {},
+          "capabilities": {},
+          "operations": {},
+          "providers": {},
+          "actors": { "counter": { "reads": [], "uses": [] } }
+        }"#,
+    )
+    .expect("single policy");
+
+    // 2. Multiple actors without slots (no scoped CSS, no live regions).
+    const MULTI_NO_SLOTS_APP: &str = r#"
+app "MultiNoSlotsCsr" {
+  layout workspace;
+
+  actor first {
+    state a: number = 1;
+    action bump() { set a = a + 1; }
+    view {
+      <div class="first-box">
+        <span class="first-val">{a}</span>
+        <button class="first-btn" type="button" on:click={bump()}>BumpA</button>
+      </div>
+    }
+  }
+
+  actor second {
+    state b: number = 10;
+    action bump() { set b = b + 5; }
+    view {
+      <div class="second-box">
+        <span class="second-val">{b}</span>
+        <button class="second-btn" type="button" on:click={bump()}>BumpB</button>
+      </div>
+    }
+  }
+}
+"#;
+    let multi_policy = WodgetPolicy::from_json(
+        r#"{
+          "schema_version": 3,
+          "data": {},
+          "capabilities": {},
+          "operations": {},
+          "providers": {},
+          "actors": {
+            "first": { "reads": [], "uses": [] },
+            "second": { "reads": [], "uses": [] }
+          }
+        }"#,
+    )
+    .expect("multi policy");
+
+    // 3. Named actor surfaces + multi-surface single actor (with scoped CSS + isolated_style + live region).
+    const MULTI_SURFACE_APP: &str = r#"
+app "NamedAndMultiSurfaceCsr" {
+  layout workspace {
+    <div class="shell">
+      <header><actor-slot name="header_slot" /></header>
+      <main><actor-slot name="body_slot" /></main>
+      <aside><actor-slot name="side_slot" /></aside>
+    </div>
+  }
+
+  actor main_actor isolated_style {
+    state clicks: number = 0;
+    state live_msg: text = "";
+
+    scoped style {
+      .hdr-title { color: rgb(15, 95, 84); }
+    }
+
+    action step() {
+      set clicks = clicks + 1;
+      set live_msg = "Step " + text(clicks);
+    }
+
+    view in header_slot {
+      <h1 class="hdr-title">Header {clicks}</h1>
+    }
+
+    view in body_slot {
+      <section class="body-sec">
+        <button class="step-btn" type="button" on:click={step()}>Step</button>
+        <div class="csr-live" aria-live="polite">{live_msg}</div>
+      </section>
+    }
+  }
+
+  actor side_actor {
+    state note: text = "Sidebar Ready";
+    view in side_slot {
+      <p class="side-note">{note}</p>
+    }
+  }
+}
+"#;
+    let surface_policy = WodgetPolicy::from_json(
+        r#"{
+          "schema_version": 3,
+          "data": {},
+          "capabilities": {},
+          "operations": {},
+          "providers": {},
+          "actors": {
+            "main_actor": { "reads": [], "uses": [] },
+            "side_actor": { "reads": [], "uses": [] }
+          }
+        }"#,
+    )
+    .expect("surface policy");
+
+    let mut all_routes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+    let b_single_min = compile_wasm(
+        MINIMAL_SINGLE_APP,
+        &single_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile minimal single minified per-actor");
+    all_routes.extend(serve_csr_wasm_bundle(&b_single_min, "single-min"));
+
+    let b_single_unmin = compile_wasm(
+        MINIMAL_SINGLE_APP,
+        &single_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile minimal single unminified per-actor");
+    all_routes.extend(serve_csr_wasm_bundle(&b_single_unmin, "single-unmin"));
+
+    let b_single_legacy = compile_wasm(
+        MINIMAL_SINGLE_APP,
+        &single_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: false,
+            minify_js: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile minimal single legacy shared-VM");
+    all_routes.extend(serve_csr_wasm_bundle(&b_single_legacy, "single-legacy"));
+
+    let b_multi = compile_wasm(
+        MULTI_NO_SLOTS_APP,
+        &multi_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile multi-actor no-slots");
+    all_routes.extend(serve_csr_wasm_bundle(&b_multi, "multi-noslots"));
+
+    let b_surfaces = compile_wasm(
+        MULTI_SURFACE_APP,
+        &surface_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile named/multi-surface");
+    all_routes.extend(serve_csr_wasm_bundle(&b_surfaces, "multi-surface"));
+
+    let server = StaticServer::start(all_routes);
+    let mut browser = BrowserSession::launch();
+
+    // Verify all 3 single-actor modes: minified per-actor, unminified per-actor, legacy shared-VM.
+    for prefix in ["single-min", "single-unmin", "single-legacy"] {
+        browser.navigate(&format!("{}/{prefix}/", server.base_url));
+        let res = browser
+            .cdp
+            .eval_promise(
+                r#"
+                (async () => {
+                  const handle = await globalThis.__P0_1_MOUNT__;
+                  const root = document.querySelector('[data-actor-root="counter"]');
+                  const initialChildCount = root ? root.childNodes.length : -1;
+                  const topText = root && root.firstChild && root.firstChild.nodeType === 3 ? root.firstChild.nodeValue.trim() : null;
+                  const title = document.querySelector('.title')?.textContent || null;
+                  const initialCount = document.querySelector('.count-val')?.textContent || null;
+                  const initialBanner = Boolean(document.querySelector('.cond-banner'));
+                  const initialItems = [...document.querySelectorAll('.item-row')].map(e => e.textContent);
+
+                  if (document.querySelector('.inc-btn')) document.querySelector('.inc-btn').click();
+                  const countAfterClick = document.querySelector('.count-val')?.textContent || null;
+
+                  if (document.querySelector('.toggle-btn')) document.querySelector('.toggle-btn').click();
+                  const bannerAfterRemove = Boolean(document.querySelector('.cond-banner'));
+                  if (document.querySelector('.toggle-btn')) document.querySelector('.toggle-btn').click();
+                  const bannerAfterReinsert = Boolean(document.querySelector('.cond-banner'));
+
+                  if (document.querySelector('.add-btn')) document.querySelector('.add-btn').click();
+                  const itemsAfterAdd = [...document.querySelectorAll('.item-row')].map(e => e.textContent);
+                  if (document.querySelector('.reorder-btn')) document.querySelector('.reorder-btn').click();
+                  const itemsAfterReorder = [...document.querySelectorAll('.item-row')].map(e => e.textContent);
+
+                  const st = handle.getStats();
+                  handle.unmount();
+                  return {
+                    initialChildCount,
+                    topText,
+                    title,
+                    initialCount,
+                    initialBanner,
+                    initialItems,
+                    countAfterClick,
+                    bannerAfterRemove,
+                    bannerAfterReinsert,
+                    itemsAfterAdd,
+                    itemsAfterReorder,
+                    blockedAttacks: st.blockedAttacks || 0,
+                    lastErrors: st.lastErrors || [],
+                  };
+                })()
+                "#,
+            )
+            .unwrap_or_else(|e| panic!("{prefix} eval failed: {e}"));
+
+        assert!(
+            res["initialChildCount"].as_i64().unwrap_or(0) >= 2,
+            "{prefix}: actor root must physically contain top-level text + section children: {res}"
+        );
+        assert_eq!(res["topText"], "top-level-text:", "{prefix}: {res}");
+        assert_eq!(res["title"], "Minimal Counter", "{prefix}: {res}");
+        assert_eq!(res["initialCount"], "0", "{prefix}: {res}");
+        assert_eq!(res["initialBanner"], true, "{prefix}: {res}");
+        assert_eq!(
+            res["initialItems"],
+            json!(["alpha", "beta"]),
+            "{prefix}: {res}"
+        );
+        assert_eq!(res["countAfterClick"], "1", "{prefix}: {res}");
+        assert_eq!(res["bannerAfterRemove"], false, "{prefix}: {res}");
+        assert_eq!(res["bannerAfterReinsert"], true, "{prefix}: {res}");
+        assert_eq!(
+            res["itemsAfterAdd"],
+            json!(["alpha", "beta", "gamma"]),
+            "{prefix}: {res}"
+        );
+        assert_eq!(
+            res["itemsAfterReorder"],
+            json!(["gamma", "alpha"]),
+            "{prefix}: {res}"
+        );
+        assert_eq!(res["blockedAttacks"], 0, "{prefix}: {res}");
+        assert_eq!(res["lastErrors"], json!([]), "{prefix}: {res}");
+    }
+
+    // Verify multiple actors without slots.
+    browser.navigate(&format!("{}/multi-noslots/", server.base_url));
+    let multi_res = browser
+        .cdp
+        .eval_promise(
+            r#"
+            (async () => {
+              const handle = await globalThis.__P0_1_MOUNT__;
+              const r1 = document.querySelector('[data-actor-root="first"]');
+              const r2 = document.querySelector('[data-actor-root="second"]');
+              const initA = document.querySelector('.first-val')?.textContent || null;
+              const initB = document.querySelector('.second-val')?.textContent || null;
+              document.querySelector('.first-btn')?.click();
+              document.querySelector('.second-btn')?.click();
+              const nextA = document.querySelector('.first-val')?.textContent || null;
+              const nextB = document.querySelector('.second-val')?.textContent || null;
+              const st = handle.getStats();
+              handle.unmount();
+              return {
+                r1Children: r1 ? r1.childNodes.length : -1,
+                r2Children: r2 ? r2.childNodes.length : -1,
+                initA, initB, nextA, nextB,
+                blockedAttacks: st.blockedAttacks || 0,
+                lastErrors: st.lastErrors || [],
+              };
+            })()
+            "#,
+        )
+        .expect("multi-noslots eval");
+    assert_eq!(multi_res["r1Children"], 1, "{multi_res}");
+    assert_eq!(multi_res["r2Children"], 1, "{multi_res}");
+    assert_eq!(multi_res["initA"], "1", "{multi_res}");
+    assert_eq!(multi_res["initB"], "10", "{multi_res}");
+    assert_eq!(multi_res["nextA"], "2", "{multi_res}");
+    assert_eq!(multi_res["nextB"], "15", "{multi_res}");
+    assert_eq!(multi_res["blockedAttacks"], 0, "{multi_res}");
+    assert_eq!(multi_res["lastErrors"], json!([]), "{multi_res}");
+
+    // Verify named surfaces + multi-surface single actor + scoped CSS + live region in fresh CSR.
+    browser.navigate(&format!("{}/multi-surface/", server.base_url));
+    let surf_res = browser
+        .cdp
+        .eval_promise(
+            r#"
+            (async () => {
+              const handle = await globalThis.__P0_1_MOUNT__;
+              const hdrSlot = document.querySelector('[data-wodget-slot="header_slot"]');
+              const bodySlot = document.querySelector('[data-wodget-slot="body_slot"]');
+              const sideSlot = document.querySelector('[data-wodget-slot="side_slot"]');
+              const initHdr = document.querySelector('.hdr-title')?.textContent || null;
+              const hdrColor = document.querySelector('.hdr-title') ? getComputedStyle(document.querySelector('.hdr-title')).color : null;
+              const sideNote = document.querySelector('.side-note')?.textContent || null;
+              document.querySelector('.step-btn')?.click();
+              const nextHdr = document.querySelector('.hdr-title')?.textContent || null;
+              const liveText = document.querySelector('.csr-live')?.textContent || null;
+              const st = handle.getStats();
+              handle.unmount();
+              return {
+                hdrChildren: hdrSlot ? hdrSlot.childNodes.length : -1,
+                bodyChildren: bodySlot ? bodySlot.childNodes.length : -1,
+                sideChildren: sideSlot ? sideSlot.childNodes.length : -1,
+                initHdr, hdrColor, sideNote, nextHdr, liveText,
+                blockedAttacks: st.blockedAttacks || 0,
+                lastErrors: st.lastErrors || [],
+              };
+            })()
+            "#,
+        )
+        .expect("multi-surface eval");
+    assert_eq!(surf_res["hdrChildren"], 1, "{surf_res}");
+    assert_eq!(surf_res["bodyChildren"], 1, "{surf_res}");
+    assert_eq!(surf_res["sideChildren"], 1, "{surf_res}");
+    assert_eq!(surf_res["initHdr"], "Header 0", "{surf_res}");
+    assert_eq!(surf_res["hdrColor"], "rgb(15, 95, 84)", "{surf_res}");
+    assert_eq!(surf_res["sideNote"], "Sidebar Ready", "{surf_res}");
+    assert_eq!(surf_res["nextHdr"], "Header 1", "{surf_res}");
+    assert_eq!(surf_res["liveText"], "Step 1", "{surf_res}");
+    assert_eq!(surf_res["blockedAttacks"], 0, "{surf_res}");
+    assert_eq!(surf_res["lastErrors"], json!([]), "{surf_res}");
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "zero console errors across CSR modes: {:?}",
+        browser.cdp.console_errors
+    );
+}
+
+struct LiveReplayTransport;
+impl SsrTransport for LiveReplayTransport {
+    fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+        if req.path.contains("/api/notices") || req.url.contains("/api/notices") {
+            SsrQueryOutcome::OkJson(
+                serde_json::json!({
+                    "status": "Replay ready: 3 items",
+                    "alert": "Priority: ready"
+                })
+                .to_string(),
+            )
+        } else {
+            SsrQueryOutcome::Error {
+                code: "unknown".into(),
+                message: format!("unknown path {}", req.path),
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium; run explicitly"]
+fn p0_1_ssr_hydration_gate_actually_defers_live_region_replay_and_sibling_order() {
+    // 3-actor SSR app:
+    // - `writer` runs an SSR query and writes `Notices.tail_items`, `Notices.head_items`,
+    //   `Notices.status`, `Notices.alert` so `liveStoreSnapshots` carries ordered store updates.
+    // - `announcer` reads `Notices` and renders explicit polite/assertive live regions plus
+    //   an implicit `[role="status"]` region with `{#each Notices.head_items}` BEFORE
+    //   `{#each Notices.tail_items}` BEFORE `<span class="live-tail">end</span>`.
+    // - `gatekeeper` hydrates last, allowing us to pause HydrationGate while `announcer`
+    //   executes real broker-validated WASM `applyFrameForActor` live-region mutations
+    //   (`OP_SET_TEXT` + multi-sibling `OP_INSERT_CHILD` with `beforeNode` referencing a
+    //   pending deferred sibling, plus pre-flush `OP_REMOVE_NODE` of that pending sibling!).
+    const DEFERRED_LIVE_APP: &str = r#"
+app "DeferredLiveReplay" {
+  layout workspace;
+
+  record NoticePayload {
+    status: text;
+    alert: text;
+  }
+
+  fn payload_status(p: option<NoticePayload>) -> text = match (p) {
+    Some(d) => d.status;
+    None => "";
+  };
+
+  fn payload_alert(p: option<NoticePayload>) -> text = match (p) {
+    Some(d) => d.alert;
+    None => "";
+  };
+
+  data Notices {
+    tail_items: list<text> = [];
+    head_items: list<text> = [];
+    status: text = "";
+    alert: text = "";
+  }
+
+  capability load_notices query(text) -> NoticePayload;
+  capability set_tail writes Notices.tail_items;
+  capability set_head writes Notices.head_items;
+  capability set_status writes Notices.status;
+  capability set_alert writes Notices.alert;
+
+  actor writer {
+    uses load_notices, set_tail, set_head, set_status, set_alert;
+    resource boot: NoticePayload = load_notices("init");
+    state published: bool = false;
+
+    action sync_from_boot(status: text, alert: text) {
+      if (!published && status != "") {
+        set published = true;
+        invoke set_tail(["third"]);
+        invoke set_head(["first", "second"]);
+        invoke set_status(status);
+        invoke set_alert(alert);
+      }
+    }
+
+    action drop_tail() {
+      invoke set_tail([]);
+      invoke set_status("Tail dropped");
+    }
+
+    view {
+      <div class="writer-box" on:observe={sync_from_boot(payload_status(boot.data), payload_alert(boot.data))}>
+        <span class="writer-status">{if payload_status(boot.data) != "" then payload_status(boot.data) else "loading"}</span>
+        <button class="drop-tail-btn" type="button" on:click={drop_tail()}>DropTail</button>
+      </div>
+    }
+  }
+
+  actor announcer {
+    reads Notices;
+    state live_mode: text = "polite";
+    state local_drop: bool = false;
+
+    action drop_local() {
+      set local_drop = true;
+    }
+
+    view {
+      <section class="announcer-box">
+        <div class="live-polite" aria-live="polite">{Notices.status}</div>
+        <div class="live-assertive" aria-live="assertive">{Notices.alert}</div>
+        <div class="implicit-status" role="status">
+          {#each Notices.head_items as h key h}
+            <span class="live-item">{h}</span>
+          {/each}
+          {#if !local_drop}
+            {#each Notices.tail_items as t key t}
+              <span class="live-item">{t}</span>
+            {/each}
+          {/if}
+          <span class="live-tail">end</span>
+        </div>
+        <button class="local-drop-btn" type="button" on:click={drop_local()}>DropLocal</button>
+      </section>
+    }
+  }
+
+  actor gatekeeper {
+    state ok: text = "Gate Ready";
+    view {
+      <p class="gate-ok">{ok}</p>
+    }
+  }
+}
+"#;
+
+    let policy = WodgetPolicy::from_json(
+        r#"{
+          "schema_version": 3,
+          "data": {
+            "Notices": {
+              "fields": {
+                "tail_items": { "list": "text" },
+                "head_items": { "list": "text" },
+                "status": "text",
+                "alert": "text"
+              }
+            }
+          },
+          "capabilities": {
+            "set_tail": { "store": "Notices", "field": "tail_items" },
+            "set_head": { "store": "Notices", "field": "head_items" },
+            "set_status": { "store": "Notices", "field": "status" },
+            "set_alert": { "store": "Notices", "field": "alert" }
+          },
+          "records": {
+            "NoticePayload": { "status": "text", "alert": "text" }
+          },
+          "operations": {
+            "load_notices": {
+              "kind": "query",
+              "input": "text",
+              "output": { "record": "NoticePayload" },
+              "binding": "notices_api"
+            }
+          },
+          "providers": {
+            "notices_api": { "transport": "json", "path": "/api/notices" }
+          },
+          "actors": {
+            "writer": { "reads": [], "uses": ["load_notices", "set_tail", "set_head", "set_status", "set_alert"] },
+            "announcer": { "reads": ["Notices"], "uses": [] },
+            "gatekeeper": { "reads": [], "uses": [] }
+          }
+        }"#,
+    )
+    .expect("deferred live policy");
+
+    let mut bundle = compile_wasm(
+        DEFERRED_LIVE_APP,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile deferred live ssr bundle");
+
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach release runtimes");
+
+    let ssr_bundle = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
+    let mut actor_engine = InProcessActorEngine::new();
+    let mut broker_engine = InProcessBrokerEngine::new();
+    let mut ssr_out = Vec::new();
+    let ssr_req = SsrRequest {
+        path: "/".into(),
+        host: Some(SsrHostContext::default()),
+        ssr_deadline_ms: 2000,
+        ..SsrRequest::default()
+    };
+    stream_page(
+        &ssr_bundle,
+        &ssr_req,
+        &mut actor_engine,
+        &mut broker_engine,
+        Arc::new(LiveReplayTransport),
+        &mut ssr_out,
+    )
+    .expect("stream deferred live page");
+    let ssr_html = String::from_utf8(ssr_out).expect("utf8 ssr html");
+
+    let harness_html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>P0-1 Deferred Live Harness</title></head>
+<body>
+<template id="ssr-tpl">{ssr_html}</template>
+<div id="stage"></div>
+</body></html>"#
+    );
+
+    let mut routes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+    routes.insert(
+        "/".into(),
+        ("text/html; charset=utf-8".into(), harness_html.into_bytes()),
+    );
+    routes.insert(
+        "/dom-shell.mjs".into(),
+        (
+            "application/javascript; charset=utf-8".into(),
+            bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    routes.insert(
+        "/manifest.json".into(),
+        (
+            "application/json".into(),
+            bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    for (name, bytes) in &bundle.binary_files {
+        let ct = if name.ends_with(".wasm") {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        };
+        routes.insert(format!("/{name}"), (ct.to_owned(), bytes.clone()));
+    }
+    routes.insert(
+        "/api/notices".into(),
+        (
+            "application/json".into(),
+            serde_json::json!({
+                "status": "Replay ready: 3 items",
+                "alert": "Priority: ready"
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/", server.base_url));
+
+    let result = browser
+        .cdp
+        .eval_promise(
+            r#"
+            (async () => {
+              const sleep = ms => new Promise(r => setTimeout(r, ms));
+              const { mount } = await import('/dom-shell.mjs');
+              const stage = document.getElementById('stage');
+              const tpl = document.getElementById('ssr-tpl');
+              const cloneSsr = () => {
+                stage.innerHTML = '';
+                const frag = tpl.content.cloneNode(true);
+                stage.appendChild(frag);
+                return stage.querySelector('[data-wodget-ssr="true"]');
+              };
+
+              // ---- Subtest 1: REAL pending live-region mutations (OP_SET_TEXT + multi-frame
+              // OP_INSERT_CHILD where Frame 2's beforeNode references Frame 1's PENDING sibling!)
+              // while HydrationGate is blocked during fallback + snapshot sync ----
+              const tamperSlot = (root, slotName) => {
+                for (const tplEl of stage.querySelectorAll(`template[data-wodget-swap="${slotName}"]`)) {
+                  tplEl.remove();
+                }
+                const slotEl = root.querySelector(`[data-wodget-slot="${slotName}"]`);
+                if (slotEl) {
+                  const bogus = document.createElement('span');
+                  bogus.textContent = 'tampered';
+                  slotEl.prepend(bogus);
+                }
+              };
+              const root1 = cloneSsr();
+              // Trigger fallback on a1 (announcer) AND a2 (gatekeeper):
+              // Instantiations: 1=writer, 2=announcer, 3=gatekeeper, 4=announcer fallback (runs
+              // 4 single-snapshot frames into connected live regions while HydrationGate is blocked!),
+              // 5=gatekeeper fallback (pauses right after a1's deferred ops are queued, BEFORE Live!).
+              tamperSlot(root1, 'a1');
+              tamperSlot(root1, 'a2');
+
+              let actorMounts = 0;
+              let gatePaused = false;
+              let releaseGate = null;
+              const gatePromise = new Promise(r => { releaseGate = r; });
+              const origInst = WebAssembly.instantiate;
+              let blockedSnap = null;
+              WebAssembly.instantiate = async function(modOrBytes, imports) {
+                const res = await origInst.call(WebAssembly, modOrBytes, imports);
+                const inst = res.instance || res;
+                if (inst.exports && typeof inst.exports.actor_mount === 'function') {
+                  actorMounts += 1;
+                  if (actorMounts === 4) {
+                    const wrapped = Object.create(inst.exports);
+                    wrapped.actor_deliver_store_update_batch = undefined;
+                    return res.instance ? { module: res.module, instance: { exports: wrapped } } : { exports: wrapped };
+                  }
+                  if (actorMounts === 5) {
+                    // At this point a1 fallback mount + ALL 4 snapshot frames (tail_items, head_items, status, alert)
+                    // have ALREADY executed applyFrameForActor while HydrationGate is STILL blocked!
+                    gatePaused = true;
+                    blockedSnap = {
+                      polite: (root1.querySelector('.live-polite')?.textContent || '').trim(),
+                      assertive: (root1.querySelector('.live-assertive')?.textContent || '').trim(),
+                      items: [...root1.querySelectorAll('.implicit-status > *')].map(e => e.textContent),
+                      gateOk: (root1.querySelector('.gate-ok')?.textContent || '').trim(),
+                    };
+                    await gatePromise;
+                  }
+                }
+                return res;
+              };
+              let subtest1 = null;
+              try {
+                const mountProm = mount(root1, { config: '/manifest.json' });
+                for (let i = 0; i < 150 && !gatePaused; i++) await sleep(20);
+                releaseGate();
+                const handle1 = await mountProm;
+                const liveSnap = {
+                  polite: (root1.querySelector('.live-polite')?.textContent || '').trim(),
+                  assertive: (root1.querySelector('.live-assertive')?.textContent || '').trim(),
+                  items: [...root1.querySelectorAll('.implicit-status > *')].map(e => e.textContent),
+                };
+                // Post-Live mutation: click DropLocal to remove the previously-deferred `third`
+                // child via OP_REMOVE_NODE, verifying nodeParent/nodeChildren bookkeeping matches DOM!
+                root1.querySelector('.local-drop-btn').click();
+                const afterDropItems = [...root1.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+                const st1 = handle1.getStats();
+                handle1.unmount();
+                subtest1 = {
+                  gatePaused,
+                  blockedSnap,
+                  liveSnap,
+                  afterDropItems,
+                  fallback: Boolean(st1.hydrationFallback),
+                  blockedAttacks: st1.blockedAttacks || 0,
+                  unexpectedErrors: (st1.lastErrors || []).filter(e => e.code !== 'hydration_fallback'),
+                };
+              } finally {
+                WebAssembly.instantiate = origInst;
+              }
+
+              // ---- Subtest 2: Clean SSR with confirmReplay (accepted & rejected) + disposal ----
+              const rootReject = cloneSsr();
+              let rejectThrew = false;
+              let rejectPoliteInside = null;
+              let rejectItemsInside = null;
+              try {
+                await mount(rootReject, {
+                  config: '/manifest.json',
+                  confirmReplay: () => {
+                    rejectPoliteInside = (rootReject.querySelector('.live-polite')?.textContent || '').trim();
+                    rejectItemsInside = [...rootReject.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+                    return false;
+                  },
+                });
+              } catch (e) {
+                rejectThrew = true;
+              }
+
+              const rootAccept = cloneSsr();
+              let confirmCalls = 0;
+              const handleAccept = await mount(rootAccept, {
+                config: '/manifest.json',
+                confirmReplay: () => {
+                  confirmCalls += 1;
+                  return true;
+                },
+              });
+              const acceptPolite = (rootAccept.querySelector('.live-polite')?.textContent || '').trim();
+              const acceptItems = [...rootAccept.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+              // Trigger live store relay after confirmation!
+              rootAccept.querySelector('.drop-tail-btn').click();
+              await sleep(60);
+              const acceptAfterDropPolite = (rootAccept.querySelector('.live-polite')?.textContent || '').trim();
+              const acceptAfterDropItems = [...rootAccept.querySelectorAll('.implicit-status > *')].map(e => e.textContent);
+              const stAccept = handleAccept.getStats();
+              handleAccept.unmount();
+
+              // ---- Subtest 3: Disposal while pending deferred live-region updates are queued ----
+              const rootDispose = cloneSsr();
+              tamperSlot(rootDispose, 'a1');
+              tamperSlot(rootDispose, 'a2');
+              let dispMounts = 0;
+              let dispPaused = false;
+              let releaseDisp = null;
+              const dispGate = new Promise(r => { releaseDisp = r; });
+              WebAssembly.instantiate = async function(modOrBytes, imports) {
+                const res = await origInst.call(WebAssembly, modOrBytes, imports);
+                const inst = res.instance || res;
+                if (inst.exports && typeof inst.exports.actor_mount === 'function') {
+                  dispMounts += 1;
+                  if (dispMounts === 5) {
+                    dispPaused = true;
+                    await dispGate;
+                    throw new Error('ABORT_BEFORE_LIVE');
+                  }
+                }
+                return res;
+              };
+              let disposeThrew = false;
+              let disposeSnapAfter = null;
+              try {
+                const p = mount(rootDispose, { config: '/manifest.json' });
+                for (let i = 0; i < 150 && !dispPaused; i++) await sleep(20);
+                releaseDisp();
+                try { await p; } catch { disposeThrew = true; }
+                await sleep(50);
+                disposeSnapAfter = {
+                  polite: (rootDispose.querySelector('.live-polite')?.textContent || '').trim(),
+                  assertive: (rootDispose.querySelector('.live-assertive')?.textContent || '').trim(),
+                  items: [...rootDispose.querySelectorAll('.implicit-status > *')].map(e => e.textContent),
+                };
+              } finally {
+                WebAssembly.instantiate = origInst;
+              }
+
+              return {
+                subtest1,
+                subtest2: {
+                  rejectThrew,
+                  rejectPoliteInside,
+                  rejectItemsInside,
+                  confirmCalls,
+                  acceptPolite,
+                  acceptItems,
+                  acceptAfterDropPolite,
+                  acceptAfterDropItems,
+                  hydrated: Boolean(stAccept.hydrated),
+                  blockedAttacks: stAccept.blockedAttacks || 0,
+                  lastErrors: stAccept.lastErrors || [],
+                },
+                subtest3: {
+                  dispPaused,
+                  disposeThrew,
+                  disposeSnapAfter,
+                },
+              };
+            })()
+            "#,
+        )
+        .expect("run P0-1 SSR live-region deferral suite");
+
+    // Subtest 1: REAL pending OP_SET_TEXT + multi-frame OP_INSERT_CHILD (including beforeNode
+    // referencing a pending sibling!) were genuinely held back while HydrationGate was blocked,
+    // then flushed in exact deterministic order once Live, with clean post-Live OP_REMOVE_NODE!
+    assert_eq!(result["subtest1"]["gatePaused"], true, "{result}");
+    assert_eq!(result["subtest1"]["fallback"], true, "{result}");
+    assert_eq!(
+        result["subtest1"]["blockedSnap"]["polite"], "",
+        "pending OP_SET_TEXT on polite live region MUST NOT commit while HydrationGate is blocked: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["blockedSnap"]["assertive"], "",
+        "pending OP_SET_TEXT on assertive live region MUST NOT commit while HydrationGate is blocked: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["blockedSnap"]["items"],
+        json!(["end"]),
+        "pending OP_INSERT_CHILD into implicit role=status MUST NOT commit while HydrationGate is blocked: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["liveSnap"]["polite"], "Replay ready: 3 items",
+        "deferred polite OP_SET_TEXT must flush on Live: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["liveSnap"]["assertive"], "Priority: ready",
+        "deferred assertive OP_SET_TEXT must flush on Live: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["liveSnap"]["items"],
+        json!(["first", "second", "third", "end"]),
+        "deferred multi-sibling OP_INSERT_CHILD with pending beforeNode must preserve exact sibling order on flush: {result}"
+    );
+    assert_eq!(
+        result["subtest1"]["afterDropItems"],
+        json!(["first", "second", "end"]),
+        "post-Live removal of previously-deferred sibling must agree with nodeParent/nodeChildren: {result}"
+    );
+    assert_eq!(result["subtest1"]["blockedAttacks"], 0, "{result}");
+    assert_eq!(
+        result["subtest1"]["unexpectedErrors"],
+        json!([]),
+        "{result}"
+    );
+
+    // Subtest 2: Clean SSR strict confirmReplay (reject & accept) + live store relay after Live.
+    assert_eq!(result["subtest2"]["rejectThrew"], true, "{result}");
+    assert_eq!(result["subtest2"]["confirmCalls"], 1, "{result}");
+    assert_eq!(result["subtest2"]["hydrated"], true, "{result}");
+    assert_eq!(
+        result["subtest2"]["acceptPolite"], "Replay ready: 3 items",
+        "{result}"
+    );
+    assert_eq!(
+        result["subtest2"]["acceptItems"],
+        json!(["first", "second", "third", "end"]),
+        "{result}"
+    );
+    assert_eq!(
+        result["subtest2"]["acceptAfterDropPolite"], "Tail dropped",
+        "{result}"
+    );
+    assert_eq!(
+        result["subtest2"]["acceptAfterDropItems"],
+        json!(["first", "second", "end"]),
+        "{result}"
+    );
+    assert_eq!(result["subtest2"]["blockedAttacks"], 0, "{result}");
+    assert_eq!(result["subtest2"]["lastErrors"], json!([]), "{result}");
+
+    // Subtest 3: Failed/disposed hydration with pending deferred live-region updates never flushes!
+    assert_eq!(result["subtest3"]["dispPaused"], true, "{result}");
+    assert_eq!(result["subtest3"]["disposeThrew"], true, "{result}");
+    assert_eq!(
+        result["subtest3"]["disposeSnapAfter"]["polite"], "",
+        "{result}"
+    );
+    assert_eq!(
+        result["subtest3"]["disposeSnapAfter"]["assertive"], "",
+        "{result}"
+    );
+    assert_eq!(
+        result["subtest3"]["disposeSnapAfter"]["items"],
+        json!([]),
+        "disposed mount with pending deferred live inserts must clear root and never flush them: {result}"
+    );
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "zero browser console errors: {:?}",
+        browser.cdp.console_errors
+    );
+}

@@ -2345,6 +2345,8 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   const deferredHostViewSyncs = [];
   const deferredImgNotifies = [];
   const pendingDomActivations = [];
+  const pendingDeferredInserts = new Map();
+  let nextDeferredInsertToken = 1;
   const pendingStrictEvents = [];
   let pendingStrictBytes = 0;
   let pendingStrictOverflowReason = null;
@@ -3418,6 +3420,22 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     }
   }
 
+  function pendingInsertKey(actorIdx, cid) {
+    return `${actorIdx === null ? -1 : actorIdx}:${cid}`;
+  }
+
+  function isPendingInsertInto(actorIdx, cid, pid) {
+    const rec = pendingDeferredInserts.get(pendingInsertKey(actorIdx, cid));
+    return Boolean(rec && rec.pid === pid);
+  }
+
+  function clearPendingDeferredInsertsForActor(actorIdx) {
+    if (pendingDeferredInserts.size === 0) return;
+    for (const [k, rec] of pendingDeferredInserts.entries()) {
+      if (rec.actorIdx === actorIdx) pendingDeferredInserts.delete(k);
+    }
+  }
+
   function discardStrictHydrationHold() {
     strictHydrationHold = false;
     hydrationGateHold = false;
@@ -3425,6 +3443,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
     deferredHostViewSyncs.length = 0;
     deferredImgNotifies.length = 0;
     pendingDomActivations.length = 0;
+    pendingDeferredInserts.clear();
     pendingStrictEvents.length = 0;
     pendingStrictBytes = 0;
     pendingStrictOverflowReason = null;
@@ -4177,6 +4196,14 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       return canMutateActorNode(el, expectedActor);
     }
     return true;
+  }
+
+  function canInsertIntoParent(p, expectedActor = null) {
+    if (!p) return false;
+    if (p._isActorRoot) {
+      return Boolean((!rootEl.isConnected || p.isConnected) && canMutateActorNode(p, expectedActor));
+    }
+    return canMutatePatchNode(p, expectedActor);
   }
 
   function findActorElementById(actorIdx, id) {
@@ -5167,8 +5194,8 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor SetText denied');
           } else {
-            const isLiveRegion = isLiveRegionEl(n.parentElement);
-            if (isLiveRegion && (strictHydrationHold || isHydrationGateBlocked())) {
+            const gateBlocked = strictHydrationHold || isHydrationGateBlocked();
+            if (gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)) {
               const applyLiveText = () => {
                 if (!stats.disposed && nodes.get(id) === n && canMutatePatchNode(n, expectedActorIdx)) {
                   n.nodeValue = t;
@@ -5207,7 +5234,7 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
             el.multiple = (v === '' || v === 'true' || v === 'multiple');
             if (el.multiple) el.setAttribute('multiple', '');
             else el.removeAttribute('multiple');
-          } else if ((k === 'aria-live' || k === 'role') && el.isConnected && (strictHydrationHold || isHydrationGateBlocked())) {
+          } else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && el.isConnected) {
             const applyLiveAttr = () => {
               if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
                 el.setAttribute(k, v);
@@ -5298,68 +5325,72 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         const pid = r.u32(), cid = r.u32(), b = r.u32();
         const p = nodes.get(pid), c = nodes.get(cid);
         if (p && c) {
+          const gateBlocked = strictHydrationHold || isHydrationGateBlocked();
           const pActor = nodeActorIdx(p);
           const cActor = nodeActorIdx(c);
           const beforeNode = b ? (nodes.get(b) || null) : null;
           const bActor = beforeNode ? nodeActorIdx(beforeNode) : -1;
+          const beforeInParent = !beforeNode
+            || beforeNode.parentNode === p
+            || (gateBlocked && pendingDeferredInserts.size > 0 && isPendingInsertInto(expectedActorIdx, b, pid));
           const isPureFreshChild = !c._isActorRoot && c.parentNode === null && c._pureActor !== undefined;
           let crossActor = false;
           let skipStamp = false;
           if (c._isActorRoot) {
             crossActor = true;
-          } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
+          } else if (!canInsertIntoParent(p, expectedActorIdx)) {
             crossActor = true;
-          } else if (p.isConnected && !canMutateActorNode(p, expectedActorIdx)) {
+          } else if (expectedActorIdx !== null && (pActor !== expectedActorIdx || cActor !== expectedActorIdx || (beforeNode && bActor !== expectedActorIdx))) {
             crossActor = true;
           } else if (pActor >= 0) {
             if (isPureFreshChild && c._pureActor === pActor) {
               skipStamp = true;
-              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              if (beforeNode && (bActor !== pActor || !beforeInParent)) {
                 crossActor = true;
               }
             } else if (isPureFreshChild && c._pureActor === -2) {
-              if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+              if (beforeNode && (bActor !== pActor || !beforeInParent)) {
                 crossActor = true;
               }
             } else if ((cActor >= 0 && cActor !== pActor) || subtreeHasForeignActor(c, pActor)) {
               crossActor = true;
-            } else if (beforeNode && (bActor !== pActor || beforeNode.parentNode !== p)) {
+            } else if (beforeNode && (bActor !== pActor || !beforeInParent)) {
               crossActor = true;
             }
           } else if (isPureFreshChild && c._pureActor === -2) {
-            if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
+            if (beforeNode && (bActor >= 0 || !beforeInParent)) {
               crossActor = true;
             }
           } else if (cActor >= 0 || subtreeHasAnyActor(c)) {
             crossActor = true;
-          } else if (beforeNode && (bActor >= 0 || beforeNode.parentNode !== p)) {
+          } else if (beforeNode && (bActor >= 0 || !beforeInParent)) {
             crossActor = true;
           }
           if (crossActor) {
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor InsertChild denied');
           } else {
-            const prevPid = nodeParent.get(cid);
-            if (prevPid !== undefined && prevPid !== pid) {
-              const prevSiblings = nodeChildren.get(prevPid);
-              if (prevSiblings) {
-                prevSiblings.delete(cid);
-                if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+            const insertIntoLive = gateBlocked && p.isConnected && isLiveRegionEl(p);
+            if (!insertIntoLive) {
+              if (pendingDeferredInserts.size > 0) {
+                pendingDeferredInserts.delete(pendingInsertKey(expectedActorIdx, cid));
               }
-            }
-            nodeParent.set(cid, pid);
-            let childSet = nodeChildren.get(pid);
-            if (!childSet) {
-              childSet = new Set();
-              nodeChildren.set(pid, childSet);
-            }
-            childSet.add(cid);
-            const insertIntoLive = p.isConnected && isLiveRegionEl(p) && (strictHydrationHold || isHydrationGateBlocked());
-            const commitInsert = () => {
-              if (stats.disposed || nodes.get(pid) !== p || nodes.get(cid) !== c || nodeParent.get(cid) !== pid) return;
-              if (!canMutatePatchNode(p, expectedActorIdx)) return;
-              const curBefore = beforeNode && beforeNode.parentNode === p ? beforeNode : null;
-              p.insertBefore(c, curBefore);
+              const prevPid = nodeParent.get(cid);
+              if (prevPid !== undefined && prevPid !== pid) {
+                const prevSiblings = nodeChildren.get(prevPid);
+                if (prevSiblings) {
+                  prevSiblings.delete(cid);
+                  if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+                }
+              }
+              nodeParent.set(cid, pid);
+              let childSet = nodeChildren.get(pid);
+              if (!childSet) {
+                childSet = new Set();
+                nodeChildren.set(pid, childSet);
+              }
+              childSet.add(cid);
+              p.insertBefore(c, beforeNode);
               if (pActor >= 0) {
                 if (!skipStamp) {
                   stampSubtreeActor(c, pActor);
@@ -5372,15 +5403,93 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
                 delete c._pureActor;
               }
               if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
-            };
-            if (insertIntoLive) {
-              if (strictHydrationHold) {
-                queueStrictEvent({ kind: 'dom_activation', run: commitInsert });
-              } else {
-                pendingDomActivations.push({ actorIdx: expectedActorIdx, run: commitInsert });
-              }
             } else {
-              commitInsert();
+              const anchorChain = [];
+              let curAnchorId = b;
+              let curAnchorNode = beforeNode;
+              const seenAnchors = new Set();
+              while (curAnchorNode && anchorChain.length < 64 && !seenAnchors.has(curAnchorId)) {
+                seenAnchors.add(curAnchorId);
+                anchorChain.push(curAnchorNode);
+                const pendAnchor = pendingDeferredInserts.get(pendingInsertKey(expectedActorIdx, curAnchorId));
+                if (pendAnchor && pendAnchor.pid === pid && pendAnchor.beforeId) {
+                  curAnchorId = pendAnchor.beforeId;
+                  curAnchorNode = pendAnchor.beforeNode;
+                } else if (curAnchorNode.parentNode === p && curAnchorNode.nextSibling) {
+                  curAnchorId = -anchorChain.length;
+                  curAnchorNode = curAnchorNode.nextSibling;
+                } else {
+                  break;
+                }
+              }
+              const pKey = pendingInsertKey(expectedActorIdx, cid);
+              const token = nextDeferredInsertToken++;
+              const commitDeferredInsert = () => {
+                const rec = pendingDeferredInserts.get(pKey);
+                if (!rec || rec.token !== token) return;
+                pendingDeferredInserts.delete(pKey);
+                if (stats.disposed || nodes.get(pid) !== p || nodes.get(cid) !== c) return;
+                if (c._isActorRoot || !canInsertIntoParent(p, expectedActorIdx)) return;
+                const curPActor = nodeActorIdx(p);
+                const curCActor = nodeActorIdx(c);
+                if (expectedActorIdx !== null && (curPActor !== expectedActorIdx || curCActor !== expectedActorIdx)) return;
+                if (curPActor >= 0) {
+                  if ((curCActor >= 0 && curCActor !== curPActor) || subtreeHasForeignActor(c, curPActor)) return;
+                } else if (curCActor >= 0 || subtreeHasAnyActor(c)) {
+                  return;
+                }
+                let resolvedBefore = null;
+                for (let ai = 0; ai < anchorChain.length; ai++) {
+                  const cand = anchorChain[ai];
+                  if (cand && cand.parentNode === p) {
+                    const candActor = nodeActorIdx(cand);
+                    const candOk = (expectedActorIdx === null || candActor === expectedActorIdx)
+                      && (curPActor >= 0 ? candActor === curPActor : candActor < 0);
+                    if (candOk) {
+                      resolvedBefore = cand;
+                      break;
+                    }
+                  }
+                }
+                const prevPid = nodeParent.get(cid);
+                if (prevPid !== undefined && prevPid !== pid) {
+                  const prevSiblings = nodeChildren.get(prevPid);
+                  if (prevSiblings) {
+                    prevSiblings.delete(cid);
+                    if (prevSiblings.size === 0) nodeChildren.delete(prevPid);
+                  }
+                }
+                nodeParent.set(cid, pid);
+                let childSet = nodeChildren.get(pid);
+                if (!childSet) {
+                  childSet = new Set();
+                  nodeChildren.set(pid, childSet);
+                }
+                childSet.add(cid);
+                p.insertBefore(c, resolvedBefore);
+                if (curPActor >= 0) {
+                  stampSubtreeActor(c, curPActor);
+                }
+                clearPureAncestors(p);
+                delete c._pureActor;
+                if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+              };
+              let queued = true;
+              if (strictHydrationHold) {
+                queued = queueStrictEvent({ kind: 'dom_activation', run: commitDeferredInsert });
+              } else {
+                pendingDomActivations.push({ actorIdx: expectedActorIdx, run: commitDeferredInsert });
+              }
+              if (queued) {
+                pendingDeferredInserts.set(pKey, {
+                  actorIdx: expectedActorIdx,
+                  pid,
+                  cid,
+                  beforeId: b,
+                  beforeNode,
+                  token,
+                });
+              }
             }
           }
         }
@@ -5413,6 +5522,14 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             const stack = [id];
             while (stack.length > 0) {
               const curId = stack.pop();
+              if (pendingDeferredInserts.size > 0) {
+                pendingDeferredInserts.delete(pendingInsertKey(expectedActorIdx, curId));
+                for (const [dk, drec] of pendingDeferredInserts.entries()) {
+                  if (drec.actorIdx === expectedActorIdx && drec.pid === curId) {
+                    pendingDeferredInserts.delete(dk);
+                  }
+                }
+              }
               const childrenSet = nodeChildren.get(curId);
               if (childrenSet) {
                 for (const childId of childrenSet) stack.push(childId);

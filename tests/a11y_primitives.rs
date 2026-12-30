@@ -285,11 +285,22 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
     let shell = dom_shell::emit_all_unminified();
     assert!(
         shell.contains("function isLiveRegionEl(el)")
-            && shell.contains("el.closest('[aria-live],[role=\"status\"],[role=\"alert\"],[role=\"log\"]')")
-            && shell.contains("isLiveRegion && (strictHydrationHold || isHydrationGateBlocked())")
-            && shell.contains("const insertIntoLive = p.isConnected && isLiveRegionEl(p) && (strictHydrationHold || isHydrationGateBlocked())")
+            && shell.contains(
+                "el.closest('[aria-live],[role=\"status\"],[role=\"alert\"],[role=\"log\"]')"
+            )
+            && shell.contains("gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)")
+            && shell.contains(
+                "const insertIntoLive = gateBlocked && p.isConnected && isLiveRegionEl(p);"
+            )
+            && shell.contains("const pendingDeferredInserts = new Map();")
             && shell.contains("pendingDomActivations.push"),
-        "dom_shell must gate explicit aria-live and implicit live-role (status/alert/log) text and child insertions behind HydrationGate === Live"
+        "dom_shell must gate explicit aria-live and implicit live-role (status/alert/log) text and child insertions behind HydrationGate === Live with zero-overhead hot path and pendingDeferredInserts"
+    );
+    assert!(
+        shell.contains("function canMutatePatchNode(el, expectedActor = null) {\n    if (!el || el._isActorRoot) return false;")
+            && shell.contains("function canInsertIntoParent(p, expectedActor = null)")
+            && shell.contains("!canInsertIntoParent(p, expectedActorIdx)"),
+        "dom_shell must keep canMutatePatchNode rejecting actor roots while validating OP_INSERT_CHILD parents via canInsertIntoParent"
     );
     assert!(
         shell.contains("el._returnFocus = document.activeElement")
