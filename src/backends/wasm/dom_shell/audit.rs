@@ -67,13 +67,15 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("browser DOM", core::MOUNT_DOM_HELPERS),
         ("browser DOM", core::MOUNT_POPOVERS),
         ("adapters", core::MOUNT_HOST_VIEW_OPEN),
+        ("adapters", core::NO_LAZY),
+        ("adapters", core::NO_LAZY_CONFIG),
         ("events", events::CAPTURE),
         ("events", core::MOUNT_LISTENERS),
         ("events", core::MOUNT_JSON_EVENTS),
         ("broker and grants", core::MOUNT_BROKER_HELPERS),
         ("broker and grants", core::MOUNT_BROKER_INIT_RELAYS),
-        ("wire and probes", core::MOUNT_WIRE),
-        ("wire and probes", core::MOUNT_PROBES),
+        ("wire and probes", core::LOCAL_ONLY),
+        ("wire and probes", core::AMBIENT_PROBE),
         ("session", staged::SESSION),
         ("relay", staged::RELAYS),
         ("effects", staged::EFFECTS),
@@ -90,7 +92,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
     let parsed = oxc_parser::Parser::new(&allocator, raw, oxc_span::SourceType::mjs()).parse();
     assert!(parsed.errors.is_empty());
     let mut program = parsed.program;
-    let opt = oxc_minifier::Minifier::new(Default::default()).build(&allocator, &mut program);
+    let opt = oxc_minifier::Minifier::new(minifier_options(true)).build(&allocator, &mut program);
     let mut options = oxc_codegen::CodegenOptions::minify();
     options.source_map_path = Some("dom-shell.mjs".into());
     let output = oxc_codegen::Codegen::new()

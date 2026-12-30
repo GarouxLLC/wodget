@@ -140,29 +140,6 @@ const WFRM = 0x5746524d;
 const DOM_VOCAB_ABI_VERSION = 1;
 const WFRM_ABI_VERSION = 1;
 const TRANSPORT_ABI_VERSION = 1;
-const LAZY_ADAPTER_REG_SYM = Symbol.for('wodget.lazyAdapterRegister.v1');
-const verifiedSriAdapterCache = new Map();
-let sriScriptLoadQueue = Promise.resolve();
-
-function sha256HexToSri(hex) {
-  const bytes = new Uint8Array(32);
-  for (let i = 0; i < 32; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-  let b64 = '';
-  for (let i = 0; i < 32; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < 32 ? bytes[i + 1] : 0;
-    const c = i + 2 < 32 ? bytes[i + 2] : 0;
-    const trip = (a << 16) | (b << 8) | c;
-    b64 += alphabet[(trip >>> 18) & 63];
-    b64 += alphabet[(trip >>> 12) & 63];
-    b64 += i + 1 < 32 ? alphabet[(trip >>> 6) & 63] : '=';
-    b64 += i + 2 < 32 ? alphabet[trip & 63] : '=';
-  }
-  return `sha256-${b64}`;
-}
 const SHARED_MULTI_ACTOR_SENTINEL = 0xffffffff;
 const ERR_LIMIT_EXCEEDED = -6;
 const ERR_RUNTIME = -10;
@@ -707,21 +684,25 @@ function validateBrokerInstanceExports(ex, cfg = null) {
        ex.broker_host_abi_version() !== requiredHostAbi)) {
     throw Error('HOST_ABI_MISMATCH');
   }
-  // The Phase 4.5 exports are mandatory for every profile.
+  // The selected protocol fixes the required surface before instantiation.
   const requiredBase = [
     'broker_abi_version', 'broker_dom_vocab_abi_version', 'broker_wfrm_abi_version', 'broker_transport_abi_version',
-    'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_neutral_input_ptr', 'broker_replay_input_ptr',
+    'broker_input_ptr', 'broker_wfrm_input_ptr', 'broker_replay_input_ptr',
     'broker_transport_input_ptr', 'broker_output_ptr', 'broker_output_len',
     'broker_init', 'broker_check_plan', 'broker_step', 'broker_check_data',
-    'broker_evaluate_neutral_response', 'broker_validate_credentials',
-    'broker_admit_host_op', 'broker_init_host_grants', 'broker_admit_host_op_cached',
+    'broker_validate_credentials',
+    'broker_init_host_grants', 'broker_admit_host_op_cached',
     'broker_init_replay_ops', 'broker_validate_slot_table', 'broker_admit_capability_pin',
-    'broker_init_dom_slots', 'broker_reset_actor_dom', 'broker_validate_frame', 'broker_adopt_subtree',
+    'broker_init_dom_slots', 'broker_reset_actor_dom', 'broker_adopt_subtree',
     'broker_hydration_begin', 'broker_hydration_mark_actor_bound', 'broker_hydration_confirm',
     'broker_hydration_is_live', 'broker_hydration_state', 'broker_admit_replay_entry',
     'broker_lower_transport_request', 'broker_check_request_budget',
-    'broker_measure_response_headers', 'broker_match_stream_start',
+    'broker_measure_response_headers',
   ];
+  if (requiredHostAbi === undefined) requiredBase.push(
+    'broker_neutral_input_ptr', 'broker_evaluate_neutral_response',
+    'broker_admit_host_op', 'broker_validate_frame', 'broker_match_stream_start',
+  );
   for (const fn of requiredBase) {
     if (typeof ex[fn] !== 'function') {
       incompatibleRuntime(`broker module missing required export ${fn}`);
@@ -942,10 +923,11 @@ async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, c
 }
 
 function validateIsolatedBrokerExports(ex) {
-  for (const fn of [
-    'broker_init_relays', 'broker_begin_relay_drain',
-    'broker_route_store_write_batch', 'broker_route_invalidation', 'broker_retire_actor',
-  ]) {
+  const required = ['broker_init_relays','broker_retire_actor'];
+  if (requiredHostAbi === undefined) required.push(
+    'broker_begin_relay_drain','broker_route_store_write_batch','broker_route_invalidation',
+  );
+  for (const fn of required) {
     if (typeof ex[fn] !== 'function') {
       incompatibleRuntime(`broker module missing required isolated relay export ${fn}`);
     }
@@ -1388,31 +1370,7 @@ pub(super) const IMMEDIATE_FRAME_CALLS: &str = r#"
 
 "#;
 
-pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
-  function recordError(code, message) {
-    stats.lastErrors.push({ code, message });
-    if (stats.lastErrors.length > 32) stats.lastErrors.shift();
-  }
-
-  function brokerStep(w) {
-    if (brokerDisposed) return { obs: { t: 0 }, us: 0 };
-    const r = callWasm(brokerEx, 'broker', 'broker_step', w.out());
-    if (r.rc < 0) throw new Error(`broker_step rc=${r.rc}`);
-    stats.brokerSteps += 1;
-    return { obs: new BR(r.out).obs(), us: r.us };
-  }
-
-  function ensureActorEntered(actorId) {
-    if (actorApiSlots.has(actorId)) return actorApiSlots.get(actorId);
-    const ew = new BW(32);
-    ew.owner({ k: 1, actor: actorId, inst: 1, gen: 0 });
-    ew.u8(0);
-    const enter = brokerStep(ew);
-    if (enter.obs.t !== 2) throw new Error(`broker Enter failed for actor ${actorId}`);
-    actorApiSlots.set(actorId, enter.obs.slot);
-    return enter.obs.slot;
-  }
-
+pub(super) const MOUNT_BROKER_NETWORK: &str = r#"
   function brokerOpenCall(actorId, routeOrEntry) {
     const resolvedActorId = Number(actorId) || ACTOR_ID;
     const isGrantEntry = routeOrEntry && typeof routeOrEntry.declared_slot === 'number';
@@ -1481,17 +1439,6 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
     return brokerStep(kw);
   }
 
-  function brokerDispose() {
-    if (brokerDisposed) return { obs: { t: 8 }, us: 0 };
-    const dw = new BW(16);
-    dw.owner({ k: 0 });
-    dw.u8(7);
-    const res = brokerStep(dw);
-    brokerDisposed = true;
-    stats.brokerDisposed = true;
-    return res;
-  }
-
   function cancelBrokerEffect(effectId) {
     const entry = liveBrokerCalls.get(effectId);
     if (!entry) return false;
@@ -1505,22 +1452,6 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
       } catch {}
     }
     return true;
-  }
-
-  function brokerHydrationState() {
-    if (!brokerEx || typeof brokerEx.broker_hydration_state !== 'function') return 4;
-    return brokerEx.broker_hydration_state() >>> 0;
-  }
-
-  function brokerHydrationIsLive() {
-    if (!brokerEx || typeof brokerEx.broker_hydration_is_live !== 'function') return false;
-    return brokerEx.broker_hydration_is_live() === 1;
-  }
-
-  function isHydrationGateBlocked() {
-    if (strictHydrationHold || hydrationGateHold) return true;
-    if (hydrationGateActive && !brokerHydrationIsLive()) return true;
-    return false;
   }
 
   function callBrokerTransport(fn, payload) {
@@ -1545,6 +1476,74 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
     const out = new Uint8Array(ol);
     if (ol) out.set(new Uint8Array(brokerEx.memory.buffer, op, ol));
     return { rc, out };
+  }
+
+"#;
+
+// These shells have no fetch adapters. Retain ordinary broker registration,
+// actor entry, ambient denial and disposal, and reject grants for an absent
+// driver before attempting any actor mount.
+pub(super) const LOCAL_ONLY: &str = r#"
+  if(config.routes?.length || config.actor_grants?.length ||
+      config.broker_declared?.length || config.broker_approved?.length ||
+      Object.keys(config.op_to_slot||{}).length)
+    throw Error('HOST_ABI_MISMATCH: unexpected transport bindings');
+  function cancelBrokerEffect(){return false;}
+  function testUnauthorizedFetch(path='/admin/secret'){return {...runAmbient(),path};}
+  function testCrossActorCall(){return {denied:true,observation:'Denied',brokerUs:0};}
+  function testReplayAttack(){return runAmbient();}
+"#;
+
+pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
+  function recordError(code, message) {
+    stats.lastErrors.push({ code, message });
+    if (stats.lastErrors.length > 32) stats.lastErrors.shift();
+  }
+
+  function brokerStep(w) {
+    if (brokerDisposed) return { obs: { t: 0 }, us: 0 };
+    const r = callWasm(brokerEx, 'broker', 'broker_step', w.out());
+    if (r.rc < 0) throw new Error(`broker_step rc=${r.rc}`);
+    stats.brokerSteps += 1;
+    return { obs: new BR(r.out).obs(), us: r.us };
+  }
+
+  function ensureActorEntered(actorId) {
+    if (actorApiSlots.has(actorId)) return actorApiSlots.get(actorId);
+    const ew = new BW(32);
+    ew.owner({ k: 1, actor: actorId, inst: 1, gen: 0 });
+    ew.u8(0);
+    const enter = brokerStep(ew);
+    if (enter.obs.t !== 2) throw new Error(`broker Enter failed for actor ${actorId}`);
+    actorApiSlots.set(actorId, enter.obs.slot);
+    return enter.obs.slot;
+  }
+
+  function brokerDispose() {
+    if (brokerDisposed) return { obs: { t: 8 }, us: 0 };
+    const dw = new BW(16);
+    dw.owner({ k: 0 });
+    dw.u8(7);
+    const res = brokerStep(dw);
+    brokerDisposed = true;
+    stats.brokerDisposed = true;
+    return res;
+  }
+
+  function brokerHydrationState() {
+    if (!brokerEx || typeof brokerEx.broker_hydration_state !== 'function') return 4;
+    return brokerEx.broker_hydration_state() >>> 0;
+  }
+
+  function brokerHydrationIsLive() {
+    if (!brokerEx || typeof brokerEx.broker_hydration_is_live !== 'function') return false;
+    return brokerEx.broker_hydration_is_live() === 1;
+  }
+
+  function isHydrationGateBlocked() {
+    if (strictHydrationHold || hydrationGateHold) return true;
+    if (hydrationGateActive && !brokerHydrationIsLive()) return true;
+    return false;
   }
 
   const SYNTH_ADOPT_ID_MIN = 0x80000000;
@@ -2854,7 +2853,32 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
+pub(super) const LAZY_GLOBALS: &str = r#"const LAZY_ADAPTER_REG_SYM = Symbol.for('wodget.lazyAdapterRegister.v1');
+const verifiedSriAdapterCache = new Map();
+let sriScriptLoadQueue = Promise.resolve();
+
+function sha256HexToSri(hex) {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let b64 = '';
+  for (let i = 0; i < 32; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < 32 ? bytes[i + 1] : 0;
+    const c = i + 2 < 32 ? bytes[i + 2] : 0;
+    const trip = (a << 16) | (b << 8) | c;
+    b64 += alphabet[(trip >>> 18) & 63];
+    b64 += alphabet[(trip >>> 12) & 63];
+    b64 += i + 1 < 32 ? alphabet[(trip >>> 6) & 63] : '=';
+    b64 += i + 2 < 32 ? alphabet[trip & 63] : '=';
+  }
+  return `sha256-${b64}`;
+}
+"#;
+
+pub(super) const MOUNT_LAZY: &str = r#"
   // ---- Lazy Content-Pinned Rich Host-View & Drag Adapter Loader ----
   const LAZY_ADAPTER_FEATURES = Object.freeze({
     document_editor: 'has_document_editor',
@@ -3223,6 +3247,36 @@ pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
     };
   }
 
+  function releaseAdapters(){
+    try { cancelDragSession(); } catch {}
+    dragAdapter = null;
+    dragAdapterLoading = false;
+    pendingDragBindings.length = 0;
+    lazyAdapterPromises.clear();
+    lazyAdapterRetrySeq.clear();
+    pendingAdapterLoads.clear();
+    mountAdapterError = null;
+  }
+"#;
+
+// No lazy loader, pending promises or drag session for a static mask.
+// A mismatched manifest fails during setup. A late undeclared request
+// must still fail visibly instead of falling through to an empty view.
+pub(super) const NO_LAZY: &str = r#"
+  function waitForPendingAdapters(){}
+  function releaseAdapters(){}
+  function cancelDragForActor(){}
+  function bindDrag(){throw Error('ADAPTER_UNDECLARED: drag');}
+  function mountLazyHostView(el,key){throw Error('ADAPTER_UNDECLARED: '+key);}
+"#;
+
+pub(super) const NO_LAZY_CONFIG: &str = r#"
+  if(['has_drag','has_canvas','has_canvas_board','has_document_editor','has_documents','has_force_graph','has_tile_map']
+    .some(key=>config.dom_shell_features?.[key]) || Object.keys(runtimeRefs.adapters||{}).length)
+    throw Error('ADAPTER_UNDECLARED: shell has no lazy adapters');
+"#;
+
+pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
   // ---- Closed Host View Adapters (`OP_SYNC_HOST`) ----
   const viewFactories=[];
   function mountHostView(el, nodeId, adapter, cfg, getLid, hostActorIdx = null) {
@@ -4677,7 +4731,7 @@ pub(super) const MOUNT_RUN_EFFECT_HOST_OP: &str = r#"    const hostOp = config.h
 pub(super) const MOUNT_RUN_EFFECT_CLOSE: &str = r#"  }
 "#;
 
-pub(super) const MOUNT_PROBES: &str = r#"
+pub(super) const AMBIENT_PROBE: &str = r#"
   function runAmbient() {
     const w = new BW(32);
     w.owner({ k: 1, actor: ACTOR_ID, inst: 1, gen: 0 });
@@ -4688,7 +4742,9 @@ pub(super) const MOUNT_PROBES: &str = r#"
     return { denied, observation: denied ? 'Denied' : 'Other', brokerUs: r.us };
   }
 
-  function testUnauthorizedFetch(path = '/admin/secret') {
+"#;
+
+pub(super) const MOUNT_PROBES: &str = r#"  function testUnauthorizedFetch(path = '/admin/secret') {
     const entry = hasExplicitGrants ? actorGrantsList[0] : (actorGrantsList[0] || routes[0]);
     if (!entry) return { ...runAmbient(), path };
     const actorId = entry.grant ? entry.grant.actor : ACTOR_ID;

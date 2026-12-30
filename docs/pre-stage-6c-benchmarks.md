@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#bound-deliveries-and-broker-storage) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#protocol-specific-bundles) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -633,6 +633,72 @@ after one item prevented another. These local synthetic cases supply
 neutral metadata to an existing compiled route at mount time. Policy
 lowering needs separate evidence.
 
+## Protocol-specific bundles
+
+Starting from `108a91f`, the staged broker retains the admissions it
+uses while dropping 16 immediate or diagnostic WASM exports. Native
+Rust retains the functions for the independent fixtures. Packaging
+chooses the signatures by declared protocol. A cached parse cannot
+authorize a different role. The browser fixture rejects the staged
+image under an ordinary catalog both before and after staged attachment.
+The shared WIR negative controls in `wasm_target` use the ordinary
+broker at a separate URL. The five staged editor and service cases
+and two target cases passed in Chromium.
+
+The staged cache distinguishes a shell with the lazy loader from one
+without it. All rich masks still share one loader for otherwise identical
+features. The loader-free variant refuses a manifest with lazy refs or
+feature flags. A local-only shell excludes the fetch drivers, request
+encoding and network probes that need grants. Ambient checks still go
+through the broker. The staged ES module also mangles private top-level
+names. Exported names and manifest masks are unchanged.
+
+The release candidate uses the linker’s relocation compression. From
+`crates/fetch-broker-wasm` run the following once per target, substituting
+`wasm32-unknown-unknown` for the second build. The ordinary release
+build retains the original settings. Plain `cargo build` on the same
+candidate output directory can replace the measured binary.
+
+```text
+cargo rustc --lib --locked --features candidate-host --release --target wasm32-wasip1 --target-dir target/candidate -- -C link-arg=--compress-relocations
+```
+
+| Staged WASI build | Bytes | Gzip estimate |
+|---|---:|---:|
+| Attempt-bound responses | 429,531 | 136,732 |
+| Shared indexes for attempts, effects, recipients and hydration roots | 409,931 | 133,950 |
+| Staged exports | 390,822 | 128,116 |
+| Compressed relocations | 358,414 | 125,687 |
+
+The last WASI SHA-256 was
+`181e30b6c51ba5fd35a0d0c106e51d3151b2cc3906915c3f2f0a6013a2c402ee`.
+The unknown-unknown SHA-256 was
+`d5fbd5764bf95c4ee5b4037aa060b2a09ae6c4e46bfa88c8c4d6bb99652ad076`.
+The table uses .NET gzip for artifact estimates. Browser totals below
+use Chromium compression on actual loaded resources, including the
+same 682,948-byte actor and all manifests and WIR inputs. Cold means
+the first mount. Repeats use the no-store harness described above.
+
+| Fixture | Shell minified | First / repeat gzip bytes | Mount p50 / p95 ms | Compile + attach p50 / p95 µs |
+|---|---:|---:|---:|---:|
+| CSR 1000 immediate | 126,325 | 390,741 / 352,228 | 16.1 / 36.4 | 14,750 / 18,324 |
+| CSR 1000 staged | 98,175 | 409,676 / 377,245 | 15.5 / 32.5 | 14,855 / 18,133 |
+| Strict SSR 1e00 immediate | 256,862 | 426,629 / 355,585 | 15.8 / 35.7 | 17,021 / 19,154 |
+| Strict SSR 1e00 staged | 213,432 | 443,760 / 380,610 | 16.1 / 38.4 | 17,561 / 19,320 |
+
+Over 100 alternating pairs, cold transfer grew 4.85% and 4.02%.
+The cold, mount, compiler and memory gates passed on these workloads.
+All four rows peaked at 640 KiB WASM. The separate minimal 1800
+shell was 144,858 bytes and 45,627 gzip. Minimal CSR was 32,716
+gzip. The provisional shell targets remain open.
+
+The two-actor synchronous click p50/p95/p99 rose from 30/90/160 to
+35/110/190 µs. First Paint end rose from 457/699/850 to 478/738/841 µs
+at p50 and p95, with a lower p99. The 100,000-event comparison was
+10/15/30 versus 10/20/30 µs. Both finished with 100,002 frames,
+zero retained mappings and a 640 KiB WASM peak. The interaction gate
+remains open.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -648,9 +714,8 @@ lowering needs separate evidence.
 The following checks remain before replacing the immediate profile.
 
 1. Reduce the fixed loader and browser cost or agree a revised target
-   after reviewing the attribution. Reduce total compressed transfer
-   including the broker. Moving code to another required file still
-   counts toward the budget.
+   after reviewing the attribution. Keep measuring compressed transfer
+   including the broker and loaded adapters on the application corpus.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.

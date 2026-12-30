@@ -98,9 +98,12 @@ impl<K: Ord + Copy, V> Rows<K, V> {
     where
         V: Default,
     {
+        self.or_insert_with(key, V::default)
+    }
+    pub fn or_insert_with(&mut self, key: K, init: impl FnOnce() -> V) -> &mut V {
         let i = *self.index.entry(key).or_insert(self.rows.len());
         if i == self.rows.len() {
-            self.rows.push((key, V::default()));
+            self.rows.push((key, init()));
         }
         &mut self.rows[i].1
     }
@@ -130,6 +133,14 @@ impl<K: Ord + Copy, V> Rows<K, V> {
         self.rows.clear();
         self.index.clear();
     }
+    pub fn into_ordered(mut self) -> impl Iterator<Item = (K, V)>
+    where
+        V: Default,
+    {
+        self.index
+            .into_iter()
+            .map(move |(key, i)| (key, std::mem::take(&mut self.rows[i].1)))
+    }
     pub fn into_rows(self) -> Vec<(K, V)> {
         self.rows
     }
@@ -138,6 +149,24 @@ impl<K: Ord + Copy, V> Rows<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consume_in_key_order_after_compaction() {
+        let mut t = Rows::default();
+        for i in [4, 2, 8, 3, 1] {
+            t.or_insert_with(i, || vec![i]).push(10 * i);
+        }
+        t.remove(&2);
+        assert_eq!(
+            t.into_ordered().collect::<Vec<_>>(),
+            [
+                (1, vec![1, 10]),
+                (3, vec![3, 30]),
+                (4, vec![4, 40]),
+                (8, vec![8, 80])
+            ]
+        );
+    }
+
     #[test]
     fn replacement_and_compaction_preserve_ordered_lookup() {
         let mut t = Rows::default();

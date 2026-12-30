@@ -96,6 +96,7 @@
         "crates/wodget-ssr/tests/pre_stage6_browser/workloads.rs",
         "crates/wodget-ssr/tests/pre_stage6_bench.rs",
         "tests/wasm_target.rs",
+        "tests/support/wasm_host.rs",
         "tests/wasm_parity.rs",
         "tests/wasm_serve.rs"
       ]

@@ -443,14 +443,7 @@ pub(super) const LEGACY_CLEANUP: &str = r#"
     try { brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL); } catch {}
     wirBytes = null;
     try { brokerDispose(); } catch {}
-    try { cancelDragSession(); } catch {}
-    dragAdapter = null;
-    dragAdapterLoading = false;
-    pendingDragBindings.length = 0;
-    lazyAdapterPromises.clear();
-    lazyAdapterRetrySeq.clear();
-    pendingAdapterLoads.clear();
-    mountAdapterError = null;
+    releaseAdapters();
     actorApiSlots.clear();
     releaseHydrationResources();
     releaseHistoryResources();
@@ -880,6 +873,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    out.push_str(core::LAZY_GLOBALS);
     out.push_str("const requiredHostAbi=undefined;\n");
     out.push_str(&events::writers());
     if features.has_hydration {
@@ -907,6 +901,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::IMMEDIATE_DOM);
     out.push_str(MOUNT_LEGACY_ACTOR_SHIMS);
     out.push_str(core::IMMEDIATE_FRAME_CALLS);
+    out.push_str(core::MOUNT_BROKER_NETWORK);
     out.push_str(core::MOUNT_BROKER_HELPERS);
     out.push_str(super::events::HYDRATION_EVENTS);
     out.push_str(core::MOUNT_LISTENERS);
@@ -925,6 +920,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     }
 
     // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
+    out.push_str(core::MOUNT_LAZY);
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
@@ -1032,6 +1028,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     let handlers = out;
     let mut boot = String::new();
     // 9. Broker security probes, initial mount, and unmount
+    boot.push_str(core::AMBIENT_PROBE);
     boot.push_str(core::MOUNT_PROBES);
     if features.has_wasm_caps {
         if features.has_hydration {

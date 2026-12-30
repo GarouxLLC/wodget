@@ -336,8 +336,13 @@ admission, including denying `print_page`):
   checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
   Staged minified sources and their digests share a cache entry keyed by
-  normalized isolated features. Every attachment still validates the
-  selected runtime files. Browser and native event writers expand the
+  normalized isolated features. All six lazy adapter flags share one
+  loader shape. A separate staged shell without the loader rejects
+  declared lazy features or adapter refs before instantiation. An
+  isolated staged shell without capability drivers rejects transport
+  bindings. It still registers the empty grant lists, enters actors,
+  and passes ambient probes through the broker. Every attachment
+  validates the selected runtime files. Browser and native event writers expand the
   same ordered field declarations in `wodget-dom-vocab`. The independent
   actor decoder preserves the existing tag, length and little-endian
   field conventions. A frame can hold up to 256 nested noncancelable
@@ -351,7 +356,11 @@ admission, including denying `print_page`):
   export signatures. An external catalog is a pin declaration. The
   browser must check the loaded bytes and exports. A mismatched shell
   and manifest fail before mount on either protocol. Built-in pins
-  continue to select immediate execution.
+  continue to select immediate execution. The candidate broker image
+  omits 16 immediate or diagnostic entry points. The requested protocol
+  selects the required signatures even on a warm parse cache. A staged
+  image cannot serve a shared or immediate shell. The ordinary image
+  retains its interface. Both use the existing admissions.
   Live CSR rejects adoption. Profile 3
   adds static relay dictionaries and a continuation cursor. A single
   broker drain groups writes within each frame, calls the existing checked

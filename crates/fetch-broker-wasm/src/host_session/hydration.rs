@@ -12,7 +12,7 @@ use wodget_dom_vocab::host::{MAX_DRAIN_BYTES, MAX_EFFECT_ROWS};
 pub(super) struct Inspection {
     ticket: Ticket,
     bytes: Vec<u8>,
-    roots: BTreeSet<(String, u32)>,
+    roots: Rows<u32, String>,
 }
 
 #[derive(Default)]
@@ -412,7 +412,7 @@ impl HostSession {
             let mut r = RawDecoder::new(root);
             let name = r.read_str(MAX_SLOT_NAME_BYTES).map_err(invalid)?;
             let id = r.read_u32().map_err(invalid)?;
-            if !inspection.roots.remove(&(name.to_owned(), id)) {
+            if inspection.roots.remove(&id).as_deref() != Some(name) {
                 return Err(invalid(ERR_DOM_OWNERSHIP_VIOLATION));
             }
             base.adopt_subtree(owner.actor, root)

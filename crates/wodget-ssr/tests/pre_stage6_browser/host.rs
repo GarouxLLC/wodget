@@ -1126,10 +1126,16 @@ fn cdp_staged_bundle() {
     assert!(err.to_string().contains("broker_host_abi_version"), "{err}");
     assert_eq!(original, b.manifest_json);
     let dir = candidate_runtime();
+    // A cached parse of a staged-only module must not authorize an
+    // immediate mount, either before or after staged attachment.
+    assert!(b.attach_runtime_dir(&dir).is_err());
+    assert_eq!(original, b.manifest_json);
     for minify in [false, true] {
         b.attach_staged_csr(&dir, minify).unwrap();
         assert_eq!(b.manifest.host_abi_version, Some(1));
         check_staged_catalog(&dir, &b, minify);
+        let mut ordinary = counter_bundle();
+        assert!(ordinary.attach_runtime_dir(&dir).is_err());
         let pinned = b.manifest_json.clone();
         assert!(b.attach_runtime_dir(&stage_runtime_dir()).is_err());
         assert_eq!(pinned, b.manifest_json);
@@ -1162,6 +1168,11 @@ fn cdp_staged_bundle() {
             catch(err){mismatch=String(err).includes('HOST_ABI_MISMATCH');}
             if(!mismatch||commits.length||root.childNodes.length)throw Error('host protocol downgrade');
           }
+          const rich={...config,dom_shell_features:{...config.dom_shell_features,has_canvas:true}};
+          let refused=false;
+          try{await mount(root,{config:rich,assetBase:location.origin+'/'});}
+          catch(err){refused=String(err).includes('ADAPTER_UNDECLARED');}
+          if(!refused || root.childNodes.length)throw Error('mismatched loader accepted');
           const app=await mount(root,{config:'/manifest.json',onFrameCommit:r=>commits.push(r)});
           const [a,b]=root.querySelectorAll('button');
           if(!a || !b) throw Error(JSON.stringify(app.getStats()));

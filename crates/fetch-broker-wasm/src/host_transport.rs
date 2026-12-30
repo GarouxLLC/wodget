@@ -108,25 +108,33 @@ impl Transport {
 /// Only the temporary set of unsettled dispatches is needed. Sequence
 /// numbers are monotone within a handle, including out-of-order replies.
 #[derive(Default)]
-pub(crate) struct Attempts(std::collections::BTreeSet<(u32, u32)>);
+pub(crate) struct Attempts(crate::host_table::Rows<(u32, u32), ()>);
 
 impl Attempts {
     pub fn send(&mut self, handle: u32, t: &mut Transport) -> bool {
         if self.0.len() >= MAX_EFFECT_ROWS || !t.dispatched() {
             return false;
         }
-        self.0.insert((handle, t.attempts))
+        // A successful dispatch advances the attempt, so this key is fresh.
+        self.0.insert((handle, t.attempts), ());
+        true
     }
     pub fn refuse(&mut self, handle: u32, t: &mut Transport, attempt: u32) -> bool {
-        t.receipt == Receipt::Plain && self.0.remove(&(handle, attempt)) && t.refused()
+        t.receipt == Receipt::Plain && self.0.remove(&(handle, attempt)).is_some() && t.refused()
     }
     pub fn release(&mut self, handle: u32) {
-        while let Some(&key) = self.0.range((handle, 0)..=(handle, u32::MAX)).next() {
+        loop {
+            let next = self
+                .0
+                .range((handle, 0)..=(handle, u32::MAX))
+                .next()
+                .map(|(k, _)| *k);
+            let Some(key) = next else { break };
             self.0.remove(&key);
         }
     }
     pub fn retain(&mut self, live: impl Fn(u32) -> bool) {
-        self.0.retain(|(handle, _)| live(*handle));
+        self.0.retain(|(handle, _), _| live(*handle));
     }
 }
 

@@ -384,7 +384,7 @@ pub(crate) struct Projection {
     binding: bool,
     adoption: Option<Box<DomBrokerState>>,
     binds: u32,
-    roots: std::collections::BTreeSet<(String, u32)>,
+    roots: crate::host_table::Rows<u32, String>,
     pub(crate) fixture: bool,
     pub(crate) intents: Vec<Intent>,
     pub(crate) relay_enabled: bool,
@@ -418,9 +418,11 @@ impl Projection {
                 } else {
                     d.read_str(MAX_SLOT_NAME_BYTES)?.to_owned()
                 };
-                if !self.roots.insert((name, id)) {
+                // One actor namespace cannot bind a root ID twice.
+                if self.roots.contains_key(&id) {
                     return Err(crate::dom_broker::ERR_DOM_OWNERSHIP_VIOLATION);
                 }
+                self.roots.insert(id, name);
             }
             self.binds += 1;
             self.binds - 1

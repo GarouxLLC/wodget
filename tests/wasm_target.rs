@@ -56,6 +56,9 @@ use wodget::{
     web::profile::Profile,
 };
 
+#[path = "support/wasm_host.rs"]
+mod wasm_host;
+
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -9491,6 +9494,19 @@ app "Neutral Subpath App" {
     let runtime_stage = unique_temp_dir("rem-runtimes");
     fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+    let catalog = wasm_host::catalog(&runtime_stage);
+    // Shared WIR override controls deliberately use the immediate ABI.
+    let (shared_dir, shared_broker) = if catalog.is_some() {
+        let dir = unique_temp_dir("rem-shared");
+        let image = repo_root
+            .join("crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm");
+        let bytes = fs::read(image).expect("build the immediate WASI broker as well");
+        fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+        fs::write(dir.join("fetch_broker_wasm.wasm"), &bytes).unwrap();
+        (dir, bytes)
+    } else {
+        (runtime_stage.clone(), broker_wasm.clone())
+    };
 
     let all_neutral_plans = BTreeMap::from([
         (neutral_plan_digest.clone(), checked_neutral_plan.clone()),
@@ -9506,6 +9522,7 @@ app "Neutral Subpath App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: all_neutral_plans.clone(),
             ..WasmEmitOptions::default()
         },
@@ -9783,6 +9800,7 @@ app "Pass4 Neutral Stream App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(stream_p4_plan_digest, checked_stream_p4_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10028,6 +10046,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([
                 (p5_search_digest, checked_p5_search_plan),
                 (p5_mut_budget_digest, checked_p5_mut_budget_plan),
@@ -10155,6 +10174,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_stream_plan_digest, checked_p5_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10293,6 +10313,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_early_eof_plan_digest, checked_p5_early_eof_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10534,6 +10555,7 @@ app "Pass5 Strict Cap Failure App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_strict_plan_digest, checked_p5_strict_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10823,6 +10845,7 @@ app "Pass6 Stream Non2xx App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p6_stream_plan_digest, checked_p6_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10986,7 +11009,7 @@ app "Pass6 TrustedHost JS Exception App" {
         // The profile mismatch and truncation controls supply an aggregate
         // WIR override. Only the shared ABI accepts that input.
         per_actor_isolation: false,
-        runtime_dir: Some(runtime_stage.clone()),
+        runtime_dir: Some(shared_dir),
         neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
         ..WasmEmitOptions::default()
     };
@@ -11266,6 +11289,7 @@ app "Pass6 Neutral V2 Uncapped App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p6_v2_plan_digest, checked_p6_v2_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -11483,6 +11507,7 @@ app "Pass7 WASM Stream Missing CapOnChunk" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(
                 p7_wasm_stream_plan_digest,
                 checked_p7_wasm_stream_plan,
@@ -11625,6 +11650,7 @@ app "Pass7 TrustedHost JS Stream Bounds" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p7_stream_plan_digest, checked_p7_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -11921,6 +11947,7 @@ app "Pass8 Stream Query Receipt App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p8_sq_plan_digest, checked_p8_sq_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -12157,6 +12184,7 @@ app "Pass8 Neutral Path Cap App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p8_path_plan_digest, checked_p8_path_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -12239,6 +12267,7 @@ app "Served Standalone WASM" {
         &WasmEmitOptions {
             embed: false,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(neutral_plan_digest, checked_neutral_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -13484,7 +13513,7 @@ async function runPass6LiveChecks() {{
     config,
     wir: config.replace('manifest.json', 'app.wir'),
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
-    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
         if (String(url).includes('/api/p6/js')) {{
@@ -13560,7 +13589,7 @@ async function runPass6LiveChecks() {{
   try {{
     const unexpected = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: '/complete-js/app.wir',
-      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     }});
     unexpected.unmount();
   }} catch (e) {{
@@ -13570,7 +13599,7 @@ async function runPass6LiveChecks() {{
   try {{
     const trunc = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: new Uint8Array([0x57, 0x49, 0x52, 0x31, 6, 0, 0, 0]),
-      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     }});
     trunc.unmount();
   }} catch (e) {{
@@ -14391,7 +14420,7 @@ document.documentElement.dataset.ready = 'true';
     );
     static_files.insert(
         "/p6-js/fetch_broker_wasm.wasm".to_owned(),
-        ("application/wasm", broker_wasm.clone()),
+        ("application/wasm", shared_broker),
     );
     insert_wir(&mut static_files, "/p6-wire", &p6_wire_bundle);
     static_files.insert(

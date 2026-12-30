@@ -1,7 +1,7 @@
 //! Scheduler for an isolated host. Actor frames append work to the active
 //! drain. Only one recipient may be outstanding. The existing relay router
 //! decides admission, recipients and sequence numbers.
-use crate::host_table::Table;
+use crate::host_table::{Rows, Table};
 use crate::{
     broker::RelaySession,
     dom_broker::{MAX_WFRM_STR_BYTES, RawDecoder},
@@ -419,7 +419,7 @@ impl Drain {
             return Err(ERR_PROTOCOL);
         }
         self.writes += writes.len() as u32;
-        let mut batches = BTreeMap::<usize, (u32, Vec<u8>)>::new();
+        let mut batches = Rows::<usize, (u32, Vec<u8>)>::default();
         for (w, (seq, recipients)) in writes.iter().zip(routed) {
             let seq = u32::try_from(seq).map_err(|_| ERR_LIMIT_EXCEEDED)?;
             for reader in recipients {
@@ -427,7 +427,7 @@ impl Drain {
                     continue;
                 }
                 self.charge(1, w.store.len() + w.field.len() + w.value.len() + 20)?;
-                let (count, buf) = batches.entry(reader).or_insert_with(|| (0, vec![0; 4]));
+                let (count, buf) = batches.or_insert_with(reader, || (0, vec![0; 4]));
                 *count += 1;
                 string(buf, &w.store);
                 string(buf, &w.field);
@@ -441,7 +441,8 @@ impl Drain {
                 string(buf, &w.value);
             }
         }
-        for (reader, (count, mut buf)) in batches {
+        // Preserve ascending recipient order independently of write order.
+        for (reader, (count, mut buf)) in batches.into_ordered() {
             buf[..4].copy_from_slice(&count.to_le_bytes());
             self.ready.push_back(Delivery::Store(reader as u32, buf));
         }

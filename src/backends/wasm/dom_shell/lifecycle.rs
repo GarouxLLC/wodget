@@ -192,14 +192,7 @@ pub(super) const ISOLATED_CLEANUP: &str = r#"
     clearAllEffects();
     if(typeof clearRelayState==='function')clearRelayState();
     try { brokerDispose(); } catch {}
-    try { cancelDragSession(); } catch {}
-    dragAdapter = null;
-    dragAdapterLoading = false;
-    pendingDragBindings.length = 0;
-    lazyAdapterPromises.clear();
-    lazyAdapterRetrySeq.clear();
-    pendingAdapterLoads.clear();
-    mountAdapterError = null;
+    releaseAdapters();
     actorApiSlots.clear();
     releaseHydrationResources();
     releaseHistoryResources();

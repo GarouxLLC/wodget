@@ -150,7 +150,7 @@ impl DomShellFeatures {
     }
 
     /// Clears the six lazy-loaded rich host-view and drag adapter feature flags
-    /// so `dom-shell.mjs` stays byte-identical (0 extra bytes) whether or not an
+    /// so immediate `dom-shell.mjs` stays byte-identical (0 extra bytes) whether or not an
     /// application declares rich adapters in `manifest.dom_shell_features`.
     pub const fn without_lazy_adapters(mut self) -> Self {
         self.has_drag = false;
@@ -160,6 +160,14 @@ impl DomShellFeatures {
         self.has_tile_map = false;
         self.has_document_editor = false;
         self
+    }
+
+    #[cfg(all(feature = "wasm-validate", feature = "minify-js"))]
+    /// WHST needs only two loader shapes. All rich adapter combinations
+    /// share a cache entry. A shell without adapters excludes the loader.
+    fn staged_cache_key(self) -> u16 {
+        let core = self.without_lazy_adapters();
+        core.bitmask() | u16::from(core != self)
     }
 
     /// Computes the exact minimal [`DomShellFeatures`] required by `checked`
@@ -278,9 +286,24 @@ pub const JS_MINIFICATION_AVAILABLE: bool = cfg!(feature = "minify-js");
 /// `wodget-wasm` compiler), returns `source` unchanged.
 #[cfg(feature = "minify-js")]
 pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
+    minify_source(source, is_module, false)
+}
+
+#[cfg(feature = "minify-js")]
+fn minifier_options(staged: bool) -> oxc_minifier::MinifierOptions {
+    let mut options = oxc_minifier::MinifierOptions::default();
+    // Only the module exports are public. Preserve immediate cache identities.
+    if let Some(mangle) = &mut options.mangle {
+        mangle.top_level = staged;
+    }
+    options
+}
+
+#[cfg(feature = "minify-js")]
+fn minify_source(source: &str, is_module: bool, staged: bool) -> String {
     use oxc_allocator::Allocator;
     use oxc_codegen::{Codegen, CodegenOptions};
-    use oxc_minifier::{Minifier, MinifierOptions};
+    use oxc_minifier::Minifier;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
@@ -300,7 +323,7 @@ pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
         return source.to_owned();
     }
     let mut program = parsed.program;
-    let ret = Minifier::new(MinifierOptions::default()).build(&allocator, &mut program);
+    let ret = Minifier::new(minifier_options(staged)).build(&allocator, &mut program);
     Codegen::new()
         .with_options(CodegenOptions::minify())
         .with_scoping(ret.scoping)
@@ -606,10 +629,7 @@ pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
     if !features.has_per_actor_isolation || features.has_hydration {
         return None;
     }
-    Some(emit_isolated_variant(
-        features.without_lazy_adapters(),
-        true,
-    ))
+    Some(emit_isolated_variant(features, true))
 }
 
 #[cfg(feature = "wasm-validate")]
@@ -633,20 +653,24 @@ impl StagedShell {
 /// only normalized, isolated masks and never hold a lock across minification.
 #[cfg(feature = "wasm-validate")]
 pub(super) fn staged_shell(features: DomShellFeatures, minify: bool) -> StagedShell {
-    let features = features.without_lazy_adapters();
     assert!(features.has_per_actor_isolation);
     #[cfg(feature = "minify-js")]
     if minify {
-        static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, StagedShell>>> = OnceLock::new();
+        let key = features.staged_cache_key();
+        static CACHE: OnceLock<Mutex<HashMap<u16, StagedShell>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
-            && let Some(hit) = guard.get(&features)
+            && let Some(hit) = guard.get(&key)
         {
             return hit.clone();
         }
-        let js = StagedShell::new(minify_js(&emit_isolated_variant(features, true), true));
+        let js = StagedShell::new(minify_source(
+            &emit_isolated_variant(features, true),
+            true,
+            true,
+        ));
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(features, js.clone());
+            guard.insert(key, js.clone());
         }
         return js;
     }
@@ -660,7 +684,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
+    let lazy = !staged || features != features.without_lazy_adapters();
     out.push_str(core::TOP_LEVEL_CORE);
+    if lazy {
+        out.push_str(core::LAZY_GLOBALS);
+    }
     out.push_str(&events::writers());
     out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
     if staged {
@@ -689,6 +717,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
 
     let module = out;
     let mut setup = String::new();
+    if !lazy {
+        setup.push_str(core::NO_LAZY_CONFIG);
+    }
     setup.push_str(loader::ISOLATED);
     setup.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
     setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
@@ -714,6 +745,13 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !staged {
         out.push_str(core::IMMEDIATE_FRAME_CALLS);
     }
+    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
+    let network = !staged || has_network_caps;
+    out.push_str(if network {
+        core::MOUNT_BROKER_NETWORK
+    } else {
+        core::LOCAL_ONLY
+    });
     out.push_str(core::MOUNT_BROKER_HELPERS);
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
     if features.has_hydration || !staged {
@@ -742,6 +780,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
+    out.push_str(if lazy {
+        core::MOUNT_LAZY
+    } else {
+        core::NO_LAZY
+    });
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
@@ -806,10 +849,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         }
         out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
     }
-    out.push_str(core::MOUNT_WIRE);
+    if network {
+        out.push_str(core::MOUNT_WIRE);
+    }
 
     // 6. Capabilities & direct brokered fetch
-    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if has_network_caps {
         if staged {
             out.push_str(staged::NETWORK);
@@ -871,7 +915,10 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     let handlers = out;
     let mut boot = String::new();
     // 9. Broker security probes, initial mount, and unmount
-    boot.push_str(core::MOUNT_PROBES);
+    boot.push_str(core::AMBIENT_PROBE);
+    if network {
+        boot.push_str(core::MOUNT_PROBES);
+    }
     if features.has_wasm_caps {
         if features.has_hydration {
             boot.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
@@ -950,7 +997,7 @@ mod tests {
                 } else {
                     emit_for_unminified(features)
                 };
-                let min = minify_js(&raw, true);
+                let min = minify_source(&raw, true, staged);
                 assert!(!min.is_empty() && min.len() < raw.len());
                 let name = format!("{label}-{mask:04x}");
                 let (lines, generated) = audit::count(&raw);
@@ -1003,6 +1050,9 @@ mod tests {
             core::MOUNT_PER_ACTOR_STATE_AND_HELPERS,
             staged::EFFECTS,
             core::MOUNT_RETIRE,
+            core::MOUNT_BROKER_NETWORK,
+            core::LOCAL_ONLY,
+            core::AMBIENT_PROBE,
             core::MOUNT_BROKER_HELPERS,
             core::MOUNT_BROKER_INIT_RELAYS,
             events::HYDRATION_EVENTS,
@@ -1012,6 +1062,10 @@ mod tests {
             history::ALLOW_NAV_STUB,
             core::MOUNT_DOM_HELPERS,
             services::MOUNT_CLIPBOARD_PRINT_HELPERS,
+            core::LAZY_GLOBALS,
+            core::MOUNT_LAZY,
+            core::NO_LAZY_CONFIG,
+            core::NO_LAZY,
             core::MOUNT_HOST_VIEW_OPEN,
             timers::HOST_VIEW_TIMERS_SHORTCUTS,
             history::HOST_VIEW_NAVIGATION_GUARD,
@@ -1056,8 +1110,8 @@ mod tests {
             .chain([0x10a0, 0x1ba0])
         {
             let features = DomShellFeatures::from_bitmask(mask);
-            let source = emit_isolated_variant(features.without_lazy_adapters(), true);
-            let expected = minify_js(&source, true);
+            let source = emit_isolated_variant(features, true);
+            let expected = minify_source(&source, true, true);
             assert!(expected.len() < source.len());
             let raw = staged_shell(features, false);
             let min = staged_shell(features, true);
@@ -1065,16 +1119,27 @@ mod tests {
             assert_eq!(min.sha256, crate::artifacts::digest(expected.as_bytes()));
             assert!(raw.source == source);
             assert!(min.source == expected);
+            let plain = features.without_lazy_adapters();
+            let drag = DomShellFeatures {
+                has_drag: true,
+                ..plain
+            };
+            let canvas = DomShellFeatures {
+                has_canvas: true,
+                ..plain
+            };
+            let loader = staged_shell(drag, true);
+            assert!(loader.source == staged_shell(canvas, true).source);
+            assert!(loader.source != staged_shell(plain, true).source);
             assert!(
-                staged_shell(
-                    DomShellFeatures {
-                        has_drag: true,
-                        ..features
-                    },
-                    true
-                )
-                .source
-                    == expected
+                !staged_shell(plain, false)
+                    .source
+                    .contains("function loadSriModuleScript(")
+            );
+            assert!(
+                staged_shell(canvas, false)
+                    .source
+                    .contains("function loadSriModuleScript(")
             );
             assert!(emit_for(features) != expected);
         }
@@ -1111,7 +1176,7 @@ mod tests {
                 "old isolated path leaked into staged CSR: {old}"
             );
         }
-        for js in [&src, &minify_js(&src, true)] {
+        for js in [&src, &minify_source(&src, true, true)] {
             let allocator = oxc_allocator::Allocator::default();
             let parsed =
                 oxc_parser::Parser::new(&allocator, js, oxc_span::SourceType::mjs()).parse();

@@ -205,6 +205,7 @@ enum WasmRuntimeRole {
     },
     Broker {
         per_actor_isolation: bool,
+        host_abi_version: Option<u32>,
     },
 }
 
@@ -706,6 +707,7 @@ fn validate_parsed_wasm_role(
         }
         WasmRuntimeRole::Broker {
             per_actor_isolation,
+            host_abi_version,
         } => {
             let abi_idx = require_wasm_func_export(parsed, "broker_abi_version", P0, R1, label)?;
             let abi = parsed.func_const_i32(abi_idx).ok_or_else(|| {
@@ -762,34 +764,35 @@ fn validate_parsed_wasm_role(
                 ));
             }
 
+            // Only a versioned, isolated host may omit immediate entry points.
+            // Select by the requested role, never by probing for missing exports.
+            if let Some(version) = host_abi_version {
+                if !per_actor_isolation {
+                    return Err(format!(
+                        "{label}: the host protocol requires isolated actors"
+                    ));
+                }
+                validate_host_exports(parsed, version, label)?;
+            }
             for (name, params, results) in [
                 ("broker_input_ptr", P1, R1),
-                ("broker_neutral_input_ptr", P1, R1),
                 ("broker_wfrm_input_ptr", P1, R1),
                 ("broker_replay_input_ptr", P1, R1),
                 ("broker_transport_input_ptr", P1, R1),
                 ("broker_output_ptr", P0, R1),
                 ("broker_output_len", P0, R1),
-                ("broker_frame_count", P0, R1),
-                ("broker_reset", P0, R1),
                 ("broker_init", P1, R1),
                 ("broker_check_plan", P1, R1),
                 ("broker_step", P1, R1),
                 ("broker_check_data", P1, R1),
-                ("broker_admit_dispatch", P1, R1),
-                ("broker_execute_trace", P1, R1),
-                ("broker_evaluate_neutral_response", P1, R1),
                 ("broker_validate_credentials", P1, R1),
-                ("broker_admit_host_op", P1, R1),
                 ("broker_init_host_grants", P1, R1),
                 ("broker_admit_host_op_cached", P3, R1),
                 ("broker_init_replay_ops", P1, R1),
                 ("broker_validate_slot_table", P1, R1),
-                ("broker_admit_dom_op", P1, R1),
                 ("broker_admit_capability_pin", P1, R1),
                 ("broker_init_dom_slots", P1, R1),
                 ("broker_reset_actor_dom", P1, R1),
-                ("broker_validate_frame", P2, R1),
                 ("broker_adopt_subtree", P2, R1),
                 ("broker_hydration_begin", P1, R1),
                 ("broker_hydration_mark_actor_bound", P1, R1),
@@ -800,17 +803,37 @@ fn validate_parsed_wasm_role(
                 ("broker_lower_transport_request", P1, R1),
                 ("broker_check_request_budget", P1, R1),
                 ("broker_measure_response_headers", P1, R1),
-                ("broker_match_stream_start", P1, R1),
             ] {
                 require_wasm_func_export(parsed, name, params, results, label)?;
             }
-
+            if host_abi_version.is_none() {
+                for (name, params, results) in [
+                    ("broker_neutral_input_ptr", P1, R1),
+                    ("broker_frame_count", P0, R1),
+                    ("broker_reset", P0, R1),
+                    ("broker_admit_dispatch", P1, R1),
+                    ("broker_execute_trace", P1, R1),
+                    ("broker_evaluate_neutral_response", P1, R1),
+                    ("broker_admit_host_op", P1, R1),
+                    ("broker_admit_dom_op", P1, R1),
+                    ("broker_validate_frame", P2, R1),
+                    ("broker_match_stream_start", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
             if per_actor_isolation {
+                for (name, params, results) in [
+                    ("broker_init_relays", P1, R1),
+                    ("broker_retire_actor", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+            if per_actor_isolation && host_abi_version.is_none() {
                 for (name, params, results) in [
                     ("broker_check_relay_coverage", P1, R1),
                     ("broker_check_routing_tables_covered", P1, R1),
-                    ("broker_init_relays", P1, R1),
-                    ("broker_retire_actor", P1, R1),
                     ("broker_begin_relay_drain", P0, R1),
                     ("broker_route_store_write", P1, R1),
                     ("broker_route_store_write_batch", P1, R1),
@@ -3916,6 +3939,7 @@ impl WasmBundle {
             broker_fname,
             WasmRuntimeRole::Broker {
                 per_actor_isolation: is_per_actor,
+                host_abi_version: next_manifest.host_abi_version,
             },
         ));
 
@@ -4054,12 +4078,6 @@ impl WasmBundle {
             let (_, _, parsed) = loaded.get(filename).expect("loaded runtime");
             validate_parsed_wasm_role(parsed, *role, &src.display().to_string())
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-            if let WasmRuntimeRole::Broker { .. } = role
-                && let Some(version) = next_manifest.host_abi_version
-            {
-                validate_host_exports(parsed, version, filename)
-                    .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-            }
         }
 
         let mut next_binary_files = self.binary_files.clone();
@@ -4433,18 +4451,15 @@ fn load_runtime_from_dir(
         .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
     if matches!(role, WasmRuntimeRole::Broker { .. })
         && let Some(entry) = catalog.and_then(|c| c.broker.as_ref())
-        && let Some(version) = entry.host_abi_version
+        && entry.host_abi_version.is_some()
+        && entry.filename != filename
     {
-        if entry.filename != filename {
-            return Err(Diagnostic::new(
-                "WASM_RUNTIME_PIN_CONFLICT",
-                "staged broker must match the selected runtime_catalog filename",
-                0,
-                0,
-            ));
-        }
-        validate_host_exports(parsed, version, filename)
-            .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
+        return Err(Diagnostic::new(
+            "WASM_RUNTIME_PIN_CONFLICT",
+            "staged broker must match the selected runtime_catalog filename",
+            0,
+            0,
+        ));
     }
     Ok((bytes.len(), sha256.clone()))
 }
@@ -5090,6 +5105,7 @@ fn emit_bundle_scoped(
                 broker_fname,
                 WasmRuntimeRole::Broker {
                     per_actor_isolation: is_per_actor,
+                    host_abi_version,
                 },
                 &mut loaded_cache,
                 options.runtime_catalog.as_ref(),
@@ -7661,6 +7677,7 @@ app "NoValidateFailClosed" {
                 "crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm",
                 WasmRuntimeRole::Broker {
                     per_actor_isolation: true,
+                    host_abi_version: None,
                 },
             ),
         ];

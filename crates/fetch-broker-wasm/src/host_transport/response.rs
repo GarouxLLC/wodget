@@ -63,7 +63,7 @@ impl Attempts {
             Observation::StreamStart(bytes) => {
                 if !net.streaming()
                     || net.receipt != Receipt::Waiting
-                    || !self.0.contains(&(id, attempt))
+                    || !self.0.contains_key(&(id, attempt))
                 {
                     return Err(ERR_PROTOCOL);
                 }
@@ -77,7 +77,7 @@ impl Attempts {
                 out.extend(start.match_count.to_le_bytes());
             }
             Observation::Response(bytes) => {
-                if !self.0.contains(&(id, attempt)) {
+                if !self.0.contains_key(&(id, attempt)) {
                     return Err(ERR_PROTOCOL);
                 }
                 let decision = decide(table, bytes, net.route.driver, attempt)?;

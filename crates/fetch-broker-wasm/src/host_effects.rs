@@ -67,7 +67,7 @@ pub(crate) struct Effects {
     tables: Tables,
     issued: u32,
     live: Rows<u32, Target>,
-    handles: BTreeMap<Key, u32>,
+    handles: Rows<Key, u32>,
     readers: crate::host_transport::Readers,
 }
 
@@ -136,7 +136,7 @@ impl Effects {
             issued: self.issued,
             ..Default::default()
         };
-        let mut touched = BTreeMap::new();
+        let mut touched = Rows::<Key, Option<u32>>::default();
         for (index, intent) in intents.iter().enumerate() {
             let local = match *intent {
                 Intent::Timer { local, .. }
@@ -144,9 +144,7 @@ impl Effects {
                 | Intent::Cancel(local) => local,
             };
             let key = (owner.actor, local);
-            let active = touched
-                .entry(key)
-                .or_insert_with(|| self.handles.get(&key).copied());
+            let active = touched.or_insert_with(key, || self.handles.get(&key).copied());
             if let Some(handle) = active.take()
                 && delta.added.remove(&handle).is_none()
             {
