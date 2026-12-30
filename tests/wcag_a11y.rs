@@ -1132,3 +1132,379 @@ app "CondMain" {
         "A11Y_PAGE_METADATA"
     );
 }
+
+#[test]
+fn p1_4_per_theme_transitive_token_aliases_and_unresolved_dark_overrides() {
+    // 1. Dark overrides base tokens (`--ink`, `--surface-base`) without redeclaring
+    //    `--text: var(--ink)` or `--bg: var(--surface-base)`: dark theme MUST resolve
+    //    transitively to `#222222` on `#111111` (1.19:1 < 4.5:1) and fail `A11Y_TOKEN_CONTRAST`!
+    let bad_dark_alias = r#"
+app "DarkAliasLowContrast" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  tokens {
+    light {
+      --ink: #111111;
+      --surface-base: #ffffff;
+      --text: var(--ink);
+      --bg: var(--surface-base);
+    }
+    dark {
+      --ink: #222222;
+      --surface-base: #111111;
+    }
+  }
+  actor main { view in c { <div><h1>Title</h1><p>Hello</p></div> } }
+}
+"#;
+    let err = check_strict_wcag(bad_dark_alias, &["main"])
+        .err()
+        .expect("dark transitive alias low contrast must fail");
+    assert_eq!(err.code, "A11Y_TOKEN_CONTRAST");
+    assert!(
+        err.message.contains("dark theme"),
+        "expected dark theme diagnostic, got: {}",
+        err.message
+    );
+
+    // 2. Compliant transitive aliases across light & dark (with 2-hop chain) PASS!
+    let good_dark_alias = r#"
+app "DarkAliasGoodContrast" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  tokens {
+    light {
+      --raw-ink: #111111;
+      --ink: var(--raw-ink);
+      --surface-base: #ffffff;
+      --text: var(--ink);
+      --bg: var(--surface-base);
+    }
+    dark {
+      --raw-ink: #f0f4f2;
+      --surface-base: #111614;
+    }
+  }
+  actor main { view in c { <div><h1>Title</h1><p>Hello</p></div> } }
+}
+"#;
+    let ok_ledger = check_strict_wcag(good_dark_alias, &["main"])
+        .expect("compliant multi-hop transitive light/dark aliases must pass");
+    assert!(ok_ledger.tier1_static.passed);
+    let contrast_rule = ok_ledger
+        .tier1_static
+        .rules
+        .iter()
+        .find(|r| r.code == "A11Y_TOKEN_CONTRAST")
+        .unwrap();
+    assert_eq!(contrast_rule.status, "pass");
+    assert!(ok_ledger.tier3_human_review.unresolved_contrast.is_empty());
+
+    // 3. Dark override changes `--text` from light `#111111` to a non-color / dynamic
+    //    `color-mix(...)`: MUST NOT retain light `#111111` in dark AND MUST NOT report
+    //    `A11Y_TOKEN_CONTRAST` as `"pass"` — reports `"unresolved"` in ledger!
+    let unresolved_dark = r#"
+app "DarkUnresolvedOverride" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  tokens {
+    light {
+      --bg: #ffffff;
+      --text: #111111;
+    }
+    dark {
+      --bg: #111111;
+      --text: color-mix(in srgb, #ffffff 80%, #888888);
+    }
+  }
+  actor main { view in c { <div><h1>Title</h1><p>Hello</p></div> } }
+}
+"#;
+    let parsed_unres = parser::parse(unresolved_dark).unwrap();
+    let policy = policy_for(&["main"]);
+    let checked_unres = check_profile_with_options(
+        &parsed_unres,
+        &policy,
+        Profile::Uix1,
+        CheckOptions::default(),
+    )
+    .expect("non-color dark override parses cleanly");
+    let ledger = checked_unres.a11y_ledger();
+    // Crucial: must NOT have falsely emitted a violation from inherited light `#111111` on dark `#111111`!
+    assert_eq!(
+        ledger.tier1_static.violation_count, 0,
+        "inherited light color must be cleared when dark overrides token to non-color"
+    );
+    // Crucial: must NOT report pass!
+    assert!(
+        !ledger.tier1_static.passed,
+        "unresolved contrast must not mark tier1_static.passed = true"
+    );
+    let rule = ledger
+        .tier1_static
+        .rules
+        .iter()
+        .find(|r| r.code == "A11Y_TOKEN_CONTRAST")
+        .unwrap();
+    assert_eq!(rule.status, "unresolved");
+    assert!(
+        ledger
+            .tier3_human_review
+            .unresolved_contrast
+            .iter()
+            .any(|u| u.scheme == "dark" && u.subject.contains("--text")),
+        "ledger must record unresolved dark --text/--bg contrast item"
+    );
+
+    // 4. Duplicate declaration cascade order: later declaration wins in light theme.
+    let cascade_override = r#"
+app "CascadeOverride" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  tokens {
+    light {
+      --bg: #ffffff;
+      --text: #eeeeee;
+      --text: #111111;
+    }
+  }
+  actor main { view in c { <div><h1>Title</h1><p>Hello</p></div> } }
+}
+"#;
+    assert!(
+        check_strict_wcag(cascade_override, &["main"])
+            .expect("later compliant cascade declaration wins")
+            .tier1_static
+            .passed
+    );
+}
+
+#[test]
+fn p2_3_exact_keyed_ref_matching_component_scope_isolation_and_branch_names() {
+    // 1. Mismatched literal keys on a keyed ref (`fields["email"]` vs `fields["password"]`)
+    //    MUST NOT match in either IR or AST!
+    let mismatched_keys = r#"
+app "MismatchedKeyedRef" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    refs fields: element_ref<text_input> keyed text;
+    state pw: text = "";
+    view in c {
+      <div>
+        <h1>Login</h1>
+        <label for={fields["email"]}>Email</label>
+        <input ref={fields["password"]} type="text" bind:value={pw}>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(mismatched_keys, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+    let (ast_diags, _) = analyse_ast(&parser::parse(mismatched_keys).unwrap(), "en", true);
+    assert!(ast_diags.iter().any(|d| d.code == "A11Y_CONTROL_LABEL"));
+
+    // 2. Matching literal keys (`fields["email"]` == `fields["email"]`) PASS!
+    let matched_keys = r#"
+app "MatchedKeyedRef" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    refs fields: element_ref<text_input> keyed text;
+    state email: text = "";
+    view in c {
+      <div>
+        <h1>Login</h1>
+        <label for={fields["email"]}>Email</label>
+        <input ref={fields["email"]} type="text" bind:value={email}>
+      </div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(matched_keys, &["main"])
+            .expect("matching keyed ref must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 3. Distinct loop-item / variable keys MUST NOT match!
+    let mismatched_var_keys = r#"
+app "MismatchedVarKeys" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    refs fields: element_ref<text_input> keyed text;
+    state key_a: text = "a";
+    state key_b: text = "b";
+    state val: text = "";
+    view in c {
+      <div>
+        <h1>Form</h1>
+        <label for={fields[key_a]}>Field A</label>
+        <input ref={fields[key_b]} type="text" bind:value={val}>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(mismatched_var_keys, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+    let (ast_var_diags, _) = analyse_ast(&parser::parse(mismatched_var_keys).unwrap(), "en", true);
+    assert!(ast_var_diags.iter().any(|d| d.code == "A11Y_CONTROL_LABEL"));
+
+    // 4. Component-instance scope isolation: Instance 1 has `<label for={inp}>`,
+    //    Instance 2 has `show_label = false` -> Instance 1 MUST NOT satisfy Instance 2!
+    let sibling_instances = r#"
+app "SiblingComponentScopeIsolation" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  component Field {
+    prop show_label: bool;
+    state text_val: text = "";
+    ref inp: element_ref<text_input>;
+    action set_text(v: text) { set text_val = v; }
+    view {
+      <div>
+        {#if show_label}
+          <label for={inp}>Name</label>
+        {/if}
+        <input ref={inp} type="text" value={text_val} on:input={set_text(event.value)}>
+      </div>
+    }
+  }
+  actor main {
+    view in c {
+      <div>
+        <h1>Form</h1>
+        <Field show_label={true}></Field>
+        <Field show_label={false}></Field>
+      </div>
+    }
+  }
+}
+"#;
+    let sib_err = check_strict_wcag(sibling_instances, &["main"]).unwrap_err();
+    assert_eq!(sib_err.code, "A11Y_CONTROL_LABEL", "got: {sib_err:?}");
+
+    // 5. Branch-dependent empty `aria-label` and `aria-labelledby` rejected consistently
+    //    across `<input>`, `<svg>`, `<button>`, and `<a>` (both IR and AST)!
+    for (label, expected_code, body) in [
+        (
+            "input branch-empty aria-label",
+            "A11Y_CONTROL_LABEL",
+            r#"<input type="text" bind:value={v} aria-label={if ok then "Email" else ""}>"#,
+        ),
+        (
+            "input branch-empty aria-labelledby",
+            "A11Y_CONTROL_LABEL",
+            r#"<input type="text" bind:value={v} aria-labelledby={if ok then [lbl_ref] else empty_refs}>"#,
+        ),
+        (
+            "input empty aria-labelledby list",
+            "A11Y_CONTROL_LABEL",
+            r#"<input type="text" bind:value={v} aria-labelledby={[]}>"#,
+        ),
+        (
+            "svg branch-empty aria-label",
+            "A11Y_SVG_LABEL",
+            r#"<svg viewBox="0 0 16 16" aria-label={if ok then "Logo" else ""}></svg>"#,
+        ),
+        (
+            "svg branch-empty aria-labelledby",
+            "A11Y_SVG_LABEL",
+            r#"<svg viewBox="0 0 16 16" aria-labelledby={if ok then [lbl_ref] else []}></svg>"#,
+        ),
+        (
+            "button branch-empty aria-labelledby",
+            "A11Y_INTERACTIVE_NAME",
+            r#"<button type="button" aria-labelledby={if ok then [lbl_ref] else []}></button>"#,
+        ),
+        (
+            "link empty aria-labelledby",
+            "A11Y_INTERACTIVE_NAME",
+            r#"<a aria-labelledby={[]}></a>"#,
+        ),
+    ] {
+        let src = format!(
+            r#"
+app "BranchNameCase" {{
+  layout workspace {{ <main><actor-slot name="c" /></main> }}
+  actor main {{
+    ref lbl_ref: element_ref<element>;
+    state ok: bool = true;
+    state v: text = "";
+    view in c {{
+      <div>
+        <h1 ref={{lbl_ref}}>Heading</h1>
+        {body}
+      </div>
+    }}
+  }}
+}}
+"#
+        );
+        let src = src.replace("empty_refs", "[]");
+        let ir_err = check_strict_wcag(&src, &["main"])
+            .err()
+            .unwrap_or_else(|| panic!("{label}: IR check must fail with {expected_code}"));
+        assert_eq!(
+            ir_err.code, expected_code,
+            "{label}: IR code mismatch ({ir_err:?})"
+        );
+        let (ast_diags, _) = analyse_ast(&parser::parse(&src).unwrap(), "en", true);
+        assert!(
+            ast_diags.iter().any(|d| d.code == expected_code),
+            "{label}: AST check must also emit {expected_code}"
+        );
+    }
+
+    // 5b. AST-level `<svg><title>` non-empty & branch-dependent checks.
+    for (label, body) in [
+        (
+            "svg empty title",
+            r#"<svg viewBox="0 0 16 16"><title></title></svg>"#,
+        ),
+        (
+            "svg branch-empty title",
+            r#"<svg viewBox="0 0 16 16"><title>{if ok then "Chart" else ""}</title></svg>"#,
+        ),
+    ] {
+        let src = format!(
+            r#"app "SvgTitleAst" {{ layout workspace {{ <main><actor-slot name="c" /></main> }} actor main {{ state ok: bool = true; view in c {{ <div><h1>H</h1>{body}</div> }} }} }}"#
+        );
+        let (ast_diags, _) = analyse_ast(&parser::parse(&src).unwrap(), "en", true);
+        assert!(
+            ast_diags.iter().any(|d| d.code == "A11Y_SVG_LABEL"),
+            "{label}: AST check must emit A11Y_SVG_LABEL"
+        );
+    }
+
+    // 6. Positive branch-guaranteed names PASS on all controls!
+    let good_branch_names = r#"
+app "GoodBranchNames" {
+  layout workspace { <main><actor-slot name="c" /></main> }
+  actor main {
+    ref lbl_ref: element_ref<element>;
+    state ok: bool = true;
+    state v: text = "";
+    view in c {
+      <div>
+        <h1 ref={lbl_ref}>Heading</h1>
+        <input type="text" bind:value={v} aria-label={if ok then "Email" else "Work Email"}>
+        <svg viewBox="0 0 16 16" aria-label={if ok then "Chart A" else "Chart B"}></svg>
+        <button type="button" aria-labelledby={if ok then [lbl_ref] else [lbl_ref]}></button>
+      </div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(good_branch_names, &["main"])
+            .expect("non-empty branch-guaranteed names must pass")
+            .tier1_static
+            .passed
+    );
+}

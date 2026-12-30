@@ -159,6 +159,18 @@ pub struct Tier3HumanReviewChecklist {
     pub link_labels: Vec<HumanReviewItem>,
     pub error_copy: Vec<HumanReviewItem>,
     pub composite_widgets: Vec<HumanReviewWidget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_contrast: Vec<UnresolvedContrastReview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedContrastReview {
+    pub scheme: String,
+    pub subject: String,
+    pub foreground: String,
+    pub background: String,
+    pub reason: String,
+    pub wcag_sc: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,11 +311,12 @@ pub fn analyse_ir(
     for actor in &ir_program.actors {
         let mut actor_heading = heading_mask;
         if !actor.view.is_empty() {
-            let labels = collect_ir_label_targets(&actor.view);
+            let labels = collect_ir_label_targets(&actor.view, &[]);
             ctx.walk_ir_nodes(
                 &actor.view,
                 &actor.name,
                 "view",
+                &[],
                 &labels,
                 false,
                 &mut has_main,
@@ -312,12 +325,13 @@ pub fn analyse_ir(
         }
         for surface in &actor.surfaces {
             let mut surface_heading = heading_mask;
-            let labels = collect_ir_label_targets(&surface.view);
+            let labels = collect_ir_label_targets(&surface.view, &[]);
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ir_nodes(
                 &surface.view,
                 &actor.name,
                 &branch,
+                &[],
                 &labels,
                 false,
                 &mut has_main,
@@ -431,36 +445,130 @@ impl LabelTargets {
     }
 }
 
-fn expr_ref_key_ir(expr: &ir::Expr) -> Option<String> {
+fn format_scope_path(scope_path: &[usize]) -> String {
+    if scope_path.is_empty() {
+        return "root".to_owned();
+    }
+    let mut out = String::from("s");
+    for id in scope_path {
+        out.push('/');
+        out.push_str(&id.to_string());
+    }
+    out
+}
+
+fn canonical_value_key(v: &Value) -> String {
+    match v {
+        Value::Text(s) => format!("t:{s:?}"),
+        Value::Number(n) => format!("n:{}", n.to_bits()),
+        Value::Bool(b) => format!("b:{b}"),
+        Value::Null => "null".to_owned(),
+        Value::List(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_value_key).collect();
+            format!("list:[{}]", inner.join(","))
+        }
+        Value::Object(fields) => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(k, val)| format!("{k}:{}", canonical_value_key(val)))
+                .collect();
+            format!("obj:{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn canonical_ir_expr_key(expr: &ir::Expr, scope_path: &[usize], depth: usize) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
     match &expr.kind {
+        ir::ExprKind::Literal(v) => Some(format!("lit({})", canonical_value_key(v))),
+        ir::ExprKind::Source(source_ref) => Some(format!("src({source_ref:?})")),
+        ir::ExprKind::Derived { index, name } => Some(format!("der({index},{name})")),
+        ir::ExprKind::Field(base, f) => {
+            let b = canonical_ir_expr_key(base, scope_path, depth + 1)?;
+            Some(format!("fld({b},{f})"))
+        }
         ir::ExprKind::Reference {
             owner,
             declaration,
             key,
         } => {
-            let owner_k = owner
-                .as_deref()
-                .and_then(expr_ref_key_ir)
-                .unwrap_or_default();
-            let has_key = if key.is_some() { "[]" } else { "" };
-            Some(format!("ref:{owner_k}:{declaration}{has_key}"))
+            let owner_part = match owner.as_deref() {
+                Some(o) => format!("own({})", canonical_ir_expr_key(o, scope_path, depth + 1)?),
+                None => format!("scope({})", format_scope_path(scope_path)),
+            };
+            let key_part = match key.as_deref() {
+                Some(k) => format!("[{}]", canonical_ir_expr_key(k, scope_path, depth + 1)?),
+                None => String::new(),
+            };
+            Some(format!("ref({owner_part},{declaration}{key_part})"))
         }
-        ir::ExprKind::Source(source_ref) => Some(format!("src:{source_ref:?}")),
-        ir::ExprKind::Field(base, f) => expr_ref_key_ir(base).map(|b| format!("{b}.{f}")),
+        ir::ExprKind::Binary(op, l, r) => {
+            let lk = canonical_ir_expr_key(l, scope_path, depth + 1)?;
+            let rk = canonical_ir_expr_key(r, scope_path, depth + 1)?;
+            Some(format!("bin({op:?},{lk},{rk})"))
+        }
+        ir::ExprKind::Unary(op, x) => {
+            let xk = canonical_ir_expr_key(x, scope_path, depth + 1)?;
+            Some(format!("un({op:?},{xk})"))
+        }
+        ir::ExprKind::Call(name, args) => {
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                parts.push(canonical_ir_expr_key(a, scope_path, depth + 1)?);
+            }
+            Some(format!("call({name},{})", parts.join(",")))
+        }
+        _ => None,
+    }
+}
+
+fn expr_ref_key_ir(expr: &ir::Expr, scope_path: &[usize]) -> Option<String> {
+    canonical_ir_expr_key(expr, scope_path, 0)
+}
+
+fn canonical_ast_expr_key(expr: &ast::Expr, depth: usize) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    match &expr.kind {
+        ast::ExprKind::Name(n) => Some(format!("name({n})")),
+        ast::ExprKind::Literal(v) => Some(format!("lit({})", canonical_value_key(v))),
+        ast::ExprKind::Field(base, f) => {
+            let b = canonical_ast_expr_key(base, depth + 1)?;
+            Some(format!("fld({b},{f})"))
+        }
+        ast::ExprKind::Index(base, idx) => {
+            let b = canonical_ast_expr_key(base, depth + 1)?;
+            let k = canonical_ast_expr_key(idx, depth + 1)?;
+            Some(format!("idx({b},{k})"))
+        }
+        ast::ExprKind::Binary(op, l, r) => {
+            let lk = canonical_ast_expr_key(l, depth + 1)?;
+            let rk = canonical_ast_expr_key(r, depth + 1)?;
+            Some(format!("bin({op:?},{lk},{rk})"))
+        }
+        ast::ExprKind::Unary(op, x) => {
+            let xk = canonical_ast_expr_key(x, depth + 1)?;
+            Some(format!("un({op:?},{xk})"))
+        }
+        ast::ExprKind::Call(name, args) => {
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                parts.push(canonical_ast_expr_key(a, depth + 1)?);
+            }
+            Some(format!("call({name},{})", parts.join(",")))
+        }
         _ => None,
     }
 }
 
 fn expr_ref_key_ast(expr: &ast::Expr) -> Option<String> {
-    match &expr.kind {
-        ast::ExprKind::Name(n) => Some(n.clone()),
-        ast::ExprKind::Field(base, f) => expr_ref_key_ast(base).map(|b| format!("{b}.{f}")),
-        ast::ExprKind::Index(base, _) => expr_ref_key_ast(base).map(|b| format!("{b}[]")),
-        _ => None,
-    }
+    canonical_ast_expr_key(expr, 0)
 }
 
-fn collect_ir_label_targets_into(nodes: &[ir::Node], out: &mut LabelTargets) {
+fn collect_ir_label_targets_into(nodes: &[ir::Node], scope_path: &[usize], out: &mut LabelTargets) {
     for node in nodes {
         match node {
             ir::Node::Element {
@@ -477,24 +585,48 @@ fn collect_ir_label_targets_into(nodes: &[ir::Node], out: &mut LabelTargets) {
                         out.static_for_ids.insert(id.clone());
                     }
                     if let Some(expr) = dynamic.get("for")
-                        && let Some(key) = expr_ref_key_ir(expr)
+                        && let Some(key) = expr_ref_key_ir(expr, scope_path)
                     {
                         out.dynamic_for_refs.insert(key);
                     }
                 }
-                collect_ir_label_targets_into(children, out);
+                collect_ir_label_targets_into(children, scope_path, out);
             }
-            ir::Node::Fragment { children, .. } | ir::Node::Scope { children, .. } => {
-                collect_ir_label_targets_into(children, out);
+            ir::Node::Fragment { children, .. } => {
+                collect_ir_label_targets_into(children, scope_path, out);
+            }
+            ir::Node::Scope {
+                instance,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                // Keep component-local refs isolated per component instance (`UseId`)
+                // so sibling instances never cross-satisfy each other's `<label for=...>`.
+                // Exported ref aliases are translated explicitly across the boundary.
+                let mut child_scope = scope_path.to_vec();
+                child_scope.push(instance.0);
+                let child_labels = collect_ir_label_targets(children, &child_scope);
+                out.static_for_ids
+                    .extend(child_labels.static_for_ids.iter().cloned());
+                for alias in reference_aliases {
+                    if let (Some(exp_k), Some(cons_k)) = (
+                        expr_ref_key_ir(&alias.exported, &child_scope),
+                        expr_ref_key_ir(&alias.consumer, scope_path),
+                    ) && child_labels.dynamic_for_refs.contains(&exp_k)
+                    {
+                        out.dynamic_for_refs.insert(cons_k);
+                    }
+                }
             }
             ir::Node::If {
                 condition, yes, no, ..
             } => match ir_const_bool(condition) {
-                Some(true) => collect_ir_label_targets_into(yes, out),
-                Some(false) => collect_ir_label_targets_into(no, out),
+                Some(true) => collect_ir_label_targets_into(yes, scope_path, out),
+                Some(false) => collect_ir_label_targets_into(no, scope_path, out),
                 None => {
-                    let both =
-                        collect_ir_label_targets(yes).intersect_with(&collect_ir_label_targets(no));
+                    let both = collect_ir_label_targets(yes, scope_path)
+                        .intersect_with(&collect_ir_label_targets(no, scope_path));
                     out.static_for_ids.extend(both.static_for_ids);
                     out.dynamic_for_refs.extend(both.dynamic_for_refs);
                 }
@@ -507,9 +639,9 @@ fn collect_ir_label_targets_into(nodes: &[ir::Node], out: &mut LabelTargets) {
     }
 }
 
-fn collect_ir_label_targets(nodes: &[ir::Node]) -> LabelTargets {
+fn collect_ir_label_targets(nodes: &[ir::Node], scope_path: &[usize]) -> LabelTargets {
     let mut out = LabelTargets::default();
-    collect_ir_label_targets_into(nodes, &mut out);
+    collect_ir_label_targets_into(nodes, scope_path, &mut out);
     out
 }
 
@@ -574,6 +706,7 @@ struct Collector<'a> {
     require_wcag_aa: bool,
     diagnostics: Vec<Diagnostic>,
     findings: Vec<A11yFinding>,
+    unresolved_contrast_count: usize,
     review: Tier3HumanReviewChecklist,
 }
 
@@ -584,6 +717,7 @@ impl<'a> Collector<'a> {
             require_wcag_aa,
             diagnostics: Vec::new(),
             findings: Vec::new(),
+            unresolved_contrast_count: 0,
             review: Tier3HumanReviewChecklist::default(),
         }
     }
@@ -705,6 +839,7 @@ impl<'a> Collector<'a> {
         nodes: &[ir::Node],
         actor: &str,
         branch: &str,
+        scope_path: &[usize],
         labels: &LabelTargets,
         in_label: bool,
         has_main: &mut bool,
@@ -804,14 +939,8 @@ impl<'a> Collector<'a> {
                     // Rule 2: A11Y_SVG_LABEL
                     if tag == "svg" {
                         let decorative = is_decorative_static(&attrs);
-                        let has_label = attrs
-                            .get("aria-label")
-                            .is_some_and(|v| !v.trim().is_empty())
-                            || dynamic.contains_key("aria-label")
-                            || attrs.contains_key("aria-labelledby")
-                            || dynamic.contains_key("aria-labelledby")
-                            || ir_has_title_child(children);
-                        if !decorative && !has_label {
+                        let (lbl_ok, lbl_text, lbl_dyn) = ir_svg_label(&attrs, dynamic, children);
+                        if !decorative && !lbl_ok {
                             self.emit(
                                 "A11Y_SVG_LABEL",
                                 &["1.1.1"],
@@ -821,18 +950,13 @@ impl<'a> Collector<'a> {
                                 actor,
                                 branch,
                             );
-                        } else if !decorative && has_label {
+                        } else if !decorative && lbl_ok {
                             self.review.alt_texts.push(HumanReviewItem {
                                 actor: actor.to_owned(),
                                 branch: branch.to_owned(),
                                 tag: "svg".into(),
-                                text: attrs
-                                    .get("aria-label")
-                                    .copied()
-                                    .unwrap_or("{dynamic}")
-                                    .to_owned(),
-                                dynamic: dynamic.contains_key("aria-label")
-                                    || dynamic.contains_key("aria-labelledby"),
+                                text: lbl_text,
+                                dynamic: lbl_dyn,
                                 wcag_sc: vec!["1.1.1".into()],
                             });
                         }
@@ -849,15 +973,13 @@ impl<'a> Collector<'a> {
                                 .is_some_and(|id| labels.static_for_ids.contains(*id));
                             let ref_matched = dynamic
                                 .get("ref")
-                                .and_then(expr_ref_key_ir)
+                                .and_then(|e| expr_ref_key_ir(e, scope_path))
                                 .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
-                            let aria_labeled = attrs
-                                .get("aria-label")
-                                .is_some_and(|v| !v.trim().is_empty())
-                                || dynamic.contains_key("aria-label")
-                                || attrs.contains_key("aria-labelledby")
-                                || dynamic.contains_key("aria-labelledby")
-                                || attrs.get("title").is_some_and(|v| !v.trim().is_empty());
+                            let aria_labeled =
+                                ir_attr_guarantees_name(&attrs, dynamic, "aria-label").0
+                                    || ir_attr_guarantees_name(&attrs, dynamic, "aria-labelledby")
+                                        .0
+                                    || ir_attr_guarantees_name(&attrs, dynamic, "title").0;
                             if !(in_label || id_matched || ref_matched || aria_labeled) {
                                 self.emit(
                                     "A11Y_CONTROL_LABEL",
@@ -991,6 +1113,7 @@ impl<'a> Collector<'a> {
                         children,
                         actor,
                         branch,
+                        scope_path,
                         labels,
                         in_label || tag == "label",
                         has_main,
@@ -1005,6 +1128,7 @@ impl<'a> Collector<'a> {
                             yes,
                             actor,
                             branch,
+                            scope_path,
                             labels,
                             in_label,
                             has_main,
@@ -1016,6 +1140,7 @@ impl<'a> Collector<'a> {
                             no,
                             actor,
                             branch,
+                            scope_path,
                             labels,
                             in_label,
                             has_main,
@@ -1027,14 +1152,17 @@ impl<'a> Collector<'a> {
                         let mut no_heading = *last_heading;
                         let mut yes_main = *has_main;
                         let mut no_main = *has_main;
-                        let yes_labels = labels.union_with(&collect_ir_label_targets(yes));
-                        let no_labels = labels.union_with(&collect_ir_label_targets(no));
+                        let yes_labels =
+                            labels.union_with(&collect_ir_label_targets(yes, scope_path));
+                        let no_labels =
+                            labels.union_with(&collect_ir_label_targets(no, scope_path));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
                         self.walk_ir_nodes(
                             yes,
                             actor,
                             &yes_branch,
+                            scope_path,
                             &yes_labels,
                             in_label,
                             &mut yes_main,
@@ -1044,6 +1172,7 @@ impl<'a> Collector<'a> {
                             no,
                             actor,
                             &no_branch,
+                            scope_path,
                             &no_labels,
                             in_label,
                             &mut no_main,
@@ -1054,7 +1183,8 @@ impl<'a> Collector<'a> {
                     }
                 },
                 ir::Node::Each { children, .. } => {
-                    let each_labels = labels.union_with(&collect_ir_label_targets(children));
+                    let each_labels =
+                        labels.union_with(&collect_ir_label_targets(children, scope_path));
                     let mut loop_main = *has_main;
                     let mut loop_heading = *last_heading;
                     let loop_branch = format!("{branch}/each");
@@ -1062,6 +1192,7 @@ impl<'a> Collector<'a> {
                         children,
                         actor,
                         &loop_branch,
+                        scope_path,
                         &each_labels,
                         in_label,
                         &mut loop_main,
@@ -1069,19 +1200,54 @@ impl<'a> Collector<'a> {
                     );
                     *last_heading |= loop_heading;
                 }
-                ir::Node::Fragment { children, .. } | ir::Node::Scope { children, .. } => {
+                ir::Node::Fragment { children, .. } => {
                     self.walk_ir_nodes(
                         children,
                         actor,
                         branch,
+                        scope_path,
                         labels,
                         in_label,
                         has_main,
                         last_heading,
                     );
                 }
+                ir::Node::Scope {
+                    instance,
+                    reference_aliases,
+                    children,
+                    ..
+                } => {
+                    let mut child_scope = scope_path.to_vec();
+                    child_scope.push(instance.0);
+                    let mut scope_labels = collect_ir_label_targets(children, &child_scope);
+                    scope_labels
+                        .static_for_ids
+                        .extend(labels.static_for_ids.iter().cloned());
+                    // Translate parent `<label for={child_exported_ref}>` into child scope via alias.
+                    for alias in reference_aliases {
+                        if let (Some(cons_k), Some(exp_k)) = (
+                            expr_ref_key_ir(&alias.consumer, scope_path),
+                            expr_ref_key_ir(&alias.exported, &child_scope),
+                        ) && labels.dynamic_for_refs.contains(&cons_k)
+                        {
+                            scope_labels.dynamic_for_refs.insert(exp_k);
+                        }
+                    }
+                    self.walk_ir_nodes(
+                        children,
+                        actor,
+                        branch,
+                        &child_scope,
+                        &scope_labels,
+                        in_label,
+                        has_main,
+                        last_heading,
+                    );
+                }
                 ir::Node::Slot { fallback, .. } => {
-                    let fb_labels = labels.union_with(&collect_ir_label_targets(fallback));
+                    let fb_labels =
+                        labels.union_with(&collect_ir_label_targets(fallback, scope_path));
                     let mut fb_main = *has_main;
                     let mut fb_heading = *last_heading;
                     let fb_branch = format!("{branch}/slot-fallback");
@@ -1089,6 +1255,7 @@ impl<'a> Collector<'a> {
                         fallback,
                         actor,
                         &fb_branch,
+                        scope_path,
                         &fb_labels,
                         in_label,
                         &mut fb_main,
@@ -1233,14 +1400,9 @@ impl<'a> Collector<'a> {
 
                     if tag == "svg" {
                         let decorative = is_decorative_static(&attrs);
-                        let has_label = attrs
-                            .get("aria-label")
-                            .is_some_and(|v| !v.trim().is_empty())
-                            || dyn_attrs.contains_key("aria-label")
-                            || attrs.contains_key("aria-labelledby")
-                            || dyn_attrs.contains_key("aria-labelledby")
-                            || ast_has_title_child(children);
-                        if !decorative && !has_label {
+                        let (lbl_ok, lbl_text, lbl_dyn) =
+                            ast_svg_label(&attrs, &dyn_attrs, children);
+                        if !decorative && !lbl_ok {
                             self.emit(
                                 "A11Y_SVG_LABEL",
                                 &["1.1.1"],
@@ -1250,6 +1412,15 @@ impl<'a> Collector<'a> {
                                 actor,
                                 branch,
                             );
+                        } else if !decorative && lbl_ok {
+                            self.review.alt_texts.push(HumanReviewItem {
+                                actor: actor.to_owned(),
+                                branch: branch.to_owned(),
+                                tag: "svg".into(),
+                                text: lbl_text,
+                                dynamic: lbl_dyn,
+                                wcag_sc: vec!["1.1.1".into()],
+                            });
                         }
                     }
 
@@ -1265,13 +1436,15 @@ impl<'a> Collector<'a> {
                                 .get("ref")
                                 .and_then(|e| expr_ref_key_ast(e))
                                 .is_some_and(|k| labels.dynamic_for_refs.contains(&k));
-                            let aria_labeled = attrs
-                                .get("aria-label")
-                                .is_some_and(|v| !v.trim().is_empty())
-                                || dyn_attrs.contains_key("aria-label")
-                                || attrs.contains_key("aria-labelledby")
-                                || dyn_attrs.contains_key("aria-labelledby")
-                                || attrs.get("title").is_some_and(|v| !v.trim().is_empty());
+                            let aria_labeled =
+                                ast_attr_guarantees_name(&attrs, &dyn_attrs, "aria-label").0
+                                    || ast_attr_guarantees_name(
+                                        &attrs,
+                                        &dyn_attrs,
+                                        "aria-labelledby",
+                                    )
+                                    .0
+                                    || ast_attr_guarantees_name(&attrs, &dyn_attrs, "title").0;
                             if !(in_label || id_matched || ref_matched || aria_labeled) {
                                 self.emit(
                                     "A11Y_CONTROL_LABEL",
@@ -1641,12 +1814,22 @@ impl<'a> Collector<'a> {
         type ThemeEntry<'b> = (
             &'static str,
             &'b BTreeMap<String, RgbColor>,
+            &'b BTreeMap<String, String>,
             &'b BTreeMap<String, Span>,
         );
-        let mut theme_list: Vec<ThemeEntry<'_>> =
-            vec![("light", &themes.light_colors, &themes.light_spans)];
+        let mut theme_list: Vec<ThemeEntry<'_>> = vec![(
+            "light",
+            &themes.light_colors,
+            &themes.light_raw,
+            &themes.light_spans,
+        )];
         if themes.has_dark {
-            theme_list.push(("dark", &themes.dark_colors, &themes.dark_spans));
+            theme_list.push((
+                "dark",
+                &themes.dark_colors,
+                &themes.dark_raw,
+                &themes.dark_spans,
+            ));
         }
 
         // 1. Semantic token pairs in each color scheme (`--text` on `--bg`/`--surface`,
@@ -1664,7 +1847,7 @@ impl<'a> Collector<'a> {
             ("--accent-text", "--accent", 4.5, "accent text (1.4.3)"),
         ];
 
-        for (scheme_name, colors, spans) in &theme_list {
+        for (scheme_name, colors, raw_map, spans) in &theme_list {
             for &(fg_name, bg_name, min_ratio, kind) in semantic_pairs {
                 if let (Some(&fg), Some(&bg)) = (colors.get(fg_name), colors.get(bg_name)) {
                     let ratio = tokens::contrast_ratio(fg, bg);
@@ -1689,6 +1872,26 @@ impl<'a> Collector<'a> {
                             scheme_name,
                         );
                     }
+                } else if let (Some(fg_raw), Some(bg_raw)) =
+                    (raw_map.get(fg_name), raw_map.get(bg_name))
+                {
+                    // Both tokens are declared in this theme, but at least one
+                    // did not resolve to a static opaque color (e.g. dark override
+                    // to `currentColor`, gradient, `transparent`, or unresolved var).
+                    // Record honestly as unresolved rather than reporting pass.
+                    self.unresolved_contrast_count += 1;
+                    self.review
+                        .unresolved_contrast
+                        .push(UnresolvedContrastReview {
+                            scheme: (*scheme_name).to_owned(),
+                            subject: format!("tokens {fg_name} on {bg_name}"),
+                            foreground: format!("{fg_name}: {fg_raw}"),
+                            background: format!("{bg_name}: {bg_raw}"),
+                            reason: format!(
+                                "static color could not be resolved for `{fg_name}` / `{bg_name}` in {scheme_name} theme; verify via Tier 2 browser or Tier 3 manual contrast review"
+                            ),
+                            wcag_sc: vec!["1.4.3".into(), "1.4.11".into()],
+                        });
                 }
             }
 
@@ -1717,56 +1920,92 @@ impl<'a> Collector<'a> {
                     .find(|(k, _)| matches!(k.as_str(), "border-color" | "border"))
                     .map(|(_, v)| v.as_str());
 
-                let resolved_bg = bg_val.and_then(|v| resolve_css_color(v, colors));
+                let resolved_bg = bg_val.and_then(|v| resolve_css_color(v, raw_map));
                 let uses_token = |v: Option<&str>| v.is_some_and(|s| s.contains("var(--"));
 
-                if let (Some(fg_raw), Some(bg_color)) = (fg_val, resolved_bg)
+                if let (Some(fg_raw), Some(bg_raw)) = (fg_val, bg_val)
                     && (uses_token(fg_val) || uses_token(bg_val))
-                    && let Some(fg_color) = resolve_css_color(fg_raw, colors)
                 {
-                    let large = is_large_text_rule(&style.properties);
-                    let min_ratio = if large { 3.0 } else { 4.5 };
-                    let ratio = tokens::contrast_ratio(fg_color, bg_color);
-                    if ratio + 1e-9 < min_ratio {
-                        let hint = suggest_contrast_fix(fg_raw, bg_color, min_ratio, colors);
-                        self.emit(
-                            "A11Y_TOKEN_CONTRAST",
-                            &["1.4.3", "1.4.11"],
-                            format!(
-                                "{scheme_name} theme selector `{}` text ({}) on background ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1",
-                                style.selector,
-                                tokens::format_hex(fg_color),
-                                tokens::format_hex(bg_color),
-                            ),
-                            hint,
-                            style.span,
-                            "style",
-                            scheme_name,
-                        );
+                    let resolved_fg = resolve_css_color(fg_raw, raw_map);
+                    if let (Some(fg_color), Some(bg_color)) = (resolved_fg, resolved_bg) {
+                        let large = is_large_text_rule(&style.properties);
+                        let min_ratio = if large { 3.0 } else { 4.5 };
+                        let ratio = tokens::contrast_ratio(fg_color, bg_color);
+                        if ratio + 1e-9 < min_ratio {
+                            let hint = suggest_contrast_fix(fg_raw, bg_color, min_ratio, colors);
+                            self.emit(
+                                "A11Y_TOKEN_CONTRAST",
+                                &["1.4.3", "1.4.11"],
+                                format!(
+                                    "{scheme_name} theme selector `{}` text ({}) on background ({}) has contrast {ratio:.2}:1, below {min_ratio:.1}:1",
+                                    style.selector,
+                                    tokens::format_hex(fg_color),
+                                    tokens::format_hex(bg_color),
+                                ),
+                                hint,
+                                style.span,
+                                "style",
+                                scheme_name,
+                            );
+                        }
+                    } else if (uses_token(fg_val) && resolved_fg.is_none())
+                        || (uses_token(bg_val) && resolved_bg.is_none())
+                    {
+                        self.unresolved_contrast_count += 1;
+                        self.review
+                            .unresolved_contrast
+                            .push(UnresolvedContrastReview {
+                                scheme: (*scheme_name).to_owned(),
+                                subject: format!("selector `{}` text contrast", style.selector),
+                                foreground: fg_raw.to_owned(),
+                                background: bg_raw.to_owned(),
+                                reason: format!(
+                                    "referenced design token could not resolve to a static color in {scheme_name} theme"
+                                ),
+                                wcag_sc: vec!["1.4.3".into()],
+                            });
                     }
                 }
 
-                if let (Some(b_raw), Some(bg_color)) = (border_val, resolved_bg)
+                if let (Some(b_raw), Some(bg_raw)) = (border_val, bg_val)
                     && (uses_token(border_val) || uses_token(bg_val))
-                    && let Some(b_color) = resolve_border_color(b_raw, colors)
                 {
-                    let ratio = tokens::contrast_ratio(b_color, bg_color);
-                    if ratio + 1e-9 < 3.0 {
-                        let hint = suggest_contrast_fix(b_raw, bg_color, 3.0, colors);
-                        self.emit(
-                            "A11Y_TOKEN_CONTRAST",
-                            &["1.4.3", "1.4.11"],
-                            format!(
-                                "{scheme_name} theme selector `{}` border ({}) on background ({}) has contrast {ratio:.2}:1, below 3.0:1 (1.4.11)",
-                                style.selector,
-                                tokens::format_hex(b_color),
-                                tokens::format_hex(bg_color),
-                            ),
-                            hint,
-                            style.span,
-                            "style",
-                            scheme_name,
-                        );
+                    let resolved_b = resolve_border_color(b_raw, raw_map);
+                    if let (Some(b_color), Some(bg_color)) = (resolved_b, resolved_bg) {
+                        let ratio = tokens::contrast_ratio(b_color, bg_color);
+                        if ratio + 1e-9 < 3.0 {
+                            let hint = suggest_contrast_fix(b_raw, bg_color, 3.0, colors);
+                            self.emit(
+                                "A11Y_TOKEN_CONTRAST",
+                                &["1.4.3", "1.4.11"],
+                                format!(
+                                    "{scheme_name} theme selector `{}` border ({}) on background ({}) has contrast {ratio:.2}:1, below 3.0:1 (1.4.11)",
+                                    style.selector,
+                                    tokens::format_hex(b_color),
+                                    tokens::format_hex(bg_color),
+                                ),
+                                hint,
+                                style.span,
+                                "style",
+                                scheme_name,
+                            );
+                        }
+                    } else if (uses_token(border_val) && resolved_b.is_none())
+                        || (uses_token(bg_val) && resolved_bg.is_none())
+                    {
+                        self.unresolved_contrast_count += 1;
+                        self.review
+                            .unresolved_contrast
+                            .push(UnresolvedContrastReview {
+                                scheme: (*scheme_name).to_owned(),
+                                subject: format!("selector `{}` border contrast", style.selector),
+                                foreground: b_raw.to_owned(),
+                                background: bg_raw.to_owned(),
+                                reason: format!(
+                                    "referenced design token could not resolve to a static color in {scheme_name} theme"
+                                ),
+                                wcag_sc: vec!["1.4.11".into()],
+                            });
                     }
                 }
             }
@@ -1854,11 +2093,18 @@ impl<'a> Collector<'a> {
             .iter()
             .map(|spec| {
                 let violations = counts.get(spec.code).copied().unwrap_or(0);
+                let status = if violations > 0 {
+                    "fail"
+                } else if spec.code == "A11Y_TOKEN_CONTRAST" && self.unresolved_contrast_count > 0 {
+                    "unresolved"
+                } else {
+                    "pass"
+                };
                 Tier1RuleSummary {
                     code: spec.code.to_owned(),
                     wcag_sc: spec.wcag_sc.iter().map(|s| (*s).to_owned()).collect(),
                     level: spec.level.to_owned(),
-                    status: if violations == 0 { "pass" } else { "fail" }.to_owned(),
+                    status: status.to_owned(),
                     violations,
                 }
             })
@@ -1871,7 +2117,7 @@ impl<'a> Collector<'a> {
             locale: locale.to_owned(),
             require_wcag_aa: self.require_wcag_aa,
             tier1_static: Tier1StaticReport {
-                passed: violation_count == 0,
+                passed: violation_count == 0 && self.unresolved_contrast_count == 0,
                 violation_count,
                 rules,
                 diagnostics: self.findings,
@@ -1900,16 +2146,112 @@ fn collect_layout_text(nodes: &[LayoutNode]) -> String {
     out.trim().to_owned()
 }
 
-fn ir_has_title_child(nodes: &[ir::Node]) -> bool {
-    nodes
-        .iter()
-        .any(|n| matches!(n, ir::Node::Element { tag, .. } if tag == "title"))
+fn ir_attr_guarantees_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+    attr_name: &str,
+) -> (bool, String, bool) {
+    if let Some(&val) = attrs.get(attr_name)
+        && !val.trim().is_empty()
+    {
+        return (true, val.trim().to_owned(), false);
+    }
+    if let Some(expr) = dynamic.get(attr_name) {
+        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
+        if ok {
+            let label = if t.is_empty() {
+                format!("{{dynamic {attr_name}}}")
+            } else {
+                t
+            };
+            return (true, label, true);
+        }
+    }
+    (false, String::new(), false)
 }
 
-fn ast_has_title_child(nodes: &[ast::Node]) -> bool {
-    nodes
-        .iter()
-        .any(|n| matches!(n, ast::Node::Element { tag, .. } if tag == "title"))
+fn ast_attr_guarantees_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+    attr_name: &str,
+) -> (bool, String, bool) {
+    if let Some(&val) = attrs.get(attr_name)
+        && !val.trim().is_empty()
+    {
+        return (true, val.trim().to_owned(), false);
+    }
+    if let Some(expr) = dynamic.get(attr_name) {
+        let (ok, t, _) = ast_expr_guarantees_name(expr, 0);
+        if ok {
+            let label = if t.is_empty() {
+                format!("{{dynamic {attr_name}}}")
+            } else {
+                t
+            };
+            return (true, label, true);
+        }
+    }
+    (false, String::new(), false)
+}
+
+fn ir_svg_label(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+    children: &[ir::Node],
+) -> (bool, String, bool) {
+    let aria_label = ir_attr_guarantees_name(attrs, dynamic, "aria-label");
+    if aria_label.0 {
+        return aria_label;
+    }
+    let labelledby = ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
+    if labelledby.0 {
+        return (true, "{aria-labelledby}".into(), true);
+    }
+    for n in children {
+        if let ir::Node::Element {
+            tag,
+            children: title_children,
+            ..
+        } = n
+            && tag == "title"
+        {
+            let res = ir_nodes_guarantee_name(title_children, 0);
+            if res.0 {
+                return res;
+            }
+        }
+    }
+    (false, String::new(), false)
+}
+
+fn ast_svg_label(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+    children: &[ast::Node],
+) -> (bool, String, bool) {
+    let aria_label = ast_attr_guarantees_name(attrs, dynamic, "aria-label");
+    if aria_label.0 {
+        return aria_label;
+    }
+    let labelledby = ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
+    if labelledby.0 {
+        return (true, "{aria-labelledby}".into(), true);
+    }
+    for n in children {
+        if let ast::Node::Element {
+            tag,
+            children: title_children,
+            ..
+        } = n
+            && tag == "title"
+        {
+            let res = ast_nodes_guarantee_name(title_children, 0);
+            if res.0 {
+                return res;
+            }
+        }
+    }
+    (false, String::new(), false)
 }
 
 fn ir_expr_guarantees_name(expr: &ir::Expr, depth: usize) -> (bool, String, bool) {
@@ -1923,7 +2265,23 @@ fn ir_expr_guarantees_name(expr: &ir::Expr, depth: usize) -> (bool, String, bool
         }
         ir::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
         ir::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
+        ir::ExprKind::Literal(Value::List(items)) => (
+            !items.is_empty(),
+            if items.is_empty() {
+                String::new()
+            } else {
+                "{list}".into()
+            },
+            false,
+        ),
         ir::ExprKind::Literal(Value::Null) => (false, String::new(), false),
+        ir::ExprKind::List(items) => {
+            let ok = items
+                .iter()
+                .any(|item| ir_expr_guarantees_name(item, depth + 1).0);
+            (ok, if ok { "{list}".into() } else { String::new() }, true)
+        }
+        ir::ExprKind::Let { body, .. } => ir_expr_guarantees_name(body, depth + 1),
         ir::ExprKind::If(_, yes, no) => {
             let (y_ok, y_text, _) = ir_expr_guarantees_name(yes, depth + 1);
             let (n_ok, n_text, _) = ir_expr_guarantees_name(no, depth + 1);
@@ -2121,32 +2479,17 @@ fn ir_accessible_name(
     dynamic: &BTreeMap<String, ir::Expr>,
     children: &[ir::Node],
 ) -> (bool, String, bool) {
-    if let Some(&label) = attrs.get("aria-label")
-        && !label.trim().is_empty()
-    {
-        return (true, label.trim().to_owned(), false);
+    let aria_label = ir_attr_guarantees_name(attrs, dynamic, "aria-label");
+    if aria_label.0 {
+        return aria_label;
     }
-    if let Some(expr) = dynamic.get("aria-label") {
-        let (ok, t, _) = ir_expr_guarantees_name(expr, 0);
-        if ok {
-            return (
-                true,
-                if t.is_empty() {
-                    "{dynamic aria-label}".into()
-                } else {
-                    t
-                },
-                true,
-            );
-        }
-    }
-    if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
+    let labelledby = ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
+    if labelledby.0 {
         return (true, "{aria-labelledby}".into(), true);
     }
-    if let Some(&title) = attrs.get("title")
-        && !title.trim().is_empty()
-    {
-        return (true, title.trim().to_owned(), false);
+    let title = ir_attr_guarantees_name(attrs, dynamic, "title");
+    if title.0 {
+        return title;
     }
     ir_nodes_guarantee_name(children, 0)
 }
@@ -2162,7 +2505,22 @@ fn ast_expr_guarantees_name(expr: &ast::Expr, depth: usize) -> (bool, String, bo
         }
         ast::ExprKind::Literal(Value::Number(n)) => (true, n.to_string(), false),
         ast::ExprKind::Literal(Value::Bool(b)) => (true, b.to_string(), false),
+        ast::ExprKind::Literal(Value::List(items)) => (
+            !items.is_empty(),
+            if items.is_empty() {
+                String::new()
+            } else {
+                "{list}".into()
+            },
+            false,
+        ),
         ast::ExprKind::Literal(Value::Null) => (false, String::new(), false),
+        ast::ExprKind::List(items) => {
+            let ok = items
+                .iter()
+                .any(|item| ast_expr_guarantees_name(item, depth + 1).0);
+            (ok, if ok { "{list}".into() } else { String::new() }, true)
+        }
         ast::ExprKind::If(_, yes, no) => {
             let (y_ok, y_text, _) = ast_expr_guarantees_name(yes, depth + 1);
             let (n_ok, n_text, _) = ast_expr_guarantees_name(no, depth + 1);
@@ -2349,32 +2707,17 @@ fn ast_accessible_name(
     dynamic: &BTreeMap<&str, &ast::Expr>,
     children: &[ast::Node],
 ) -> (bool, String, bool) {
-    if let Some(&label) = attrs.get("aria-label")
-        && !label.trim().is_empty()
-    {
-        return (true, label.trim().to_owned(), false);
+    let aria_label = ast_attr_guarantees_name(attrs, dynamic, "aria-label");
+    if aria_label.0 {
+        return aria_label;
     }
-    if let Some(expr) = dynamic.get("aria-label") {
-        let (ok, t, _) = ast_expr_guarantees_name(expr, 0);
-        if ok {
-            return (
-                true,
-                if t.is_empty() {
-                    "{dynamic aria-label}".into()
-                } else {
-                    t
-                },
-                true,
-            );
-        }
-    }
-    if attrs.contains_key("aria-labelledby") || dynamic.contains_key("aria-labelledby") {
+    let labelledby = ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby");
+    if labelledby.0 {
         return (true, "{aria-labelledby}".into(), true);
     }
-    if let Some(&title) = attrs.get("title")
-        && !title.trim().is_empty()
-    {
-        return (true, title.trim().to_owned(), false);
+    let title = ast_attr_guarantees_name(attrs, dynamic, "title");
+    if title.0 {
+        return title;
     }
     ast_nodes_guarantee_name(children, 0)
 }
@@ -2504,32 +2847,19 @@ fn collect_ast_table_headers(nodes: &[ast::Node], out: &mut Vec<(Span, Option<St
     guaranteed
 }
 
-fn resolve_css_color(raw: &str, theme: &BTreeMap<String, RgbColor>) -> Option<RgbColor> {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed
-        .strip_prefix("var(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let (var_name, fallback) = match inner.split_once(',') {
-            Some((name, fb)) => (name.trim(), Some(fb.trim())),
-            None => (inner.trim(), None),
-        };
-        return theme
-            .get(var_name)
-            .copied()
-            .or_else(|| fallback.and_then(|fb| resolve_css_color(fb, theme)));
-    }
-    tokens::parse_static_color(trimmed)
+fn resolve_css_color(raw: &str, raw_map: &BTreeMap<String, String>) -> Option<RgbColor> {
+    let mut active = BTreeSet::new();
+    tokens::resolve_color_in_raw_theme(raw, raw_map, 0, &mut active)
 }
 
-fn resolve_border_color(raw: &str, theme: &BTreeMap<String, RgbColor>) -> Option<RgbColor> {
-    if let Some(c) = resolve_css_color(raw, theme) {
+fn resolve_border_color(raw: &str, raw_map: &BTreeMap<String, String>) -> Option<RgbColor> {
+    if let Some(c) = resolve_css_color(raw, raw_map) {
         return Some(c);
     }
     // `border: 1px solid var(--border)` -> inspect last token
     raw.split_whitespace()
         .last()
-        .and_then(|tok| resolve_css_color(tok, theme))
+        .and_then(|tok| resolve_css_color(tok, raw_map))
 }
 
 fn is_large_text_rule(props: &[(String, String)]) -> bool {
