@@ -14,6 +14,26 @@ pub const MAX_OVERLAY_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum number of files held in a [`WorkspaceSnapshot`].
 pub const MAX_WORKSPACE_FILES: usize = 1_024;
 
+/// Storage backing for an active policy or flow-contract overlay.
+///
+/// Document-backed overlays point canonically into `WorkspaceSnapshot::overlays`
+/// so a single JSON buffer is neither duplicated in memory nor double-counted
+/// against [`MAX_OVERLAY_BYTES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum JsonOverlay {
+    /// Inline transient overlay (e.g. from [`WorkspaceSnapshot::set_policy_overlay`]).
+    Inline(String),
+    /// Canonical reference to an entry in `WorkspaceSnapshot::overlays`.
+    FilePath(String),
+}
+
+#[derive(Clone, Copy)]
+enum JsonOverlaySize {
+    None,
+    FilePath,
+    Inline(usize),
+}
+
 /// Pure in-memory representation of a Wodget workspace.
 ///
 /// Performs zero filesystem or network IO. All paths are normalized portable
@@ -24,10 +44,10 @@ pub struct WorkspaceSnapshot {
     overlays: BTreeMap<String, String>,
     policy_path: Option<String>,
     policy_json: Option<String>,
-    policy_overlay: Option<String>,
+    policy_overlay: Option<JsonOverlay>,
     flow_contract_path: Option<String>,
     flow_contract_json: Option<String>,
-    flow_contract_overlay: Option<String>,
+    flow_contract_overlay: Option<JsonOverlay>,
     entry: Option<String>,
     profile: Profile,
     limits: CompilerLimits,
@@ -143,7 +163,7 @@ impl WorkspaceSnapshot {
     }
 
     /// Sets an unsaved buffer / transient overlay for `path`, enforcing path
-    /// confinement, [`MAX_WORKSPACE_FILES`], and [`MAX_OVERLAY_BYTES`].
+    /// confinement, [`MAX_WORKSPACE_FILES`], and single-counted [`MAX_OVERLAY_BYTES`].
     pub fn set_overlay(
         &mut self,
         path: &str,
@@ -159,11 +179,11 @@ impl WorkspaceSnapshot {
                 format!("workspace exceeds maximum of {MAX_WORKSPACE_FILES} files"),
             ));
         }
-        let existing_len = self.overlays.get(&normalized).map_or(0, String::len);
-        let projected = self
-            .overlay_bytes()
-            .saturating_sub(existing_len)
-            .saturating_add(content.len());
+        let projected = self.projected_overlay_bytes(
+            Some((&normalized, Some(content.len()))),
+            self.policy_overlay_size(),
+            self.flow_contract_overlay_size(),
+        );
         if projected > MAX_OVERLAY_BYTES {
             return Err(IdeError::new(
                 "OVERLAY_BUDGET_EXCEEDED",
@@ -174,9 +194,155 @@ impl WorkspaceSnapshot {
         Ok(normalized)
     }
 
+    /// Transactionally sets a document overlay for `path` (including optional
+    /// policy and/or flow-contract overlay binding), validating path
+    /// confinement, [`MAX_WORKSPACE_FILES`], and single-counted
+    /// [`MAX_OVERLAY_BYTES`] BEFORE mutating any field.
+    ///
+    /// If validation fails, `self` is left completely unchanged.
+    pub fn set_document_overlay(
+        &mut self,
+        path: &str,
+        content: impl Into<String>,
+        is_policy: bool,
+        is_flow_contract: bool,
+    ) -> Result<String, IdeError> {
+        let normalized = normalize_workspace_path(path)?;
+        let content = content.into();
+        if !self.overlays.contains_key(&normalized)
+            && self.total_distinct_file_count_with(&normalized) > MAX_WORKSPACE_FILES
+        {
+            return Err(IdeError::new(
+                "WORKSPACE_FILE_LIMIT",
+                format!("workspace exceeds maximum of {MAX_WORKSPACE_FILES} files"),
+            ));
+        }
+        let next_policy_size = if is_policy {
+            JsonOverlaySize::FilePath
+        } else {
+            self.policy_overlay_size()
+        };
+        let next_contract_size = if is_flow_contract {
+            JsonOverlaySize::FilePath
+        } else {
+            self.flow_contract_overlay_size()
+        };
+        let projected = self.projected_overlay_bytes(
+            Some((&normalized, Some(content.len()))),
+            next_policy_size,
+            next_contract_size,
+        );
+        if projected > MAX_OVERLAY_BYTES {
+            return Err(IdeError::new(
+                "OVERLAY_BUDGET_EXCEEDED",
+                format!("overlay total ({projected} bytes) exceeds {MAX_OVERLAY_BYTES}-byte cap"),
+            ));
+        }
+
+        // All validation passed; commit atomically.
+        self.overlays.insert(normalized.clone(), content);
+        if is_policy {
+            self.policy_overlay = Some(JsonOverlay::FilePath(normalized.clone()));
+        }
+        if is_flow_contract {
+            self.flow_contract_overlay = Some(JsonOverlay::FilePath(normalized.clone()));
+        }
+        Ok(normalized)
+    }
+
+    /// Transactionally clears the overlay for `path` and reconciles persisted
+    /// workspace state with `disk_content`:
+    ///
+    /// - If `disk_content` is `Some(disk)`: restores `files[path] = disk` (and
+    ///   restores persisted `policy_json` / `flow_contract_json` if applicable).
+    /// - If `disk_content` is `None`: removes `path` from `files` and clears
+    ///   `policy_json` + `policy_path` (if `path` was the active policy) or
+    ///   `flow_contract_json` + `flow_contract_path` (if `path` was the active
+    ///   flow contract) so discarded unsaved or externally deleted JSON never
+    ///   lingers in the snapshot.
+    pub fn clear_document_overlay(
+        &mut self,
+        path: &str,
+        disk_content: Option<String>,
+        is_policy: bool,
+        is_flow_contract: bool,
+    ) -> Result<(), IdeError> {
+        let normalized = normalize_workspace_path(path)?;
+        if disk_content.is_some()
+            && !self.files.contains_key(&normalized)
+            && !self.overlays.contains_key(&normalized)
+            && self.total_distinct_file_count_with(&normalized) > MAX_WORKSPACE_FILES
+        {
+            return Err(IdeError::new(
+                "WORKSPACE_FILE_LIMIT",
+                format!("workspace exceeds maximum of {MAX_WORKSPACE_FILES} files"),
+            ));
+        }
+
+        self.overlays.remove(&normalized);
+
+        let matches_policy_overlay = matches!(
+            &self.policy_overlay,
+            Some(JsonOverlay::FilePath(p)) if p == &normalized
+        );
+        let matches_policy_path = self.policy_path.as_deref() == Some(normalized.as_str());
+        let targets_active_policy =
+            matches_policy_path || (is_policy && self.policy_path.is_none());
+
+        let matches_contract_overlay = matches!(
+            &self.flow_contract_overlay,
+            Some(JsonOverlay::FilePath(p)) if p == &normalized
+        );
+        let matches_contract_path = self.flow_contract_path.as_deref() == Some(normalized.as_str());
+        let targets_active_contract =
+            matches_contract_path || (is_flow_contract && self.flow_contract_path.is_none());
+
+        if matches_policy_overlay || targets_active_policy {
+            self.policy_overlay = None;
+        }
+        if matches_contract_overlay || targets_active_contract {
+            self.flow_contract_overlay = None;
+        }
+
+        match disk_content {
+            Some(disk) => {
+                self.files.insert(normalized.clone(), disk.clone());
+                if targets_active_policy {
+                    self.policy_path = Some(normalized.clone());
+                    self.policy_json = Some(disk.clone());
+                }
+                if targets_active_contract {
+                    self.flow_contract_path = Some(normalized);
+                    self.flow_contract_json = Some(disk);
+                }
+            }
+            None => {
+                self.files.remove(&normalized);
+                if targets_active_policy {
+                    self.policy_path = None;
+                    self.policy_json = None;
+                }
+                if targets_active_contract {
+                    self.flow_contract_path = None;
+                    self.flow_contract_json = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Clears a single file overlay.
     pub fn clear_overlay(&mut self, path: &str) -> Result<Option<String>, IdeError> {
         let normalized = normalize_workspace_path(path)?;
+        if matches!(&self.policy_overlay, Some(JsonOverlay::FilePath(p)) if p == &normalized) {
+            self.policy_overlay = None;
+        }
+        if matches!(
+            &self.flow_contract_overlay,
+            Some(JsonOverlay::FilePath(p)) if p == &normalized
+        ) {
+            self.flow_contract_overlay = None;
+        }
         Ok(self.overlays.remove(&normalized))
     }
 
@@ -216,21 +382,33 @@ impl WorkspaceSnapshot {
         Ok(())
     }
 
-    /// Sets a transient policy overlay, subject to [`MAX_OVERLAY_BYTES`].
+    /// Clears the persisted policy path, persisted policy JSON, and any policy overlay.
+    pub fn clear_policy(&mut self) {
+        if let Some(path) = self.policy_path.take() {
+            self.files.remove(&path);
+            self.overlays.remove(&path);
+        }
+        if let Some(JsonOverlay::FilePath(path)) = self.policy_overlay.take() {
+            self.overlays.remove(&path);
+        }
+        self.policy_json = None;
+    }
+
+    /// Sets a transient policy overlay, subject to single-counted [`MAX_OVERLAY_BYTES`].
     pub fn set_policy_overlay(&mut self, json: impl Into<String>) -> Result<(), IdeError> {
         let json = json.into();
-        let existing_len = self.policy_overlay.as_ref().map_or(0, String::len);
-        let projected = self
-            .overlay_bytes()
-            .saturating_sub(existing_len)
-            .saturating_add(json.len());
+        let projected = self.projected_overlay_bytes(
+            None,
+            JsonOverlaySize::Inline(json.len()),
+            self.flow_contract_overlay_size(),
+        );
         if projected > MAX_OVERLAY_BYTES {
             return Err(IdeError::new(
                 "OVERLAY_BUDGET_EXCEEDED",
                 format!("overlay total ({projected} bytes) exceeds {MAX_OVERLAY_BYTES}-byte cap"),
             ));
         }
-        self.policy_overlay = Some(json);
+        self.policy_overlay = Some(JsonOverlay::Inline(json));
         Ok(())
     }
 
@@ -248,7 +426,14 @@ impl WorkspaceSnapshot {
     /// then any file at `policy_path` or `policy.json`).
     pub fn effective_policy(&self) -> Option<&str> {
         if let Some(overlay) = &self.policy_overlay {
-            return Some(overlay.as_str());
+            match overlay {
+                JsonOverlay::Inline(json) => return Some(json.as_str()),
+                JsonOverlay::FilePath(path) => {
+                    if let Some(text) = self.overlays.get(path) {
+                        return Some(text.as_str());
+                    }
+                }
+            }
         }
         if let Some(path) = &self.policy_path
             && let Some(overlay) = self.overlays.get(path)
@@ -288,21 +473,33 @@ impl WorkspaceSnapshot {
         Ok(())
     }
 
-    /// Sets a transient flow-contract overlay, subject to [`MAX_OVERLAY_BYTES`].
+    /// Clears the persisted flow-contract path, persisted JSON, and any flow-contract overlay.
+    pub fn clear_flow_contract(&mut self) {
+        if let Some(path) = self.flow_contract_path.take() {
+            self.files.remove(&path);
+            self.overlays.remove(&path);
+        }
+        if let Some(JsonOverlay::FilePath(path)) = self.flow_contract_overlay.take() {
+            self.overlays.remove(&path);
+        }
+        self.flow_contract_json = None;
+    }
+
+    /// Sets a transient flow-contract overlay, subject to single-counted [`MAX_OVERLAY_BYTES`].
     pub fn set_flow_contract_overlay(&mut self, json: impl Into<String>) -> Result<(), IdeError> {
         let json = json.into();
-        let existing_len = self.flow_contract_overlay.as_ref().map_or(0, String::len);
-        let projected = self
-            .overlay_bytes()
-            .saturating_sub(existing_len)
-            .saturating_add(json.len());
+        let projected = self.projected_overlay_bytes(
+            None,
+            self.policy_overlay_size(),
+            JsonOverlaySize::Inline(json.len()),
+        );
         if projected > MAX_OVERLAY_BYTES {
             return Err(IdeError::new(
                 "OVERLAY_BUDGET_EXCEEDED",
                 format!("overlay total ({projected} bytes) exceeds {MAX_OVERLAY_BYTES}-byte cap"),
             ));
         }
-        self.flow_contract_overlay = Some(json);
+        self.flow_contract_overlay = Some(JsonOverlay::Inline(json));
         Ok(())
     }
 
@@ -319,7 +516,14 @@ impl WorkspaceSnapshot {
     /// Returns the effective flow-contract JSON.
     pub fn effective_flow_contract(&self) -> Option<&str> {
         if let Some(overlay) = &self.flow_contract_overlay {
-            return Some(overlay.as_str());
+            match overlay {
+                JsonOverlay::Inline(json) => return Some(json.as_str()),
+                JsonOverlay::FilePath(path) => {
+                    if let Some(text) = self.overlays.get(path) {
+                        return Some(text.as_str());
+                    }
+                }
+            }
         }
         if let Some(path) = &self.flow_contract_path
             && let Some(overlay) = self.overlays.get(path)
@@ -366,14 +570,88 @@ impl WorkspaceSnapshot {
             .collect()
     }
 
-    /// Returns current aggregate bytes stored across all overlays.
+    /// Returns current aggregate UTF-8 bytes stored across all overlays,
+    /// counting each active JSON buffer (policy and flow contract) exactly once.
     pub fn overlay_bytes(&self) -> usize {
-        let file_bytes: usize = self.overlays.values().map(String::len).sum();
-        let policy_bytes = self.policy_overlay.as_ref().map_or(0, String::len);
-        let contract_bytes = self.flow_contract_overlay.as_ref().map_or(0, String::len);
-        file_bytes
-            .saturating_add(policy_bytes)
-            .saturating_add(contract_bytes)
+        self.projected_overlay_bytes(
+            None,
+            self.policy_overlay_size(),
+            self.flow_contract_overlay_size(),
+        )
+    }
+
+    fn policy_overlay_size(&self) -> JsonOverlaySize {
+        match &self.policy_overlay {
+            None => JsonOverlaySize::None,
+            Some(JsonOverlay::FilePath(_)) => JsonOverlaySize::FilePath,
+            Some(JsonOverlay::Inline(json)) => JsonOverlaySize::Inline(json.len()),
+        }
+    }
+
+    fn flow_contract_overlay_size(&self) -> JsonOverlaySize {
+        match &self.flow_contract_overlay {
+            None => JsonOverlaySize::None,
+            Some(JsonOverlay::FilePath(_)) => JsonOverlaySize::FilePath,
+            Some(JsonOverlay::Inline(json)) => JsonOverlaySize::Inline(json.len()),
+        }
+    }
+
+    /// Computes single-counted aggregate overlay bytes for a hypothetical update
+    /// without mutating or allocating.
+    fn projected_overlay_bytes(
+        &self,
+        file_change: Option<(&str, Option<usize>)>,
+        policy_overlay: JsonOverlaySize,
+        contract_overlay: JsonOverlaySize,
+    ) -> usize {
+        let mut file_total: usize = self.overlays.values().map(String::len).sum();
+        if let Some((path, new_len)) = file_change {
+            let old_len = self.overlays.get(path).map_or(0, String::len);
+            file_total = file_total.saturating_sub(old_len);
+            if let Some(len) = new_len {
+                file_total = file_total.saturating_add(len);
+            }
+        }
+        let file_len_at = |key: &str| -> usize {
+            if let Some((path, new_len)) = file_change
+                && path == key
+            {
+                return new_len.unwrap_or(0);
+            }
+            self.overlays.get(key).map_or(0, String::len)
+        };
+
+        let policy_inline = match policy_overlay {
+            JsonOverlaySize::Inline(len) => {
+                Some((self.policy_path.as_deref().unwrap_or("policy.json"), len))
+            }
+            JsonOverlaySize::None | JsonOverlaySize::FilePath => None,
+        };
+        let contract_inline = match contract_overlay {
+            JsonOverlaySize::Inline(len) => Some((
+                self.flow_contract_path
+                    .as_deref()
+                    .unwrap_or("flow.contract.json"),
+                len,
+            )),
+            JsonOverlaySize::None | JsonOverlaySize::FilePath => None,
+        };
+
+        match (policy_inline, contract_inline) {
+            (None, None) => file_total,
+            (Some((pk, plen)), None) => {
+                file_total.saturating_add(plen.saturating_sub(file_len_at(pk)))
+            }
+            (None, Some((ck, clen))) => {
+                file_total.saturating_add(clen.saturating_sub(file_len_at(ck)))
+            }
+            (Some((pk, plen)), Some((ck, clen))) if pk == ck => {
+                file_total.saturating_add(plen.max(clen).saturating_sub(file_len_at(pk)))
+            }
+            (Some((pk, plen)), Some((ck, clen))) => file_total
+                .saturating_add(plen.saturating_sub(file_len_at(pk)))
+                .saturating_add(clen.saturating_sub(file_len_at(ck))),
+        }
     }
 
     /// Clones this snapshot and applies transient overlays for speculative analysis
@@ -431,4 +709,222 @@ fn looks_like_app_root(source: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_counts_large_json_overlays_above_half_budget() {
+        let three_mib = "x".repeat(3 * 1024 * 1024);
+
+        // 1. Transactional document overlay API stores and counts the policy buffer ONCE.
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_document_overlay("policy.json", three_mib.clone(), true, false)
+            .expect("3 MiB policy overlay must fit within 4 MiB cap");
+        assert_eq!(snap.overlay_bytes(), three_mib.len());
+        assert_eq!(snap.effective_policy(), Some(three_mib.as_str()));
+        assert_eq!(snap.effective_file("policy.json"), Some(three_mib.as_str()));
+
+        // 2. Transactional document overlay API for a custom-named flow contract when
+        //    flow_contract_path is None also counts ONCE and exposes effective_flow_contract().
+        let mut snap2 = WorkspaceSnapshot::new();
+        snap2
+            .set_document_overlay(
+                "contracts/app.contract.json",
+                three_mib.clone(),
+                false,
+                true,
+            )
+            .expect("3 MiB contract overlay must fit within 4 MiB cap");
+        assert_eq!(snap2.overlay_bytes(), three_mib.len());
+        assert_eq!(snap2.effective_flow_contract(), Some(three_mib.as_str()));
+        assert_eq!(
+            snap2.effective_file("contracts/app.contract.json"),
+            Some(three_mib.as_str())
+        );
+
+        // 3. Legacy two-step callers (set_overlay + set_policy_overlay) also single-count.
+        let mut snap3 = WorkspaceSnapshot::new();
+        snap3
+            .set_overlay("policy.json", three_mib.clone())
+            .expect("set_overlay policy.json");
+        snap3
+            .set_policy_overlay(three_mib.clone())
+            .expect("set_policy_overlay must not double-count policy.json");
+        assert_eq!(snap3.overlay_bytes(), three_mib.len());
+
+        // 4. Reverse order (set_policy_overlay then set_overlay) also single-counts.
+        let mut snap4 = WorkspaceSnapshot::new();
+        snap4
+            .set_policy(Some("custom.policy.json"), "{}")
+            .expect("set_policy");
+        snap4
+            .set_policy_overlay(three_mib.clone())
+            .expect("set_policy_overlay first");
+        snap4
+            .set_overlay("custom.policy.json", three_mib.clone())
+            .expect("set_overlay custom policy must not double-count");
+        assert_eq!(snap4.overlay_bytes(), three_mib.len());
+
+        // 5. Same for flow.contract.json via legacy two-step API.
+        let mut snap5 = WorkspaceSnapshot::new();
+        snap5
+            .set_overlay("flow.contract.json", three_mib.clone())
+            .expect("set_overlay flow.contract.json");
+        snap5
+            .set_flow_contract_overlay(three_mib.clone())
+            .expect("set_flow_contract_overlay must not double-count");
+        assert_eq!(snap5.overlay_bytes(), three_mib.len());
+    }
+
+    #[test]
+    fn exact_4mib_cap_accepted_and_over_budget_rejected_transactionally() {
+        let exact_4mb = "a".repeat(MAX_OVERLAY_BYTES);
+        let over_4mb = "b".repeat(MAX_OVERLAY_BYTES + 1);
+
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_policy(Some("policy.json"), r#"{"persisted":true}"#)
+            .unwrap();
+        snap.set_document_overlay("policy.json", exact_4mb.clone(), true, false)
+            .expect("exact 4 MiB overlay must succeed");
+        assert_eq!(snap.overlay_bytes(), MAX_OVERLAY_BYTES);
+        assert_eq!(snap.effective_policy(), Some(exact_4mb.as_str()));
+
+        // Replacing with 4 MiB + 1 byte must fail atomically with zero state mutation.
+        let err = snap
+            .set_document_overlay("policy.json", over_4mb.clone(), true, false)
+            .expect_err("4 MiB + 1 byte must be rejected");
+        assert_eq!(err.code, "OVERLAY_BUDGET_EXCEEDED");
+        assert_eq!(snap.overlay_bytes(), MAX_OVERLAY_BYTES);
+        assert_eq!(snap.effective_policy(), Some(exact_4mb.as_str()));
+        assert_eq!(snap.effective_file("policy.json"), Some(exact_4mb.as_str()));
+
+        // Adding a 1-byte flow contract overlay on top of a full 4 MiB policy overlay
+        // must fail atomically without touching overlays or flow_contract_overlay.
+        let err2 = snap
+            .set_document_overlay("flow.contract.json", "z", false, true)
+            .expect_err("4 MiB + 1 byte across files must be rejected");
+        assert_eq!(err2.code, "OVERLAY_BUDGET_EXCEEDED");
+        assert_eq!(snap.overlay_bytes(), MAX_OVERLAY_BYTES);
+        assert_eq!(snap.effective_file("flow.contract.json"), None);
+        assert_eq!(snap.effective_flow_contract(), None);
+        assert_eq!(snap.effective_policy(), Some(exact_4mb.as_str()));
+
+        // 2 MiB app + 2 MiB policy = exact 4 MiB succeeds; 2 MiB + 2 MiB + 1 fails atomically.
+        let two_mib = "m".repeat(2 * 1024 * 1024);
+        let mut snap2 = WorkspaceSnapshot::new();
+        snap2
+            .set_document_overlay("app.wodget", two_mib.clone(), false, false)
+            .unwrap();
+        snap2
+            .set_document_overlay("policy.json", two_mib.clone(), true, false)
+            .unwrap();
+        assert_eq!(snap2.overlay_bytes(), MAX_OVERLAY_BYTES);
+        let err3 = snap2
+            .set_document_overlay("policy.json", format!("{two_mib}!"), true, false)
+            .expect_err("2 MiB + 2 MiB + 1 must fail");
+        assert_eq!(err3.code, "OVERLAY_BUDGET_EXCEEDED");
+        assert_eq!(snap2.effective_policy(), Some(two_mib.as_str()));
+        assert_eq!(snap2.overlay_bytes(), MAX_OVERLAY_BYTES);
+    }
+
+    #[test]
+    fn clear_document_overlay_restores_disk_and_discards_unsaved_or_deleted_json() {
+        // Case 1: Disk-backed policy restored on close with Some(disk).
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_policy(Some("policy.json"), r#"{"v":1}"#).unwrap();
+        snap.set_document_overlay("policy.json", r#"{"v":2}"#, true, false)
+            .unwrap();
+        assert_eq!(snap.effective_policy(), Some(r#"{"v":2}"#));
+
+        snap.clear_document_overlay("policy.json", Some(r#"{"v":1}"#.into()), true, false)
+            .unwrap();
+        assert_eq!(snap.overlay_bytes(), 0);
+        assert_eq!(snap.policy_path(), Some("policy.json"));
+        assert_eq!(snap.effective_policy(), Some(r#"{"v":1}"#));
+        assert_eq!(snap.effective_file("policy.json"), Some(r#"{"v":1}"#));
+
+        // Case 2: Externally deleted disk-backed policy must NOT linger on close with None.
+        snap.set_document_overlay("policy.json", r#"{"v":3}"#, true, false)
+            .unwrap();
+        snap.clear_document_overlay("policy.json", None, true, false)
+            .unwrap();
+        assert_eq!(snap.overlay_bytes(), 0);
+        assert_eq!(snap.policy_path(), None);
+        assert_eq!(snap.effective_policy(), None);
+        assert_eq!(snap.effective_file("policy.json"), None);
+
+        // Case 3: Unsaved new flow contract discarded on close with None must NOT linger.
+        snap.set_document_overlay("flow.contract.json", r#"{"draft":true}"#, false, true)
+            .unwrap();
+        assert_eq!(snap.effective_flow_contract(), Some(r#"{"draft":true}"#));
+        snap.clear_document_overlay("flow.contract.json", None, false, true)
+            .unwrap();
+        assert_eq!(snap.overlay_bytes(), 0);
+        assert_eq!(snap.flow_contract_path(), None);
+        assert_eq!(snap.effective_flow_contract(), None);
+        assert_eq!(snap.effective_file("flow.contract.json"), None);
+
+        // Case 4: Custom-named unsaved contract saved/closed with Some(disk) becomes persisted.
+        snap.set_document_overlay("sub/custom.contract.json", r#"{"draft":true}"#, false, true)
+            .unwrap();
+        snap.clear_document_overlay(
+            "sub/custom.contract.json",
+            Some(r#"{"saved":true}"#.into()),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(snap.overlay_bytes(), 0);
+        assert_eq!(snap.flow_contract_path(), Some("sub/custom.contract.json"));
+        assert_eq!(snap.effective_flow_contract(), Some(r#"{"saved":true}"#));
+
+        // Case 5: Closing a non-active secondary contract with None must not wipe the active one.
+        snap.set_document_overlay("other.contract.json", r#"{"other":true}"#, false, false)
+            .unwrap();
+        snap.clear_document_overlay("other.contract.json", None, false, false)
+            .unwrap();
+        assert_eq!(snap.flow_contract_path(), Some("sub/custom.contract.json"));
+        assert_eq!(snap.effective_flow_contract(), Some(r#"{"saved":true}"#));
+    }
+
+    #[test]
+    fn clear_policy_and_clear_flow_contract_remove_persisted_and_overlay_state() {
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_policy(Some("policy.json"), r#"{"p":1}"#).unwrap();
+        snap.set_document_overlay("policy.json", r#"{"p":2}"#, true, false)
+            .unwrap();
+        snap.clear_policy();
+        assert_eq!(snap.policy_path(), None);
+        assert_eq!(snap.effective_policy(), None);
+        assert_eq!(snap.effective_file("policy.json"), None);
+        assert_eq!(snap.overlay_bytes(), 0);
+
+        snap.set_flow_contract(Some("flow.contract.json"), r#"{"c":1}"#)
+            .unwrap();
+        snap.set_document_overlay("flow.contract.json", r#"{"c":2}"#, false, true)
+            .unwrap();
+        snap.clear_flow_contract();
+        assert_eq!(snap.flow_contract_path(), None);
+        assert_eq!(snap.effective_flow_contract(), None);
+        assert_eq!(snap.effective_file("flow.contract.json"), None);
+        assert_eq!(snap.overlay_bytes(), 0);
+    }
+
+    #[test]
+    fn set_document_overlay_enforces_workspace_file_limit_transactionally() {
+        let mut snap = WorkspaceSnapshot::new();
+        for i in 0..MAX_WORKSPACE_FILES {
+            snap.set_file(&format!("f{i}.wodget"), "module m {}")
+                .unwrap();
+        }
+        let err = snap
+            .set_document_overlay("overflow.policy.json", "{}", true, false)
+            .expect_err("exceeding MAX_WORKSPACE_FILES must fail");
+        assert_eq!(err.code, "WORKSPACE_FILE_LIMIT");
+        assert_eq!(snap.effective_policy(), None);
+        assert_eq!(snap.overlay_bytes(), 0);
+    }
 }

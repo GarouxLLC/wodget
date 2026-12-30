@@ -20,7 +20,6 @@ pub const SCOPE_SES: &str = "pn2.embed.ses.confined.fetch.v1";
 pub const SCOPE_WASM: &str = "pn3.embed.wasm.confined.v1";
 pub const SES_ASSUMPTIONS: &[&str] = &["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"];
 pub const WASM_ASSUMPTIONS: &[&str] = &["W-A1", "W-A2", "W-A3", "W-A4", "W-A5"];
-const SCOPE: &str = SCOPE_SES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +88,22 @@ pub struct WasmClassification {
     pub ses_required: bool,
     pub isolation_mechanism: String,
     pub broker: String,
+    pub assumptions: Vec<String>,
+    pub claim_summary: String,
+}
+
+/// Closed applicability summary for SES/Web bundles
+/// (`pn2.embed.ses.confined.fetch.v1`). Pure deterministic classification — not
+/// a runtime proof or host authentication token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SesClassification {
+    pub scope: String,
+    pub execution: Execution,
+    pub status: Status,
+    pub reasons: BTreeSet<Reason>,
+    pub ses_required: bool,
+    pub provider_admission_available: bool,
     pub assumptions: Vec<String>,
     pub claim_summary: String,
 }
@@ -359,28 +374,197 @@ pub fn emit_wasm(
     Ok(report)
 }
 
-pub(crate) fn emit(
-    checked: &Checked<'_>,
+/// Pure closed applicability classification for the SES/Web target
+/// (`pn2.embed.ses.confined.fetch.v1`).
+///
+/// - When `providers` is `Some(iter)`, every admitted provider trust is checked
+///   (`ConfinedAdapter` is eligible; `TrustedHost` -> `Reason::TrustedProvider`;
+///   `ConfinedWasm` -> `Reason::IncompatibleTrust`).
+/// - When `providers` is `None`, independent provider-neutral admission
+///   evidence is unavailable: disqualifying reasons (`StaticExecution`,
+///   `UnmappedHost`, `LegacyTransport`) still yield `Status::Ineligible`, and
+///   otherwise the status is `Status::Incomplete` (never falsely claiming
+///   `Status::ApplicableConditional`).
+pub fn classify_ses_inputs<'a>(
     static_execution: bool,
-    artifacts: &mut Artifacts,
-) -> Result<(), Diagnostic> {
-    let approved = checked.neutral.as_ref().expect("provider checked boundary");
+    providers: Option<impl IntoIterator<Item = Trust>>,
+    host_adapters: impl IntoIterator<Item = Option<&'a str>>,
+    has_legacy_transport: bool,
+    source_inventory_valid: bool,
+) -> SesClassification {
+    let execution = if static_execution {
+        Execution::Static
+    } else {
+        Execution::EmbedSes
+    };
     let mut reasons = BTreeSet::new();
     if static_execution {
         reasons.insert(Reason::StaticExecution);
     }
+    let provider_admission_available = match providers {
+        Some(trusts) => {
+            for trust in trusts {
+                match trust {
+                    Trust::ConfinedAdapter => (),
+                    Trust::TrustedHost => {
+                        reasons.insert(Reason::TrustedProvider);
+                    }
+                    Trust::ConfinedWasm => {
+                        reasons.insert(Reason::IncompatibleTrust);
+                    }
+                }
+            }
+            true
+        }
+        None => false,
+    };
+    for adapter in host_adapters {
+        if !adapter
+            .and_then(HostAdapter::parse)
+            .is_some_and(host_fetch_free)
+        {
+            reasons.insert(Reason::UnmappedHost);
+        }
+    }
+    if has_legacy_transport {
+        reasons.insert(Reason::LegacyTransport);
+    }
+    if !source_inventory_valid {
+        reasons.insert(Reason::SourceInventory);
+    }
+
+    let has_disqualifying = reasons.iter().any(|r| *r != Reason::SourceInventory);
+    let status = if has_disqualifying {
+        Status::Ineligible
+    } else if !provider_admission_available || !reasons.is_empty() {
+        Status::Incomplete
+    } else {
+        Status::ApplicableConditional
+    };
+
+    let claim_summary = match status {
+        Status::ApplicableConditional => {
+            "Web SES bundle with confined adapters, fetch-free host adapters, no legacy transports, and verified source-pin inventory; conditional on F-A1..F-A6."
+        }
+        Status::Incomplete => {
+            if !provider_admission_available && reasons.contains(&Reason::SourceInventory) {
+                "Incomplete for pn2.embed.ses.confined.fetch.v1: provider-neutral admission evidence is required to establish conditional fetch-profile applicability, and compiler/runtime source-pin inventory is stale or unverified."
+            } else if !provider_admission_available {
+                "Incomplete for pn2.embed.ses.confined.fetch.v1: provider-neutral admission evidence is required to establish conditional fetch-profile applicability."
+            } else {
+                "Incomplete for pn2.embed.ses.confined.fetch.v1: compiler/runtime source-pin inventory is stale or unverified."
+            }
+        }
+        Status::Ineligible => {
+            if reasons.contains(&Reason::StaticExecution) {
+                "Ineligible for pn2.embed.ses.confined.fetch.v1: static execution mode does not run under SES confinement."
+            } else if reasons.contains(&Reason::TrustedProvider) {
+                "Ineligible for pn2.embed.ses.confined.fetch.v1: one or more admitted providers are host-trusted (trusted_host)."
+            } else if reasons.contains(&Reason::IncompatibleTrust) {
+                "Ineligible for pn2.embed.ses.confined.fetch.v1: one or more admitted providers use incompatible trust (confined_wasm) for SES execution."
+            } else {
+                "Ineligible for pn2.embed.ses.confined.fetch.v1 due to excluded provider trust, unmapped host adapter, or legacy transport."
+            }
+        }
+    };
+
+    SesClassification {
+        scope: SCOPE_SES.into(),
+        execution,
+        status,
+        reasons,
+        ses_required: !static_execution,
+        provider_admission_available,
+        assumptions: SES_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect(),
+        claim_summary: claim_summary.into(),
+    }
+}
+
+fn classify_ses_checked_with_sources(
+    checked: &Checked<'_>,
+    static_execution: bool,
+    compiler_sources: &BTreeMap<String, String>,
+    source_pins: Option<&str>,
+) -> SesClassification {
+    let providers: Option<Vec<Trust>> = checked.neutral.as_ref().map(|approved| {
+        approved
+            .bindings
+            .values()
+            .map(|b| b.manifest().trust)
+            .collect()
+    });
+    let mut host_adapters = Vec::new();
+    let mut has_legacy_transport = false;
+    for binding in checked.deployment.operations.values() {
+        match binding.transport {
+            Transport::Neutral => (),
+            Transport::Host => host_adapters.push(binding.adapter.as_deref()),
+            Transport::Wire | Transport::Json | Transport::Ndjson => {
+                has_legacy_transport = true;
+            }
+        }
+    }
+    let pins_raw = source_pins.unwrap_or(include_str!(
+        "../../../verification/actor-fetch/runtime-sources.json"
+    ));
+    let source_inventory_valid = pinned(compiler_sources, pins_raw);
+    classify_ses_inputs(
+        static_execution,
+        providers,
+        host_adapters,
+        has_legacy_transport,
+        source_inventory_valid,
+    )
+}
+
+/// Pure closed SES/Web applicability classification for a [`Checked`] program.
+///
+/// When `source_pins` is `None`, the built-in
+/// `verification/actor-fetch/runtime-sources.json` pin document is checked.
+/// When `checked.neutral` is `None`, provider-neutral admission evidence is
+/// marked unavailable so the status is never falsely promoted to
+/// `Status::ApplicableConditional`.
+pub fn classify_ses_checked(
+    checked: &Checked<'_>,
+    static_execution: bool,
+    source_pins: Option<&str>,
+) -> SesClassification {
+    let compiler_sources = hashes();
+    classify_ses_checked_with_sources(checked, static_execution, &compiler_sources, source_pins)
+}
+
+/// Builds a closed `fetch-mediation.profile.json` [`Report`] for an SES/Web
+/// bundle (`Execution::EmbedSes` or `Execution::Static`, scope
+/// `pn2.embed.ses.confined.fetch.v1`).
+///
+/// When `source_pins` is `None`, the built-in
+/// `verification/actor-fetch/runtime-sources.json` pin document is checked.
+pub fn build_ses_report(
+    checked: &ProviderChecked<'_>,
+    static_execution: bool,
+    artifacts: &Artifacts,
+    source_pins: Option<&str>,
+) -> Result<Report, Diagnostic> {
+    build_ses_report_checked(&checked.checked, static_execution, artifacts, source_pins)
+}
+
+fn build_ses_report_checked(
+    checked: &Checked<'_>,
+    static_execution: bool,
+    artifacts: &Artifacts,
+    source_pins: Option<&str>,
+) -> Result<Report, Diagnostic> {
+    let approved = checked.neutral.as_ref().expect("provider checked boundary");
+    let compiler_sources = hashes();
+    let classification = classify_ses_checked_with_sources(
+        checked,
+        static_execution,
+        &compiler_sources,
+        source_pins,
+    );
     let mut providers = BTreeMap::new();
     for (id, binding) in &approved.bindings {
         let manifest = binding.manifest();
-        match manifest.trust {
-            Trust::ConfinedAdapter => (),
-            Trust::TrustedHost => {
-                reasons.insert(Reason::TrustedProvider);
-            }
-            Trust::ConfinedWasm => {
-                reasons.insert(Reason::IncompatibleTrust);
-            }
-        }
         providers.insert(
             id.clone(),
             Provider {
@@ -393,55 +577,33 @@ pub(crate) fn emit(
             },
         );
     }
-    for binding in checked.deployment.operations.values() {
-        match binding.transport {
-            Transport::Neutral => (),
-            Transport::Host => {
-                if !binding
-                    .adapter
-                    .as_deref()
-                    .and_then(HostAdapter::parse)
-                    .is_some_and(host_fetch_free)
-                {
-                    reasons.insert(Reason::UnmappedHost);
-                }
-            }
-            Transport::Wire | Transport::Json | Transport::Ndjson => {
-                reasons.insert(Reason::LegacyTransport);
-            }
-        }
-    }
-    let compiler_sources = hashes();
-    if !pinned(
-        &compiler_sources,
-        include_str!("../../../verification/actor-fetch/runtime-sources.json"),
-    ) {
-        reasons.insert(Reason::SourceInventory);
-    }
-    let status = if reasons.is_empty() {
-        Status::ApplicableConditional
-    } else if reasons.iter().all(|r| *r == Reason::SourceInventory) {
-        Status::Incomplete
-    } else {
-        Status::Ineligible
-    };
-    let report = Report {
+    let bundle = artifacts
+        .manifest()?
+        .entries
+        .into_iter()
+        .filter(|entry| entry.path != FILE)
+        .collect();
+    Ok(Report {
         schema_version: 1,
-        scope: SCOPE.into(),
-        status,
-        reasons,
-        execution: if static_execution {
-            Execution::Static
-        } else {
-            Execution::EmbedSes
-        },
+        scope: classification.scope,
+        status: classification.status,
+        reasons: classification.reasons,
+        execution: classification.execution,
         profile: checked.features.profile,
         approval_sha256: approved.approval_digest.clone(),
         providers,
         compiler_sources,
-        bundle: artifacts.manifest()?.entries,
-        assumptions: SES_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect(),
-    };
+        bundle,
+        assumptions: classification.assumptions,
+    })
+}
+
+pub(crate) fn emit(
+    checked: &Checked<'_>,
+    static_execution: bool,
+    artifacts: &mut Artifacts,
+) -> Result<(), Diagnostic> {
+    let report = build_ses_report_checked(checked, static_execution, artifacts, None)?;
     artifacts.files.insert(
         FILE.into(),
         serde_json::to_string_pretty(&report).expect("closed report"),
@@ -771,5 +933,446 @@ mod tests {
                 "omitted {path}"
             );
         }
+    }
+
+    #[test]
+    fn classify_ses_inputs_covers_all_canonical_states_and_missing_admission() {
+        let expected_assumptions: Vec<String> =
+            SES_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect();
+
+        // 1. Eligible: ConfinedAdapter + fetch-free host + no legacy + valid pins.
+        let ok = classify_ses_inputs(
+            false,
+            Some([Trust::ConfinedAdapter]),
+            [Some("focus"), Some("clipboard_write")],
+            false,
+            true,
+        );
+        assert_eq!(ok.scope, SCOPE_SES);
+        assert_eq!(ok.execution, Execution::EmbedSes);
+        assert_eq!(ok.status, Status::ApplicableConditional);
+        assert!(ok.reasons.is_empty());
+        assert!(ok.ses_required);
+        assert!(ok.provider_admission_available);
+        assert_eq!(ok.assumptions, expected_assumptions);
+
+        // 2. TrustedHost -> Ineligible + TrustedProvider.
+        let trusted = classify_ses_inputs(
+            false,
+            Some([Trust::ConfinedAdapter, Trust::TrustedHost]),
+            std::iter::empty::<Option<&str>>(),
+            false,
+            true,
+        );
+        assert_eq!(trusted.status, Status::Ineligible);
+        assert_eq!(trusted.reasons, BTreeSet::from([Reason::TrustedProvider]));
+
+        // 3. ConfinedWasm under SES -> Ineligible + IncompatibleTrust.
+        let wasm_in_ses = classify_ses_inputs(
+            false,
+            Some([Trust::ConfinedWasm]),
+            std::iter::empty::<Option<&str>>(),
+            false,
+            true,
+        );
+        assert_eq!(wasm_in_ses.status, Status::Ineligible);
+        assert_eq!(
+            wasm_in_ses.reasons,
+            BTreeSet::from([Reason::IncompatibleTrust])
+        );
+
+        // 4. UnmappedHost (session_info / session_end / unknown / None) -> Ineligible.
+        for bad_host in [
+            Some("session_info"),
+            Some("session_end"),
+            Some("bogus"),
+            None,
+        ] {
+            let cls = classify_ses_inputs(
+                false,
+                Some([Trust::ConfinedAdapter]),
+                [bad_host],
+                false,
+                true,
+            );
+            assert_eq!(cls.status, Status::Ineligible, "host={bad_host:?}");
+            assert_eq!(
+                cls.reasons,
+                BTreeSet::from([Reason::UnmappedHost]),
+                "host={bad_host:?}"
+            );
+        }
+
+        // 5. LegacyTransport -> Ineligible.
+        let legacy = classify_ses_inputs(
+            false,
+            Some([Trust::ConfinedAdapter]),
+            std::iter::empty::<Option<&str>>(),
+            true,
+            true,
+        );
+        assert_eq!(legacy.status, Status::Ineligible);
+        assert_eq!(legacy.reasons, BTreeSet::from([Reason::LegacyTransport]));
+
+        // 6. StaticExecution -> Ineligible, ses_required == false.
+        let static_exec = classify_ses_inputs(
+            true,
+            Some([Trust::ConfinedAdapter]),
+            std::iter::empty::<Option<&str>>(),
+            false,
+            true,
+        );
+        assert_eq!(static_exec.execution, Execution::Static);
+        assert_eq!(static_exec.status, Status::Ineligible);
+        assert!(!static_exec.ses_required);
+        assert_eq!(
+            static_exec.reasons,
+            BTreeSet::from([Reason::StaticExecution])
+        );
+
+        // 7. Stale source inventory alone -> Incomplete + SourceInventory.
+        let stale = classify_ses_inputs(
+            false,
+            Some([Trust::ConfinedAdapter]),
+            std::iter::empty::<Option<&str>>(),
+            false,
+            false,
+        );
+        assert_eq!(stale.status, Status::Incomplete);
+        assert_eq!(stale.reasons, BTreeSet::from([Reason::SourceInventory]));
+
+        // 8. Stale source inventory + disqualifying reason -> Ineligible with both reasons.
+        let stale_and_trusted = classify_ses_inputs(
+            false,
+            Some([Trust::TrustedHost]),
+            std::iter::empty::<Option<&str>>(),
+            false,
+            false,
+        );
+        assert_eq!(stale_and_trusted.status, Status::Ineligible);
+        assert_eq!(
+            stale_and_trusted.reasons,
+            BTreeSet::from([Reason::TrustedProvider, Reason::SourceInventory])
+        );
+
+        // 9. Missing provider-neutral admission evidence (providers = None):
+        //    never falsely ApplicableConditional!
+        let unverified_clean = classify_ses_inputs(
+            false,
+            None::<std::iter::Empty<Trust>>,
+            [Some("focus")],
+            false,
+            true,
+        );
+        assert_eq!(unverified_clean.status, Status::Incomplete);
+        assert!(unverified_clean.reasons.is_empty());
+        assert!(!unverified_clean.provider_admission_available);
+        assert!(
+            unverified_clean
+                .claim_summary
+                .contains("provider-neutral admission evidence")
+        );
+
+        let unverified_stale = classify_ses_inputs(
+            false,
+            None::<std::iter::Empty<Trust>>,
+            [Some("focus")],
+            false,
+            false,
+        );
+        assert_eq!(unverified_stale.status, Status::Incomplete);
+        assert_eq!(
+            unverified_stale.reasons,
+            BTreeSet::from([Reason::SourceInventory])
+        );
+        assert!(!unverified_stale.provider_admission_available);
+
+        // Missing admission + disqualifying host/legacy/static -> Ineligible.
+        let unverified_host = classify_ses_inputs(
+            false,
+            None::<std::iter::Empty<Trust>>,
+            [Some("session_info")],
+            false,
+            true,
+        );
+        assert_eq!(unverified_host.status, Status::Ineligible);
+        assert_eq!(
+            unverified_host.reasons,
+            BTreeSet::from([Reason::UnmappedHost])
+        );
+
+        let unverified_legacy = classify_ses_inputs(
+            false,
+            None::<std::iter::Empty<Trust>>,
+            std::iter::empty::<Option<&str>>(),
+            true,
+            true,
+        );
+        assert_eq!(unverified_legacy.status, Status::Ineligible);
+        assert_eq!(
+            unverified_legacy.reasons,
+            BTreeSet::from([Reason::LegacyTransport])
+        );
+    }
+
+    #[test]
+    fn classify_ses_checked_matches_build_ses_report_and_emit() {
+        use crate::providers::neutral::{
+            abi::{Delivery, InstanceScope, Trust},
+            admission::{self, Inputs, Package},
+            binding::{Configuration, Export, Manifest},
+            contract::{
+                self, Contract, Direction, EffectFamily, Kind, Limits, Operation, Port, Type,
+            },
+        };
+
+        let matching_pins = serde_json::json!({
+            "schema_version": 1,
+            "normalization": "utf8-crlf-to-lf",
+            "sources": hashes(),
+        })
+        .to_string();
+
+        let probe_src = r#"app "ses parity" {
+            layout main;
+            capability echo query(text) -> text;
+            actor main {
+                uses echo;
+                state out:text = "";
+                action go() {
+                    await settled res = echo("hi");
+                    match(res) {
+                        Returned(v) => { set out = v; }
+                        Failed(e) => { set out = "err"; }
+                        Cancelled => { set out = "cancel"; }
+                        Unknown(r) => { set out = "unk"; }
+                    }
+                }
+                view { <p>{out}</p> }
+            }
+        }"#;
+        let probe_policy: crate::check::Policy = serde_json::from_value(serde_json::json!({
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "actors": { "main": { "reads": [], "uses": ["echo"] } },
+            "operations": { "echo": { "kind": "query", "input": "text", "output": "text", "binding": "svc" } },
+            "providers": { "svc": { "transport": "neutral", "configuration": { "binding": "local.svc", "export": "echo" } } }
+        }))
+        .unwrap();
+        let program = crate::parser::parse(probe_src).unwrap();
+
+        // Without provider admission (`checked.neutral == None`), classifier marks Incomplete.
+        let plain_src = r#"app "plain" { layout main; actor main { view { <p></p> } } }"#;
+        let plain_policy: crate::check::Policy = serde_json::from_value(serde_json::json!({
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "actors": { "main": { "reads": [], "uses": [] } },
+            "operations": {},
+            "providers": {}
+        }))
+        .unwrap();
+        let plain_program = crate::parser::parse(plain_src).unwrap();
+        let plain_checked =
+            crate::check::check_profile(&plain_program, &plain_policy, Profile::Uix1).unwrap();
+        let plain_cls = classify_ses_checked(&plain_checked, false, Some(&matching_pins));
+        assert_eq!(plain_cls.status, Status::Incomplete);
+        assert!(!plain_cls.provider_admission_available);
+        assert!(plain_cls.reasons.is_empty());
+
+        let hash = "a".repeat(64);
+        let build_admitted = |trust: Trust| {
+            use crate::boundary::admission as boundary;
+            let ports = vec![
+                Port {
+                    id: "pn.identity".into(),
+                    direction: Direction::Ingress,
+                    family: EffectFamily::Identity,
+                    schema: Type::Text,
+                },
+                Port {
+                    id: "pn.completion".into(),
+                    direction: Direction::Ingress,
+                    family: EffectFamily::Completion,
+                    schema: Type::Bool,
+                },
+            ];
+            let c = Contract {
+                schema_version: 1,
+                abi: "pn2".into(),
+                codec: "pn_value1".into(),
+                schemas: BTreeMap::new(),
+                operations: BTreeMap::from([(
+                    "echo".into(),
+                    Operation {
+                        kind: Kind::Query,
+                        input: Type::Text,
+                        output: Type::Text,
+                        ports: ports.clone(),
+                        limits: Limits::default(),
+                        errors: "host_failure1".into(),
+                        retry: "no_automatic_retry".into(),
+                    },
+                )]),
+            };
+            let cid = contract::validate(c.clone()).unwrap().digest();
+            let port_grants: BTreeMap<_, _> = ports
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.id,
+                        boundary::PortGrant {
+                            direction: p.direction,
+                            family: p.family,
+                            audience: "current_invocation".into(),
+                            destination: "host:invocation".into(),
+                            plan_digest: hash.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let manifest = Manifest {
+                schema_version: 1,
+                id: "local.svc".into(),
+                abi: "pn2".into(),
+                codec: "pn_value1".into(),
+                delivery: Delivery::Runtime,
+                trust,
+                instance_scope: InstanceScope::Invocation,
+                implementation_digest: hash.clone(),
+                source_digest: trust.requires_source_digest().then(|| hash.clone()),
+                allowed_imports: vec![],
+                configuration: Configuration {
+                    contract_digest: cid.clone(),
+                    schema: Type::Bool,
+                    custody: serde_json::json!("browser"),
+                    value: serde_json::json!({"tag": "bool", "value": false}),
+                },
+                exports: BTreeMap::from([(
+                    "echo".into(),
+                    Export {
+                        contract_digest: cid.clone(),
+                        operation: "echo".into(),
+                        ports: port_grants.clone(),
+                    },
+                )]),
+            };
+            let binding_digest = crate::providers::neutral::binding::validate(
+                manifest.clone(),
+                &BTreeMap::from([(cid.clone(), contract::validate(c.clone()).unwrap())]),
+            )
+            .unwrap()
+            .digest()
+            .to_owned();
+            let approval = boundary::Policy {
+                schema_version: 2,
+                relays: vec![],
+                bindings: BTreeMap::from([(
+                    "local.svc".into(),
+                    boundary::BindingGrant {
+                        digest: binding_digest,
+                        delivery: Delivery::Runtime,
+                        trust,
+                        exports: BTreeMap::from([(
+                            "echo".into(),
+                            boundary::ExportGrant {
+                                contract_digest: cid.clone(),
+                                operation: "echo".into(),
+                                kind: Kind::Query,
+                                limits: Limits::default(),
+                                ports: port_grants,
+                            },
+                        )]),
+                    },
+                )]),
+                actors: BTreeMap::from([(
+                    "main".into(),
+                    BTreeMap::from([(
+                        "echo".into(),
+                        boundary::UseGrant {
+                            binding: "local.svc".into(),
+                            export: "echo".into(),
+                        },
+                    )]),
+                )]),
+            };
+            let pkg = Package {
+                schema_version: 1,
+                contracts: BTreeMap::from([(cid, c)]),
+                bindings: BTreeMap::from([("local.svc".into(), manifest)]),
+            };
+            let inputs = Inputs::validate(pkg).unwrap();
+            admission::check(&program, &probe_policy, Profile::Uix1, &inputs, &approval).unwrap()
+        };
+
+        let empty_artifacts = || Artifacts {
+            limits: crate::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+
+        for (trust, static_exec, pins, expected_status, expected_reasons) in [
+            (
+                Trust::ConfinedAdapter,
+                false,
+                Some(matching_pins.as_str()),
+                Status::ApplicableConditional,
+                BTreeSet::new(),
+            ),
+            (
+                Trust::TrustedHost,
+                false,
+                Some(matching_pins.as_str()),
+                Status::Ineligible,
+                BTreeSet::from([Reason::TrustedProvider]),
+            ),
+            (
+                Trust::ConfinedWasm,
+                false,
+                Some(matching_pins.as_str()),
+                Status::Ineligible,
+                BTreeSet::from([Reason::IncompatibleTrust]),
+            ),
+            (
+                Trust::ConfinedAdapter,
+                true,
+                Some(matching_pins.as_str()),
+                Status::Ineligible,
+                BTreeSet::from([Reason::StaticExecution]),
+            ),
+            (
+                Trust::ConfinedAdapter,
+                false,
+                Some("{}"),
+                Status::Incomplete,
+                BTreeSet::from([Reason::SourceInventory]),
+            ),
+        ] {
+            let pc = build_admitted(trust);
+            let cls = classify_ses_checked(&pc.checked, static_exec, pins);
+            let report = build_ses_report(&pc, static_exec, &empty_artifacts(), pins).unwrap();
+            let parsed = Report::parse(&serde_json::to_string(&report).unwrap()).unwrap();
+            assert_eq!(cls.status, expected_status);
+            assert_eq!(cls.reasons, expected_reasons);
+            assert_eq!(cls.status, parsed.status);
+            assert_eq!(cls.reasons, parsed.reasons);
+            assert_eq!(cls.scope, parsed.scope);
+            assert_eq!(cls.execution, parsed.execution);
+            assert_eq!(cls.assumptions, parsed.assumptions);
+        }
+
+        // Verify `emit(...)` directly produces identical metadata to `classify_ses_checked(..., None)`.
+        let pc = build_admitted(Trust::ConfinedAdapter);
+        let mut emitted_artifacts = empty_artifacts();
+        emit(&pc.checked, false, &mut emitted_artifacts).unwrap();
+        let emitted_report = Report::parse(&emitted_artifacts.files[FILE]).unwrap();
+        let cls_default = classify_ses_checked(&pc.checked, false, None);
+        assert_eq!(cls_default.status, emitted_report.status);
+        assert_eq!(cls_default.reasons, emitted_report.reasons);
+        assert_eq!(cls_default.scope, emitted_report.scope);
+        assert_eq!(cls_default.execution, emitted_report.execution);
+        assert_eq!(cls_default.assumptions, emitted_report.assumptions);
     }
 }
