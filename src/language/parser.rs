@@ -829,6 +829,14 @@ impl Parser {
     }
     fn program(&mut self) -> Result<super::modules::Unit, Diagnostic> {
         let program_span = self.span();
+        if matches!(self.peek(), Kind::Ident(name) if name == "use") {
+            return Err(Diagnostic::new(
+                "STD_MANIFEST",
+                "standard packages require an entry app and --std-manifest=PATH",
+                program_span.line,
+                program_span.column,
+            ));
+        }
         let library = self.peek() == &Kind::Ident("module".into());
         self.keyword(if library { "module" } else { "app" })?;
         let title = if library {

@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="host"></div>
+<script>
+window.result = (async () => {
+  const { mount } = await import("/dom-shell.mjs");
+  const root = document.getElementById("host");
+  const url = "/markdown.wasm";
+  await mount(root, {
+    config: "/manifest.json",
+    assetBase: "/",
+    capabilities: {
+      "platform.doc.markdown.v1": { kind: "wasm", url, opIds: { markdown_parse_document: 0 } }
+    }
+  });
+  for (let n = 0; n < 200 && root.querySelector("p")?.textContent !== "1"; n++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  // Probe the exact pinned artifact directly at its ABI, beyond the app's text limit.
+  const { instance } = await WebAssembly.instantiateStreaming(fetch(url), {});
+  const cap = instance.exports;
+  function rejects(source, limit) {
+    const input = new TextEncoder().encode(JSON.stringify({ source }));
+    const ptr = cap.cap_input_ptr(input.length);
+    new Uint8Array(cap.memory.buffer, ptr, input.length).set(input);
+    if (cap.cap_start(0, input.length) !== 3) throw Error("expected rejection at " + limit);
+    const out = new Uint8Array(cap.memory.buffer, cap.cap_output_ptr(), cap.cap_output_len());
+    const error = JSON.parse(new TextDecoder().decode(out));
+    if (error.code !== "budget" || !error.message.includes(limit)) throw Error(error.message);
+  }
+  rejects("x".repeat(262145), "MAX_SOURCE_BYTES");
+  rejects("# x\n".repeat(2049), "MAX_BLOCKS");
+  rejects(("**x** ".repeat(100) + "\n\n").repeat(180), "MAX_OUTPUT_BYTES");
+  return [root.querySelector("p")?.textContent, cap.cap_input_ptr(1048577) === 0];
+})();
+</script>

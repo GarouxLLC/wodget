@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "dependencies": [{
+    "name": "std/markdown",
+    "version": "1.0.0",
+    "sha256": "e9e2964adfb31d5ea95893e031237355db8726cb644b502ab98ef6c29f2935db"
+  }]
+}

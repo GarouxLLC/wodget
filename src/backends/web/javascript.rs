@@ -835,7 +835,8 @@ fn expr(e: &Expr) -> String {
                 "contains" => format!("{a}.includes({})", expr(&args[1])),
                 "reverse" => format!("[...{a}].reverse()"),
                 "flatten" => format!(
-                    "((items)=>{{if(items.reduce((n,row)=>n+row.length,0)>__IFC_LIMIT_list_items__)throw Object.assign(Error('flatten exceeds list limit'),{{code:'VALUE_REJECTED'}});return items.flat();}})({a})"
+                    "((items)=>{{if(items.reduce((n,row)=>n+row.length,0)>__IFC_LIMIT_list_items__)throw Object.assign(Error('flatten exceeds list limit'),{{code:'VALUE_REJECTED'}});return api.foldCheck(items.flat(),{});}})({a})",
+                    type_json(&e.ty)
                 ),
                 "append" => {
                     let used = ACTOR_TYPES.with(|cell| {

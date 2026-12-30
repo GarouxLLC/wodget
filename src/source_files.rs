@@ -13,6 +13,16 @@ fn error(path: &str, message: impl Into<String>) -> Diagnostic {
     e
 }
 pub fn load(entry: &Path, root: Option<&Path>) -> Result<modules::LinkedProgram, Diagnostic> {
+    load_with_entry(entry, root, |_| Ok(()))
+}
+
+/// Transform only the captured entry, retaining the same path and snapshot guards.
+pub(crate) fn load_with_entry(
+    entry: &Path,
+    root: Option<&Path>,
+    transform: impl FnOnce(&mut String) -> Result<(), Diagnostic>,
+) -> Result<modules::LinkedProgram, Diagnostic> {
+    let mut transform = Some(transform);
     let entry =
         fs::canonicalize(entry).map_err(|e| error(&entry.display().to_string(), e.to_string()))?;
     let root = fs::canonicalize(root.unwrap_or_else(|| entry.parent().unwrap()))
@@ -36,7 +46,15 @@ pub fn load(entry: &Path, root: Option<&Path>) -> Result<modules::LinkedProgram,
             return Err(error(&name, "module file limit exceeded"));
         }
         let (captured, guard) = read_snapshot(&root, &name, crate::limits::source_file_bytes())?;
-        let text = String::from_utf8(captured).map_err(|e| error(&name, e.to_string()))?;
+        let mut text = String::from_utf8(captured).map_err(|e| error(&name, e.to_string()))?;
+        if name == entry_name
+            && let Some(apply) = transform.take()
+        {
+            apply(&mut text).map_err(|mut e| {
+                e.source = Some(name.clone());
+                e
+            })?;
+        }
         guards.push(guard);
         bytes += text.len();
         if text.len() > crate::limits::source_file_bytes()

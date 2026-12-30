@@ -2,6 +2,12 @@
 
 [Guide index](README.md) · [Security model](security.md) · [Build workflow](building.md)
 
+For WASM embeds, [offline standard packages](../functional-package-decisions.md#p2-offline-standard-packages)
+explains how to select `use std/markdown;` in the entry app, pin the package
+in a manifest and grant a specific query to an actor. The
+[syntax trials](../functional-package-decisions.md#f2-syntax-trials) are experimental
+test inputs. Continue to use explicit record constructors and lambdas in apps.
+
 For a first introduction, start with [Hello World](hello-world.md) and the
 [language tour](language-tour.md). This chapter explains the detailed abstractions.
 Snippets are fragments in the

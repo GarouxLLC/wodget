@@ -178,6 +178,12 @@ public defaults. Regenerate Web/SES bundles to pick up the codec checks.
 
 ### Evidence and exclusions
 
+F1 adds 17 cases to the original 61. The resulting 78 cases include
+both directions of unequal zip, first-key retention, ordered folds, empty
+lists, zero-based indices and flatten at and beyond its result budget.
+See [F1 decisions](functional-package-decisions.md#f1-existing-operations).
+The historical L4 counts below describe the earlier run.
+
 The original L4 release run used UIX1 and [the same app](../fixtures/language/bounds/app.wodget.in)
 on Windows in Chrome. Each column runs 61 cases with bounded defaults, raised
 limits (`list_items=1001`, `text_bytes=4097`, `named_text_bytes=400001`)

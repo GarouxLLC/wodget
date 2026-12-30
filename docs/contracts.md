@@ -2011,6 +2011,18 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `EffectIntent::Timer`); it is **C1 test evidence only**, not a
     whole-runtime or whole-browser proof.
 
+## STD-OFFLINE-RESOLUTION
+
+The WASM embed compiler resolves a bounded manifest and entry prelude against
+a closed toolchain catalog. Only exact module bytes, zero imports, no start,
+local query ports and bounded contracts are admissible. The compiler adds
+typed declarations and provider metadata. It never extends actor `uses`.
+The existing neutral admission and flow-contract checks still apply.
+The embedding host supplies the matching bytes at mount. Engine behavior,
+host behavior, module termination and side channels remain outside this C1
+contract. [Limits and evidence](functional-package-decisions.md#p2-offline-standard-packages)
+describe the first package and its tests.
+
 ## IDE, Language Server (`wodget lsp`), and Agent MCP Server (`wodget mcp`) Boundary
 
 - **Language call metadata (L5, C1).** The [free call catalog](../src/language/calls.rs)

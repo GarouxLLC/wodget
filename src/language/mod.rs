@@ -28,6 +28,7 @@ mod schemas;
 pub(crate) mod slots;
 pub mod source;
 mod source_visit;
+pub mod stdlib;
 pub(crate) mod target;
 pub mod template;
 pub mod types;

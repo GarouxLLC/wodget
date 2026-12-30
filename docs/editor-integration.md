@@ -6,6 +6,13 @@ Both frontends share the same incremental analysis core (`wodget::ide`) backed b
 
 ## Prerequisites
 
+For [standard packages](functional-package-decisions.md#p2-offline-standard-packages),
+the shared editor engine provides syntax-only formatting, `markdown.` completion
+and query hover with the required policy name. A workspace without compiler
+manifest inputs reports `STD_MANIFEST` on the prelude. Editor and MCP hints
+cannot admit packages. Use the embed compiler with the explicit manifest
+for checked builds. F2 trial syntax is confined to tests.
+
 Build or install the `wodget` binary so it is available on your `PATH`:
 
 ```sh

@@ -54,31 +54,39 @@ fn routes(source: &str, policy: &str, mode: Option<Mode>, ssr: bool, settings: S
         let html = if ssr {
             render(&bundle)
         } else {
-            bundle.index_html.unwrap()
+            bundle.index_html.take().unwrap()
         };
-        if let Some(bytes) = bundle.app_wir {
-            routes.insert(
-                "/app.wir".into(),
-                ("application/octet-stream".into(), bytes),
-            );
-        }
-        for (name, bytes) in bundle.binary_files {
-            let mime = if name.ends_with(".wasm") {
-                "application/wasm"
-            } else {
-                "application/octet-stream"
-            };
-            routes.insert(format!("/{name}"), (mime.into(), bytes));
-        }
-        let mut files = bundle.extra_text_files;
-        files.insert("manifest.json".into(), bundle.manifest_json);
-        files.insert("app.css".into(), bundle.app_css);
-        files.insert("dom-shell.mjs".into(), bundle.dom_shell_mjs);
-        files.insert("index.html".into(), html);
-        files
+        bundle_files(bundle, &mut routes, html)
     } else {
         web(source, policy, settings)
     };
+    serve_files(&mut routes, &mut files, ssr);
+    routes
+}
+
+fn bundle_files(bundle: WasmBundle, routes: &mut Routes, html: String) -> BTreeMap<String, String> {
+    if let Some(bytes) = bundle.app_wir {
+        routes.insert(
+            "/app.wir".into(),
+            ("application/octet-stream".into(), bytes),
+        );
+    }
+    for (name, bytes) in bundle.binary_files {
+        let mime = if name.ends_with(".wasm") {
+            "application/wasm"
+        } else {
+            "application/octet-stream"
+        };
+        routes.insert(format!("/{name}"), (mime.into(), bytes));
+    }
+    let mut files = bundle.extra_text_files;
+    files.insert("manifest.json".into(), bundle.manifest_json);
+    files.insert("app.css".into(), bundle.app_css);
+    files.insert("dom-shell.mjs".into(), bundle.dom_shell_mjs);
+    files.insert("index.html".into(), html);
+    files
+}
+fn serve_files(routes: &mut Routes, files: &mut BTreeMap<String, String>, ssr: bool) {
     let html = files.remove("index.html").unwrap();
     if ssr {
         let snapshot = html.replace("<script type=\"module\"", "<script type=\"text/plain\"");
@@ -92,7 +100,7 @@ fn routes(source: &str, policy: &str, mode: Option<Mode>, ssr: bool, settings: S
         "/".into(),
         ("text/html; charset=utf-8".into(), html.into_bytes()),
     );
-    for (name, text) in files {
+    for (name, text) in std::mem::take(files) {
         let mime = match name.rsplit('.').next().unwrap() {
             "js" | "mjs" => "application/javascript",
             "css" => "text/css",
@@ -104,7 +112,64 @@ fn routes(source: &str, policy: &str, mode: Option<Mode>, ssr: bool, settings: S
             (format!("{mime}; charset=utf-8"), text.into_bytes()),
         );
     }
-    routes
+}
+
+#[test]
+#[ignore = "requires Chromium and staged release runtime"]
+fn offline_standard_package() {
+    use wodget::{check::Policy, language::stdlib, wasm, web::profile::Profile};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/language/stdlib");
+    let app = stdlib::load(
+        &root.join("app.wodget"),
+        None,
+        Policy::from_json(include_str!(
+            "../../../../fixtures/language/stdlib/policy.json"
+        ))
+        .unwrap(),
+        include_bytes!("../../../../fixtures/language/stdlib/manifest.json"),
+    )
+    .unwrap();
+    let (inputs, approval) = app.admission.unwrap();
+    let mut bundle = wasm::compile_wasm_neutral_linked(
+        &app.linked,
+        &app.policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &wasm::WasmEmitOptions {
+            embed: true,
+            staged_isolation: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    bundle
+        .attach_runtime_dir(&PathBuf::from(
+            env::var_os("WODGET_STAGED_RUNTIME_DIR").unwrap(),
+        ))
+        .unwrap();
+    let mut routes = Routes::new();
+    let mut files = bundle_files(bundle, &mut routes, include_str!("stdlib.html").into());
+    serve_files(&mut routes, &mut files, false);
+    routes.insert(
+        "/markdown.wasm".into(),
+        ("application/wasm".into(), stdlib::MARKDOWN_WASM.to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/", server.base_url));
+    let result = browser.cdp.eval_promise("window.result");
+    assert_eq!(
+        result.unwrap(),
+        json!(["1", true]),
+        "{:?}",
+        browser.cdp.console_errors
+    );
+    assert!(
+        browser.cdp.console_errors.is_empty(),
+        "{:?}",
+        browser.cdp.console_errors
+    );
 }
 
 fn observe(

@@ -8,6 +8,7 @@ src/backends/wasm/dom_shell/assets/**/*.mjs text eol=lf whitespace=-blank-at-eof
 src/backends/wasm/dom_shell/assets/precomputed/*.mjs linguist-generated=true
 
 # Pinned byte snapshots and generated digests must survive checkout unchanged.
+stdlib/**/*.wasm binary
 LICENSE -text -whitespace
 fixtures/formatting/tables.json -text
 fixtures/uix-assets/RobotoMono-LICENSE.txt -text

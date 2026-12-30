@@ -1,0 +1,15 @@
+use std/markdown;
+app "Offline outline" {
+  layout workspace;
+  actor main {
+    uses markdown.parse_document;
+    state count: number = 0;
+    resource initial: ParseOutput = markdown.parse_document(ParseInput {
+      source: "# Sales", format: "markdown", references: false
+    }) ready loaded;
+    action loaded(v: ParseOutput) {
+      set count = length(v.document.outline);
+    }
+    view { <p>{count}</p> }
+  }
+}

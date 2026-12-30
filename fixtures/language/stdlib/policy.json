@@ -1,0 +1,6 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {"main": {"reads": [], "uses": ["markdown_parse_document"]}}
+}

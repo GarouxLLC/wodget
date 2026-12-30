@@ -2057,7 +2057,7 @@ impl Vm {
                         .ok_or_else(|| "pair_transform other expects list".to_owned())?
                         .to_vec();
                     if ol.len() != list.len() {
-                        return Err("pair_transform length mismatch".to_owned());
+                        return Err("VALUE_REJECTED".to_owned());
                     }
                     Some(ol)
                 } else {
@@ -2413,7 +2413,7 @@ impl Vm {
             }
             _ if matches!(
                 name,
-                "substring" | "split" | "take" | "drop" | "chunk" | "item_at"
+                "substring" | "split" | "take" | "drop" | "chunk" | "item_at" | "flatten"
             ) || name.starts_with("$bounds:")
                 || name.starts_with("$result:") =>
             {
@@ -2446,21 +2446,6 @@ impl Vm {
                     .to_vec();
                 items.reverse();
                 Ok(Value::list(items))
-            }
-            "flatten" => {
-                let outer = vals.first().and_then(Value::as_list).unwrap_or(&[]);
-                let mut out = Vec::new();
-                for row in outer {
-                    if let Value::List(inner) = row {
-                        if out.len().saturating_add(inner.len())
-                            > self.program.value_profile.limit(MAX_LIST_ITEMS)
-                        {
-                            return Err("flatten exceeds list limit".to_owned());
-                        }
-                        out.extend(inner.iter().cloned());
-                    }
-                }
-                Ok(Value::list(out))
             }
             "append" => {
                 let mut items = vals
@@ -6119,7 +6104,7 @@ fn collection_call(
     let (op, max, count_max) = match call {
         "substring" => (call, 400_000, MAX_TEXT_BYTES),
         "item_at" => (call, 999, 0),
-        "take" | "drop" | "chunk" | "split" => (call, 1000, 0),
+        "take" | "drop" | "chunk" | "split" | "flatten" => (call, 1000, 0),
         _ => {
             let fields = call.strip_prefix("$bounds:").ok_or(REJECT)?;
             let (op, bounds) = fields.split_once(':').ok_or(REJECT)?;
@@ -6128,9 +6113,8 @@ fn collection_call(
                     let (start, count) = bounds.split_once(':').ok_or(REJECT)?;
                     (op, limit(start)?, limit(count)?)
                 }
-                "take" | "drop" | "chunk" | "split" | "split_zone" | "split_currency" => {
-                    (op, limit(bounds)?, 0)
-                }
+                "take" | "drop" | "chunk" | "split" | "split_zone" | "split_currency"
+                | "flatten" => (op, limit(bounds)?, 0),
                 _ => return Err(REJECT.into()),
             }
         }
@@ -6142,6 +6126,22 @@ fn collection_call(
             .ok_or(REJECT)
     };
     match (op, args) {
+        ("flatten", [Value::List(rows)]) => {
+            let mut count = 0usize;
+            for row in rows.iter() {
+                count = count
+                    .checked_add(row.as_list().ok_or(REJECT)?.len())
+                    .ok_or(REJECT)?;
+                if count > max {
+                    return Err(REJECT.into());
+                }
+            }
+            let mut out = Vec::with_capacity(count);
+            for row in rows.iter() {
+                out.extend_from_slice(row.as_list().ok_or(REJECT)?);
+            }
+            Ok(Value::list(out))
+        }
         ("substring", [Value::Text(s), start, count]) => {
             let start = index(start, max)?;
             let count = index(count, count_max)?;
