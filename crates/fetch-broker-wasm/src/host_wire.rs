@@ -6,7 +6,7 @@ use crate::wire::{
     ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
 };
 use crate::{
-    broker::RelaySession,
+    broker::{RelaySession, ReplayAccess},
     host_effects::Command,
     host_relay::{Delivery, Drain},
 };
@@ -140,13 +140,6 @@ impl Channel {
                 .as_mut()
                 .is_some_and(|s| s.begin_hydration(count))
     }
-    pub(crate) fn consume_replay(&mut self, actor: u32, id: u32, name: &str, resume: bool) -> bool {
-        !self.is_bound()
-            || self
-                .session
-                .as_mut()
-                .is_some_and(|s| s.consume_replay(actor, id, name, resume))
-    }
     pub(crate) fn can_bind(&self, actor: usize) -> bool {
         self.session.as_ref().is_some_and(|s| s.can_bind(actor))
     }
@@ -172,7 +165,7 @@ impl Channel {
         &mut self,
         bytes: &[u8],
         out: &mut Vec<u8>,
-        ops: Option<&HostOps>,
+        access: ReplayAccess<'_>,
         router: Option<&mut RelaySession>,
     ) -> i32 {
         out.clear();
@@ -180,7 +173,7 @@ impl Channel {
             return ERR_LIMIT_EXCEEDED;
         }
         start_reply(out);
-        match self.request(Reader(bytes), out, ops, router) {
+        match self.request(Reader(bytes), out, access, router) {
             Ok(tag) => {
                 let len = (out.len() - 12) as u32;
                 out[6..8].copy_from_slice(&tag.to_le_bytes());
@@ -198,7 +191,7 @@ impl Channel {
         &mut self,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
-        ops: Option<&HostOps>,
+        access: ReplayAccess<'_>,
         router: Option<&mut RelaySession>,
     ) -> Result<u16, i32> {
         if r.number::<4>()? != MAGIC || r.u16()? != VERSION {
@@ -209,7 +202,7 @@ impl Channel {
             return Err(ERR_BAD_INPUT_LEN);
         }
         if tag == BIND {
-            return self.bind(r, out, ops, router);
+            return self.bind(r, out, access.operations(), router);
         }
         let Some(session) = self.session.as_mut() else {
             return if self.disposed {
@@ -241,7 +234,7 @@ impl Channel {
                 self.fixture,
                 self.drain.as_mut().zip(router),
             ),
-            OBSERVE => self.observation(r, out, router),
+            OBSERVE => self.observation(r, out, router, access),
             DISPOSE => {
                 let scope = match r.byte()? {
                     0 => None,
@@ -347,6 +340,7 @@ impl Channel {
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
         router: Option<&mut RelaySession>,
+        access: ReplayAccess<'_>,
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
@@ -376,7 +370,7 @@ impl Channel {
                 Ok(WORK)
             }
             _ if session.holding() => {
-                Self::while_held(session, r, out, self.drain.as_mut().zip(router))
+                Self::while_held(session, r, out, self.drain.as_mut().zip(router), access)
             }
             Some(DELIVERY_RESULT) => {
                 r.byte()?;
@@ -451,6 +445,7 @@ impl Channel {
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
         relay: Option<(&mut Drain, &mut RelaySession)>,
+        access: ReplayAccess<'_>,
     ) -> Result<u16, i32> {
         match r.byte()? {
             event @ (SEED_SNAPSHOT | RESTORE_SNAPSHOTS) => {
@@ -480,15 +475,28 @@ impl Channel {
                 binding(out, new);
                 Ok(BOUND)
             }
+            MATCH_STORES => {
+                let owner = r.binding()?;
+                let turn = r.u64()?;
+                let (drain, router) = relay.ok_or(ERR_PROTOCOL)?;
+                Ok(
+                    if session.admit_stores(owner, turn, r.payload()?, access, drain, router)? {
+                        WORK
+                    } else {
+                        REJECT
+                    },
+                )
+            }
             MATCH_REPLAY => {
                 let owner = r.binding()?;
                 let turn = r.u64()?;
-                let Some((id, kind)) = session.match_replay(owner, turn, r.payload()?)? else {
-                    return Ok(REJECT);
-                };
-                out.extend(id.to_le_bytes());
-                out.push(kind);
-                Ok(WORK)
+                Ok(
+                    if session.admit_effect(owner, turn, r.payload()?, access, out)? {
+                        WORK
+                    } else {
+                        REJECT
+                    },
+                )
             }
             EFFECT_COUNTS => {
                 r.end()?;

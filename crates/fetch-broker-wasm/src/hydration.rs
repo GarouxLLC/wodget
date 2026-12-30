@@ -112,7 +112,7 @@ pub struct HydrationGate {
     bound_count: usize,
     replay_entries_admitted: u32,
     seen_effect_ids: BTreeSet<(usize, u32)>,
-    seen_store_updates: BTreeSet<(usize, usize, u32, String)>,
+    seen_store_updates: BTreeSet<StoreKey>,
     bound_grant_ops: BTreeMap<GrantIdentityKey, String>,
 }
 
@@ -498,6 +498,85 @@ pub fn encode_replay_entry(entry: &ReplayEntryInput) -> Vec<u8> {
     try_encode_replay_entry(entry).expect("replay entry wire encode overflow")
 }
 
+pub(crate) struct StoreObservation<'a> {
+    pub(crate) store_id: usize,
+    pub(crate) relay_seq: u32,
+    pub(crate) store_name: &'a str,
+    pub(crate) field_name: &'a str,
+    pub(crate) value_json: &'a str,
+}
+
+type StoreKey = (usize, usize, u32, String);
+
+impl HydrationGate {
+    fn store_key(
+        &self,
+        actor: usize,
+        live: &[bool],
+        grants: &[StoreReadGrant],
+        update: StoreObservation<'_>,
+    ) -> Result<StoreKey, i32> {
+        let StoreObservation {
+            store_id,
+            relay_seq,
+            store_name,
+            field_name,
+            value_json,
+        } = update;
+        if relay_seq == 0
+            || !is_valid_op_name(store_name)
+            || !is_valid_op_name(field_name)
+            || value_json.is_empty()
+        {
+            return Err(ERR_REPLAY_INVALID_ENTRY);
+        }
+        if live.get(actor).copied() != Some(true)
+            || !grants
+                .iter()
+                .any(|g| g.reader_actor == actor && g.store_id == store_id)
+        {
+            return Err(ERR_REPLAY_UNAUTHORIZED_STORE);
+        }
+        let key = (actor, store_id, relay_seq, field_name.to_owned());
+        if self.seen_store_updates.contains(&key) {
+            return Err(ERR_REPLAY_DUPLICATE_EFFECT);
+        }
+        if self.seen_store_updates.len() >= MAX_REPLAY_ENTRIES_PER_MOUNT {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        parse_and_check_json_atoms(value_json)?;
+        Ok(key)
+    }
+
+    // Stage only this batch's new keys. No parsed JSON or user values are retained.
+    pub(crate) fn admit_stores(
+        &mut self,
+        actor: usize,
+        live: &[bool],
+        grants: &[StoreReadGrant],
+        updates: Vec<StoreObservation<'_>>,
+    ) -> Result<(), i32> {
+        if !self.is_hydrating() || actor >= self.actor_count() || updates.is_empty() {
+            return Err(ERR_HYDRATION_WRONG_STATE);
+        }
+        if self.seen_store_updates.len() + updates.len() > MAX_REPLAY_ENTRIES_PER_MOUNT {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let mut keys = BTreeSet::new();
+        for update in updates {
+            let key = self.store_key(actor, live, grants, update)?;
+            if !keys.insert(key) {
+                return Err(ERR_REPLAY_DUPLICATE_EFFECT);
+            }
+        }
+        for key in keys {
+            self.seen_store_updates.insert(key);
+            self.record_replay_admitted();
+        }
+        Ok(())
+    }
+}
+
 /// Borrowed view of the broker's immutable cached host-operation grant table for
 /// `REPLAY_KIND_HISTORY` and `REPLAY_KIND_SESSION` admission.
 pub struct HostOpReplayContext<'a> {
@@ -548,14 +627,25 @@ pub fn admit_replay_entry(
     ctx: ReplayAdmissionContext<'_>,
     bytes: &[u8],
 ) -> i32 {
-    admit_replay_with(gate, actor_idx, ctx, bytes, |_, _, _| true)
+    admit_source(
+        gate,
+        actor_idx,
+        ctx,
+        ReplaySource::Wire(bytes),
+        |_, _, _| true,
+    )
 }
 
-pub(crate) fn admit_replay_with(
+pub(crate) enum ReplaySource<'a> {
+    Wire(&'a [u8]),
+    Resolved(ReplayEntryInput),
+}
+
+pub(crate) fn admit_source(
     gate: &mut HydrationGate,
     actor_idx: u32,
     ctx: ReplayAdmissionContext<'_>,
-    bytes: &[u8],
+    source: ReplaySource<'_>,
     consume: impl FnOnce(u32, &str, bool) -> bool,
 ) -> i32 {
     let ReplayAdmissionContext {
@@ -578,9 +668,12 @@ pub(crate) fn admit_replay_with(
         return ERR_DOM_OWNERSHIP_VIOLATION;
     }
 
-    let entry = match decode_replay_entry(bytes) {
-        Ok(e) => e,
-        Err(code) => return code,
+    let entry = match source {
+        ReplaySource::Resolved(entry) => entry,
+        ReplaySource::Wire(bytes) => match decode_replay_entry(bytes) {
+            Ok(e) => e,
+            Err(code) => return code,
+        },
     };
 
     match entry {
@@ -684,33 +777,18 @@ pub(crate) fn admit_replay_with(
             let Some((live_actors, approved_reads)) = relay_reads else {
                 return ERR_UNINITIALIZED;
             };
-            if relay_seq == 0
-                || !is_valid_op_name(&store_name)
-                || !is_valid_op_name(&field_name)
-                || value_json.is_empty()
-            {
-                return ERR_REPLAY_INVALID_ENTRY;
-            }
-            if live_actors.get(actor_usize).copied() != Some(true) {
-                return ERR_REPLAY_UNAUTHORIZED_STORE;
-            }
-            let has_read_grant = approved_reads
-                .iter()
-                .any(|g| g.reader_actor == actor_usize && g.store_id == store_id);
-            if !has_read_grant {
-                return ERR_REPLAY_UNAUTHORIZED_STORE;
-            }
-            let dedup_key = (actor_usize, store_id, relay_seq, field_name);
-            if gate.seen_store_updates.contains(&dedup_key) {
-                return ERR_REPLAY_DUPLICATE_EFFECT;
-            }
-            if gate.seen_store_updates.len() >= MAX_REPLAY_ENTRIES_PER_MOUNT {
-                return ERR_LIMIT_EXCEEDED;
-            }
-            if let Err(code) = parse_and_check_json_atoms(&value_json) {
-                return code;
-            }
-            gate.seen_store_updates.insert(dedup_key);
+            let update = StoreObservation {
+                store_id,
+                relay_seq,
+                store_name: &store_name,
+                field_name: &field_name,
+                value_json: &value_json,
+            };
+            let key = match gate.store_key(actor_usize, live_actors, approved_reads, update) {
+                Ok(k) => k,
+                Err(code) => return code,
+            };
+            gate.seen_store_updates.insert(key);
             gate.record_replay_admitted();
             STATUS_ADMITTED
         }

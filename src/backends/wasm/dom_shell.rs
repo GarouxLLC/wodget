@@ -911,14 +911,26 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     });
     boot.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
     if features.has_hydration {
-        boot.push_str(hydrate::MOUNT_HYDRATE_OPEN);
+        boot.push_str(if staged {
+            hydrate::STAGED_OPEN
+        } else {
+            hydrate::MOUNT_HYDRATE_OPEN
+        });
         boot.push_str(if staged {
             staged_hydration::DOM
         } else {
             hydrate::IMMEDIATE_ADOPT
         });
-        boot.push_str(hydrate::MOUNT_REPLAY);
-        boot.push_str(hydrate::RECOVERY);
+        boot.push_str(if staged {
+            hydrate::STAGED_REPLAY
+        } else {
+            hydrate::MOUNT_REPLAY
+        });
+        boot.push_str(if staged {
+            hydrate::STAGED_RECOVERY
+        } else {
+            hydrate::RECOVERY
+        });
         if staged {
             boot.push_str(staged_hydration::RECOVERY);
             boot.push_str(staged_hydration::FLOW);
@@ -1093,9 +1105,12 @@ mod tests {
             core::MOUNT_PROBES,
             core::MOUNT_BOOT_HELPERS_PER_ACTOR,
             hydrate::MOUNT_HYDRATE_OPEN,
+            hydrate::STAGED_OPEN,
             staged_hydration::DOM,
             hydrate::MOUNT_REPLAY,
+            hydrate::STAGED_REPLAY,
             hydrate::RECOVERY,
+            hydrate::STAGED_RECOVERY,
             staged_hydration::RECOVERY,
             staged_hydration::FLOW,
             hydrate::FALLBACK,

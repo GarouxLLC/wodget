@@ -346,7 +346,17 @@ admission, including denying `print_page`):
   against the owned actor snapshot and decodes it before the first
   mutation. No deferred action keeps the byte view. Earlier experimental
   builds require their matching pinned shell and broker together.
-  A valid prepare stages a complete WFRM,
+  During staged SSR, the broker records the ordered replay plan per actor.
+  A zero width requires a pending effect match on binding, turn, operation,
+  body and optional local ID. Rust resolves host class or registered
+  query grants, admits the observed payload and returns actor delivery
+  bytes in one call. Positive widths require the exact store batch.
+  The broker resolves store IDs from the relay registry and publishes
+  duplicate keys only after every row passes. One admitted step permits
+  one response frame. The immediate replay entry point rejects a bound
+  channel. DOM script selection, JSON observation, strict envelope shape,
+  sending the admitted bytes unchanged and confirmation remain browser
+  premises. A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
   full applied count publish ownership. Failed or inconsistent acknowledgements
   retire that binding. A stale ticket cannot consume a pending batch. Actor

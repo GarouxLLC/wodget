@@ -1427,6 +1427,50 @@ for both raw and minified output. The source move earns zero reduction
 in JS lines or bytes. All 36 SSR library cases, the 14 ordinary emitter
 tests and the two mask audits passed.
 
+### Broker-owned effect and store replay after `72d4c4c`
+
+The staged SSR shell no longer selects host replay classes or query
+grants, supplies approval slots, maps store names to numeric IDs,
+reconstructs admitted response bytes or maintains a separate admission
+call for each store update. Rust holds an ordered plan, accepts one
+observation per step and requires admission before its response frame.
+The old immediate replay API rejects calls on a bound WHST channel.
+See [the staged replay protocol](pre-stage-6c-dom-shell-spec.md#81-staged-replay-observations).
+This changes the experimental pair. Never mix old and new artifacts.
+
+| Mask | Raw JS bytes | Minified | Gzip | Handwritten nonblank lines |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 | 173,489 | 90,532 | 30,798 | 4,051 |
+| 1800 | 258,763 | 132,597 | 42,472 | 6,101 |
+| 17e0 | 346,816 | 171,780 | 53,430 | 8,181 |
+| 1fe0 | 432,110 | 213,896 | 65,631 | 10,231 |
+
+Five CSR-only lines bring the minimal handwritten union to 6,106,
+down 180 from the extraction and 2,280 from the immediate path. The
+73 generated lines remain in scope for review. All six reference
+profiles still match both prior hashes. The new wire tag changes the
+staged CSR reader too. SSR loses 4,477 minified bytes. Neither the
+strict JSON envelope checks nor the observer and host assumptions
+have moved into the formal scope.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Staged 1000 | `21f6e01184bcc0eb1c4a1e49edf32f143e90c1ae1d6c1c63f1ddbd93a8373aa2` |
+| Staged 1800 | `b7fddc5a390ade5bf8280a7b0d895b915370c9dd3a34d088d0b5443dfe206829` |
+| Staged 17e0 | `020cb728fabf7ec42500ab02c64306fc12a3b31c772fc8d26778556ddeda4eed` |
+| Staged 1fe0 | `83080e3c217b29aec08d9a52f1974af4b8bd52da3d754f43443571089d1288f8` |
+| Candidate WASI, 352,070 bytes, 127,370 gzip | `8dbe73b2e2e70cb6bd575aa50bcd0ff577169c047292dbd5a7889d3b3e67ad55` |
+| Candidate import-free | `5b16226a3dc2a52da54e367a5073ecb81d3ae354bb104facf0d422aa1a19f501` |
+| Default WASI rebuilt for compatibility | `71de6836d8064a906e04aad66746675dbbf51180fb585472968dca2f0d564935` |
+
+The 19 independent host wire tests include actor-bound grant lookup,
+different declared and approved positions, missing approval, stale
+identity, invalid payload, skipped and repeated delivery, and a bad
+second store row followed by the same valid first row. The browser
+fixture confirms the two-row replay only after delivery. A duplicate
+row never reaches confirmation. Source inventory coverage is now 432
+files. Results are local C1 evidence.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

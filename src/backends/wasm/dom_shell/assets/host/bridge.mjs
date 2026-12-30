@@ -138,9 +138,9 @@ class HostChannel {
   adopt(ticket,roots){
     return this.#call(ADOPT,36+roots.length,(_,a,p)=>{a.set(ticket,p);a.set(roots,p+36);});
   }
-  match(owner,turn,bytes){
+  match(owner,turn,bytes,kind=MATCH_REPLAY){
     return this.#call(OBSERVE,33+bytes.length,(v,a,p)=>{
-      a[p]=MATCH_REPLAY;a.set(owner,p+1);v.setBigUint64(p+21,turn,true);
+      a[p]=kind;a.set(owner,p+1);v.setBigUint64(p+21,turn,true);
       v.setUint32(p+29,bytes.length,true);a.set(bytes,p+33);
     });
   }

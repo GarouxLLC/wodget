@@ -636,7 +636,32 @@ fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirm
 #[test]
 fn replay_identity_and_replacement_are_scoped_to_one_generation() {
     for strict in [false, true] {
-        let (mut b, owner) = begin_hydrate(strict);
+        use actor_broker_checked::host_ops::HostOpGrant;
+        use fetch_broker_wasm::unified::{
+            HOST_OP_REPLAY_SESSION, HostOpMeta, InitHostGrantsInput, encode_init_host_grants,
+        };
+        let mut b = Broker::new();
+        let grant = HostOpGrant {
+            actor_id: 0,
+            op_kind: 1,
+            target_id: 0,
+        };
+        let init = encode_init_host_grants(&InitHostGrantsInput {
+            actor_count: 1,
+            declared: vec![grant],
+            approved: vec![grant],
+            op_meta: vec![HostOpMeta {
+                op_kind: 1,
+                replay_class: HOST_OP_REPLAY_SESSION,
+                op_name: "load".into(),
+            }],
+        });
+        assert_eq!(b.init_host_grants_bytes(&init), 1);
+        let mut request = bind();
+        request[20] = if strict { 130 } else { 2 };
+        assert_eq!(b.host_step_bytes(&request), 1);
+        let owner = b.output()[16..36].to_vec();
+        assert_eq!(b.hydration_begin(1), 1);
         let mut effect = vec![1, 7, 0, 0, 0, 0, 0, 0, 0, 0];
         effect.extend(counted(b"load"));
         effect.extend(counted(b"{}"));
@@ -648,19 +673,47 @@ fn replay_identity_and_replacement_are_scoped_to_one_generation() {
             let mut payload = id.to_le_bytes().to_vec();
             payload.extend(counted(b"load"));
             payload.extend(counted(body));
+            payload.extend(counted(b"ok"));
+            payload.extend(counted(b""));
+            payload.extend(counted(b"{}"));
             envelope(
                 4,
                 &[&[12][..], &owner, &1u64.to_le_bytes(), &counted(&payload)].concat(),
             )
         };
-        for req in [lookup(8, b"{}"), lookup(7, b"[]")] {
+        let rejected = envelope(107, &[]);
+        assert_eq!(b.host_step_bytes(&lookup(7, b"{}")), 1);
+        assert_eq!(b.output(), rejected);
+        let plan = envelope(
+            2,
+            &[
+                &owner[..],
+                &1u64.to_le_bytes(),
+                &[3, 0],
+                &counted(&[0, 0, 0, 0, 1, 0, 0, 0, 0]),
+            ]
+            .concat(),
+        );
+        assert_eq!(b.host_step_bytes(&plan), 1);
+        let result = hydration_frame(&owner, 2, false, &[]);
+        assert_eq!(b.host_step_bytes(&result), ERR_PROTOCOL);
+        assert!(b.output().is_empty());
+        let mut malformed = lookup(7, b"{}");
+        *malformed.last_mut().unwrap() = b'!';
+        for req in [malformed, lookup(8, b"{}"), lookup(7, b"[]")] {
             assert_eq!(b.host_step_bytes(&req), 1);
             assert_eq!(b.output(), envelope(107, &[]));
         }
         assert_eq!(b.host_step_bytes(&lookup(0, b"{}")), 1);
-        assert_eq!(b.output(), envelope(104, &[7, 0, 0, 0, 0]));
+        assert_eq!(
+            b.output(),
+            envelope(104, &[0, 7, 0, 0, 0, 2, 0, 0, 0, b'{', b'}'])
+        );
         assert_eq!(b.host_step_bytes(&lookup(7, b"{}")), 1);
         assert_eq!(b.output(), envelope(107, &[]));
+        assert_eq!(b.host_step_bytes(&result), 1);
+        assert_eq!(b.output(), envelope(104, &[0; 28]));
+        assert_eq!(b.host_step_bytes(&result), ERR_PROTOCOL);
         let replace = envelope(4, &[&[14][..], &owner, &[0; 4]].concat());
         assert_eq!(b.host_step_bytes(&replace), 1);
         if strict {
@@ -672,6 +725,154 @@ fn replay_identity_and_replacement_are_scoped_to_one_generation() {
             assert_eq!(b.output(), envelope(106, &[]));
         }
     }
+}
+
+#[test]
+fn staged_query_replay_uses_registered_actor_grants_and_exact_delivery_bytes() {
+    use fetch_boundary_checked::effect_plan::{Grant, Policy};
+    use fetch_broker_wasm::{
+        hydration::{GrantOpBinding, InitReplayOpsInput, encode_init_replay_ops},
+        wire,
+    };
+    let grant = Grant {
+        actor: 1,
+        capability: 1,
+        binding: 1,
+        export: 1,
+        plan: 0,
+        kind: 0,
+    };
+    let other = Grant { actor: 2, ..grant };
+    for (registered, approved, expected) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let policy = Policy {
+            declared: vec![other, grant],
+            approved: if approved {
+                vec![grant, other]
+            } else {
+                vec![other]
+            },
+        };
+        let mut b = Broker::new();
+        assert_eq!(
+            b.init_bytes(&wire::encode_init(1, 1, 10000, &policy, &[])),
+            0
+        );
+        let names = InitReplayOpsInput {
+            bindings: vec![
+                GrantOpBinding {
+                    grant: other,
+                    op_name: "read".into(),
+                },
+                GrantOpBinding {
+                    grant,
+                    op_name: if registered { "read" } else { "another" }.into(),
+                },
+            ],
+        };
+        assert_eq!(b.init_replay_ops_bytes(&encode_init_replay_ops(&names)), 1);
+        let mut request = bind();
+        request[20] = 130;
+        assert_eq!(b.host_step_bytes(&request), 1);
+        let owner = b.output()[16..36].to_vec();
+        assert_eq!(b.hydration_begin(1), 1);
+        let mut effect = vec![1, 9, 0, 0, 0, 0, 0, 0, 0, 0];
+        effect.extend(counted(b"read"));
+        effect.extend(counted(b"{}"));
+        assert_eq!(
+            b.host_step_bytes(&hydration_frame(&owner, 2, false, &effect)),
+            1
+        );
+        let plan = envelope(
+            2,
+            &[
+                &owner[..],
+                &1u64.to_le_bytes(),
+                &[3, 0],
+                &counted(&[0, 0, 0, 0, 1, 0, 0, 0, 0]),
+            ]
+            .concat(),
+        );
+        assert_eq!(b.host_step_bytes(&plan), 1);
+        let mut entry = 9u32.to_le_bytes().to_vec();
+        for part in [
+            b"read".as_slice(),
+            b"{}",
+            b"tagged",
+            b"found",
+            br#"{"n":1}"#,
+        ] {
+            entry.extend(counted(part));
+        }
+        let observed = envelope(
+            4,
+            &[&[12][..], &owner, &1u64.to_le_bytes(), &counted(&entry)].concat(),
+        );
+        assert_eq!(b.host_step_bytes(&observed), 1);
+        if expected {
+            let mut response = vec![1, 9, 0, 0, 0];
+            response.extend(counted(b"found"));
+            response.extend(counted(br#"{"n":1}"#));
+            assert_eq!(b.output(), envelope(104, &response));
+        } else {
+            assert_eq!(b.output(), envelope(107, &[]));
+        }
+    }
+}
+
+#[test]
+fn store_replay_admits_the_complete_planned_batch_or_consumes_nothing() {
+    let (mut b, _) = relay_session();
+    let owner = b.output()[16..36].to_vec();
+    assert_eq!(b.hydration_begin(2), 1);
+    let plan = envelope(
+        2,
+        &[
+            &owner[..],
+            &1u64.to_le_bytes(),
+            &[3, 0],
+            &counted(&[2, 0, 0, 0, 1, 5, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0]),
+        ]
+        .concat(),
+    );
+    assert_eq!(b.host_step_bytes(&plan), 1);
+    assert_eq!(b.output(), envelope(104, &[1, 0, 0, 0, 2, 0, 0, 0]));
+    let observe = |name: &str, seq: u32, value: &str, tail: &[u8]| {
+        let mut rows = 2u32.to_le_bytes().to_vec();
+        for (store, number, json) in [("store", 1u32, "true"), (name, seq, value)] {
+            rows.extend(counted(store.as_bytes()));
+            rows.extend(counted(b"field"));
+            rows.extend(number.to_le_bytes());
+            rows.extend(counted(json.as_bytes()));
+        }
+        rows.extend(tail);
+        envelope(
+            4,
+            &[&[21][..], &owner, &1u64.to_le_bytes(), &counted(&rows)].concat(),
+        )
+    };
+    let result = hydration_frame(&owner, 2, false, &[]);
+    assert_eq!(b.host_step_bytes(&result), ERR_PROTOCOL);
+    for request in [
+        observe("store", 1, "true", &[]),
+        observe("other", 2, "true", &[]),
+        observe("store", 2, "{", &[]),
+        observe("store", 2, "true", &[0]),
+    ] {
+        assert_eq!(b.host_step_bytes(&request), 1);
+        assert_eq!(b.output(), envelope(107, &[]));
+    }
+    let approved = observe("store", 2, "false", &[]);
+    assert_eq!(b.host_step_bytes(&approved), 1);
+    assert_eq!(b.output(), envelope(104, &[]));
+    assert_eq!(b.host_step_bytes(&approved), 1);
+    assert_eq!(b.output(), envelope(107, &[]));
+    assert_eq!(b.host_step_bytes(&result), 1);
+    assert_eq!(b.host_step_bytes(&result), ERR_PROTOCOL);
+    assert_eq!(b.admit_replay_entry_bytes(0, &[]), ERR_PROTOCOL);
 }
 
 fn network_session(driver: u8) -> Broker {

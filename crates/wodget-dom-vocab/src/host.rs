@@ -30,6 +30,8 @@ pub const HOST_SEND: u8 = 7;
 pub const HOST_REFUSED: u8 = 8;
 pub const HOST_COMPLETE: u8 = 9;
 pub const MATCH_REPLAY: u8 = 12;
+/// Admit the exact actor input for the next planned batch of store updates.
+pub const MATCH_STORES: u8 = 21;
 pub const RELEASE_HELD: u8 = 13;
 pub const REPLACE_ACTOR: u8 = 14;
 pub const SEED_SNAPSHOT: u8 = 15;

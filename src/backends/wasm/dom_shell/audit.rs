@@ -48,6 +48,14 @@ fn module_globals(source: &str) -> std::collections::BTreeSet<String> {
 fn staged_module_globals() {
     for mask in [0x1000, 0x1800, 0x1200, 0x1400, 0x3fff] {
         let source = emit_isolated_variant(DomShellFeatures::from_bitmask(mask), true);
+        if mask & 0x800 != 0 {
+            assert!(source.contains("hostStep.match("));
+            assert!(!source.contains("brokerAdmitReplayEffect"));
+            assert!(!source.contains("deliverReplayEntryForActor"));
+            assert!(!source.contains("callBrokerReplay("));
+            assert!(!source.contains("brokerAdmitReplayStoreUpdate"));
+            assert!(!source.contains("deliverStoreUpdateBatchToSlot"));
+        }
         let globals = module_globals(&source);
         let minified = minify_source(&source, true, true);
         assert!(module_globals(&minified).is_subset(&globals), "{mask:04x}");

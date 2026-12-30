@@ -147,9 +147,7 @@ fn cdp_staged_live_events() {
     }
 }
 
-#[test]
-#[ignore = "real Chromium and local WHST runtimes"]
-fn cdp_staged_store_transactions() {
+fn store_fixture(enable_ssr: bool) -> wodget::wasm::WasmBundle {
     let policy=WodgetPolicy::from_json(r#"{
       "schema_version":3,
       "data":{"shared":{"fields":{"count":"number","theme":"text"}}},
@@ -158,7 +156,7 @@ fn cdp_staged_store_transactions() {
       "actors":{"writer":{"reads":["shared"],"uses":["set_theme","set_count"]},
                 "reader":{"reads":["shared"],"uses":[]},"second":{"reads":["shared"],"uses":[]}}
     }"#).unwrap();
-    let mut bundle=compile_wasm(r#"app "Store updates" {
+    compile_wasm(r#"app "Store updates" {
       layout workspace {
         <main><actor-slot name="buttons" /><actor-slot name="first" /><actor-slot name="last" /></main>
       }
@@ -180,8 +178,48 @@ fn cdp_staged_store_transactions() {
         view in last { <span class="last">{shared.count}</span> }
       }
     }"#,&policy,Profile::Legacy,&WasmEmitOptions{
-      enable_ssr:false,per_actor_isolation:true,minify_js:false,..Default::default()
-    }).unwrap();
+      enable_ssr,per_actor_isolation:true,minify_js:false,..Default::default()
+    }).unwrap()
+}
+
+#[test]
+#[ignore = "staged store replay in real Chromium"]
+fn cdp_staged_hydration_store_replay() {
+    let mut bundle = store_fixture(true);
+    bundle
+        .attach_staged_ssr(&candidate_runtime(), false)
+        .unwrap();
+    let html = render_two_actor_ssr_html(&bundle);
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &bundle);
+    routes.insert(
+        "/fixture".into(),
+        ("text/plain;charset=utf-8".into(), html.into_bytes()),
+    );
+    routes.insert("/ssr.html".into(), ("text/html".into(), Vec::new()));
+    let server = StaticServer::start(routes);
+    let mut browser = server.open_fixture("ssr.html");
+    let outcomes = browser
+        .cdp
+        .eval_promise(include_str!("store_replay.mjs"))
+        .unwrap();
+    assert_eq!(outcomes[0]["hydrated"], true, "{outcomes}");
+    assert_eq!(outcomes[0]["confirmations"], 1);
+    assert_eq!(outcomes[0]["text"], "light 0");
+    assert_eq!(outcomes[1]["confirmations"], 0);
+    assert!(
+        outcomes[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("SSR_REPLAY_DENIED"),
+        "{outcomes}"
+    );
+}
+
+#[test]
+#[ignore = "real Chromium and local WHST runtimes"]
+fn cdp_staged_store_transactions() {
+    let mut bundle = store_fixture(false);
     bundle
         .attach_staged_csr(&candidate_runtime(), false)
         .unwrap();

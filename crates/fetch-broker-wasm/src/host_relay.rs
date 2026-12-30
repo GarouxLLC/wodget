@@ -177,8 +177,11 @@ struct Snapshot {
 }
 
 impl Drain {
+    pub(crate) fn store_id(&self, store: &str) -> Option<usize> {
+        self.registry.stores.get(store).copied()
+    }
     fn readable(&self, router: &RelaySession, actor: usize, store: &str) -> bool {
-        self.registry.stores.get(store).is_some_and(|&id| {
+        self.store_id(store).is_some_and(|id| {
             router
                 .approved_reads
                 .iter()

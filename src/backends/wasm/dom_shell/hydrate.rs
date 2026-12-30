@@ -7,13 +7,37 @@ pub(super) const TOP_LEVEL_HYDRATE: &str = include_str!("assets/hydrate/top_leve
 
 pub(super) const APPLY_BIND_OPS: &str = include_str!("assets/hydrate/apply_bind_ops.mjs");
 
-pub(super) const MOUNT_HYDRATE_OPEN: &str = include_str!("assets/hydrate/mount_hydrate_open.mjs");
+pub(super) const MOUNT_HYDRATE_OPEN: &str = concat!(
+    include_str!("assets/hydrate/mount_hydrate_open.mjs"),
+    include_str!("assets/hydrate/immediate_call.mjs"),
+    include_str!("assets/hydrate/immediate_effect_admission.mjs"),
+    include_str!("assets/hydrate/immediate_store_admission.mjs"),
+    include_str!("assets/hydrate/adoption.mjs"),
+);
+
+pub(super) const STAGED_OPEN: &str = concat!(
+    include_str!("assets/hydrate/mount_hydrate_open.mjs"),
+    include_str!("assets/hydrate/adoption.mjs"),
+);
 
 pub(super) const IMMEDIATE_ADOPT: &str = include_str!("assets/hydrate/immediate_adopt.mjs");
 
-pub(super) const MOUNT_REPLAY: &str = include_str!("assets/hydrate/mount_replay.mjs");
+pub(super) const MOUNT_REPLAY: &str = concat!(
+    include_str!("assets/hydrate/mount_replay.mjs"),
+    include_str!("assets/hydrate/immediate_delivery.mjs"),
+);
 
-pub(super) const RECOVERY: &str = include_str!("assets/hydrate/recovery.mjs");
+pub(super) const STAGED_REPLAY: &str = include_str!("assets/hydrate/mount_replay.mjs");
+
+pub(super) const RECOVERY: &str = concat!(
+    include_str!("assets/hydrate/recovery.mjs"),
+    include_str!("assets/hydrate/immediate_store_delivery.mjs"),
+    include_str!("assets/hydrate/reset.mjs"),
+);
+pub(super) const STAGED_RECOVERY: &str = concat!(
+    include_str!("assets/hydrate/recovery.mjs"),
+    include_str!("assets/hydrate/reset.mjs"),
+);
 
 pub(super) const IMMEDIATE_REPLAY: &str = include_str!("assets/hydrate/immediate_replay.mjs");
 

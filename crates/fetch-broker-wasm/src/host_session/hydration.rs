@@ -1,9 +1,8 @@
 //! Mount-local replay and adoption. The one active inspection is read-only.
 //! Never expose a normal command batch until all observed roots validate.
+mod replay;
 use super::*;
-use crate::dom_broker::{
-    ERR_DOM_OWNERSHIP_VIOLATION, MAX_SLOT_NAME_BYTES, MAX_WFRM_STR_BYTES, RawDecoder,
-};
+use crate::dom_broker::{ERR_DOM_OWNERSHIP_VIOLATION, MAX_SLOT_NAME_BYTES, RawDecoder};
 use crate::host_table::Rows;
 use crate::host_wire::ERR_PROTOCOL;
 use std::collections::BTreeSet;
@@ -13,6 +12,13 @@ pub(super) struct Inspection {
     ticket: Ticket,
     bytes: Vec<u8>,
     roots: Rows<u32, String>,
+}
+
+struct ReplayPlan {
+    actor: u32,
+    widths: Vec<u32>,
+    next: usize,
+    admitted: bool,
 }
 
 #[derive(Default)]
@@ -27,10 +33,9 @@ pub(super) struct Hydrating {
     // Local IDs index held effects. Order uses the monotone insertion
     // serial for replay entries with a permitted missing effect ID.
     pending: Rows<(u32, u32), (usize, Intent)>,
-    matched: Option<(u32, u32)>,
     // At most one actor's replay is active. Each accepted response frame
     // consumes one delivery. Inspection cannot skip a scheduled response.
-    replay: Option<(u32, usize)>,
+    replay: Option<ReplayPlan>,
     // Cumulative per-mount limits include work superseded before release.
     held_rows: usize,
     held_bytes: usize,
@@ -51,10 +56,7 @@ impl Hydrating {
         {
             self.inspection = None;
         }
-        if self.matched.is_some_and(|(idx, _)| idx == actor) {
-            self.matched = None;
-        }
-        if self.replay.is_some_and(|(idx, _)| idx == actor) {
+        if self.replay.as_ref().is_some_and(|p| p.actor == actor) {
             self.replay = None;
         }
         self.pending.retain(|&(idx, _), _| idx != actor);
@@ -155,7 +157,6 @@ impl HostSession {
             if !approved {
                 h.failed = true;
                 h.pending.clear();
-                h.matched = None;
                 h.replay = None;
                 h.inspection = None;
                 h.held.clear();
@@ -190,7 +191,7 @@ impl HostSession {
         }) {
             return Err(Fault::Busy);
         }
-        if self.pending() || self.hydration.as_ref().is_some_and(|h| h.matched.is_some()) {
+        if self.pending() {
             return Err(Fault::Busy);
         }
         Ok(())
@@ -234,10 +235,15 @@ impl HostSession {
         }
         let widths = replay_batches(bytes)?;
         out.extend((widths.len() as u32).to_le_bytes());
-        h.replay = Some((owner.actor, widths.len()));
-        for width in widths {
+        for width in &widths {
             out.extend(width.to_le_bytes());
         }
+        h.replay = Some(ReplayPlan {
+            actor: owner.actor,
+            widths,
+            next: 0,
+            admitted: false,
+        });
         Ok(())
     }
 
@@ -261,97 +267,18 @@ impl HostSession {
             return Err(invalid(ERR_PROTOCOL));
         }
         let h = self.hydration.as_mut().ok_or(Fault::Busy)?;
-        if let Some((actor, remaining)) = &mut h.replay {
-            if *actor != owner.actor || *remaining == 0 {
-                return Err(Fault::Busy);
-            }
-            *remaining -= 1;
+        if h.replay
+            .as_ref()
+            .is_some_and(|plan| plan.actor != owner.actor || !plan.admitted)
+        {
+            return Err(Fault::Busy);
         }
         h.ingest(owner.actor, p.intents).map_err(invalid)?;
+        if let Some(plan) = &mut h.replay {
+            plan.next += 1;
+            plan.admitted = false;
+        }
         Ok(frame.telemetry)
-    }
-
-    pub(crate) fn match_replay(
-        &mut self,
-        owner: Binding,
-        turn: u64,
-        bytes: &[u8],
-    ) -> Result<Option<(u32, u8)>, i32> {
-        if self.hydration.as_ref().is_some_and(|h| h.matched.is_some()) {
-            return Ok(None);
-        }
-        self.require_hold(owner, turn).map_err(|_| ERR_PROTOCOL)?;
-        let mut r = RawDecoder::new(bytes);
-        let local = r.read_u32()?;
-        let op = r.read_str(MAX_WFRM_STR_BYTES)?;
-        let body = r.read_str(MAX_WFRM_STR_BYTES)?;
-        r.finish()?;
-        let h = self.hydration.as_mut().ok_or(ERR_PROTOCOL)?;
-        let interval = if local == 0 {
-            0..=u32::MAX
-        } else {
-            local..=local
-        };
-        let matched = h
-            .pending
-            .range((owner.actor, *interval.start())..=(owner.actor, *interval.end()))
-            .filter_map(|(&(actor, id), (serial, intent))| {
-                if let Intent::Host {
-                    resume: false,
-                    op: expected,
-                    body: arg,
-                    op_kind,
-                    ..
-                } = intent
-                    && op == expected
-                    && body == arg
-                {
-                    Some((*serial, actor, id, *op_kind))
-                } else {
-                    None
-                }
-            })
-            .min();
-        let Some((_, actor, id, kind)) = matched else {
-            return Ok(None);
-        };
-        h.matched = Some((actor, id));
-        Ok(Some((id, kind)))
-    }
-
-    // Consume only the exact match after the ordinary replay gate admits it.
-    // A successful history response leaves a subscription, never a new request.
-    pub(crate) fn consume_replay(&mut self, actor: u32, id: u32, name: &str, resume: bool) -> bool {
-        let Some(h) = self.hydration.as_mut() else {
-            return false;
-        };
-        let key = (actor, id);
-        if h.failed || h.live || h.matched != Some(key) {
-            return false;
-        }
-        let Some((
-            _,
-            Intent::Host {
-                op,
-                body,
-                resume: watch,
-                ..
-            },
-        )) = h.pending.get_mut(&key)
-        else {
-            return false;
-        };
-        if name != op {
-            return false;
-        }
-        h.matched = None;
-        if resume {
-            *watch = true;
-            body.clear();
-        } else {
-            h.pending.remove(&key);
-        }
-        true
     }
 
     pub(crate) fn inspect(
@@ -363,7 +290,8 @@ impl HostSession {
         self.require_hold(owner, turn)?;
         let h = self.hydration.as_mut().ok_or(Fault::Busy)?;
         if h.replay
-            .is_some_and(|(actor, n)| actor != owner.actor || n != 0)
+            .as_ref()
+            .is_some_and(|p| p.actor != owner.actor || p.next != p.widths.len())
         {
             return Err(Fault::Busy);
         }

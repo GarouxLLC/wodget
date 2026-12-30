@@ -151,6 +151,33 @@ impl HostOpSession {
     }
 }
 
+// The host channel borrows the same policy and gate as the immediate path.
+// Relay grants are used by store updates only, never by effect responses.
+pub(crate) struct ReplayAccess<'a> {
+    pub(crate) gate: &'a mut HydrationGate,
+    session: Option<&'a Session>,
+    hosts: Option<&'a HostOpSession>,
+    operations: Option<&'a BTreeMap<GrantIdentityKey, String>>,
+}
+
+impl<'a> ReplayAccess<'a> {
+    pub(crate) fn operations(&self) -> Option<&'a BTreeMap<usize, (u8, String)>> {
+        self.hosts.map(|h| &h.op_meta)
+    }
+
+    pub(crate) fn context(&self, actor: usize, live: bool) -> ReplayAdmissionContext<'a> {
+        let session_policy = self.session.map(|s| (s.machine.policy_ref(), s.alive));
+        let active = live && self.session.is_none_or(|s| s.alive);
+        ReplayAdmissionContext {
+            session_policy,
+            relay_reads: None,
+            host_op_ctx: self.hosts.map(|h| h.replay_context(actor, active)),
+            registered_grant_ops: self.operations,
+            dom_live_actor: Some(live),
+        }
+    }
+}
+
 /// Safe Rust broker state with owned input/output linear-memory scratch buffers.
 #[derive(Default)]
 pub struct Broker {
@@ -209,7 +236,12 @@ impl Broker {
         self.host.step(
             bytes,
             &mut self.output,
-            self.host_op_session.as_ref().map(|s| &s.op_meta),
+            ReplayAccess {
+                gate: &mut self.hydration_gate,
+                session: self.session.as_ref(),
+                hosts: self.host_op_session.as_ref(),
+                operations: self.replay_ops.as_ref(),
+            },
             self.relay_session.as_mut(),
         )
     }
@@ -222,7 +254,12 @@ impl Broker {
         self.host.step(
             bytes,
             &mut self.output,
-            self.host_op_session.as_ref().map(|s| &s.op_meta),
+            ReplayAccess {
+                gate: &mut self.hydration_gate,
+                session: self.session.as_ref(),
+                hosts: self.host_op_session.as_ref(),
+                operations: self.replay_ops.as_ref(),
+            },
             self.relay_session.as_mut(),
         )
     }
@@ -1307,6 +1344,10 @@ impl Broker {
     }
 
     pub fn admit_replay_entry_bytes(&mut self, actor_idx: u32, bytes: &[u8]) -> i32 {
+        if self.host.is_bound() {
+            self.output.clear();
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.output.clear();
         let session_policy = self
             .session
@@ -1326,7 +1367,7 @@ impl Broker {
                 .ok()
                 .map(|idx| h.replay_context(idx, host_extra_live))
         });
-        let rc = hydration::admit_replay_with(
+        let rc = hydration::admit_replay_entry(
             &mut self.hydration_gate,
             actor_idx,
             ReplayAdmissionContext {
@@ -1337,7 +1378,6 @@ impl Broker {
                 dom_live_actor,
             },
             bytes,
-            |id, name, resume| self.host.consume_replay(actor_idx, id, name, resume),
         );
         if rc == dom_broker::STATUS_ADMITTED {
             self.output.push(1);
@@ -1349,6 +1389,10 @@ impl Broker {
     }
 
     pub fn admit_replay_entry_from_input(&mut self, actor_idx: u32, len: usize) -> i32 {
+        if self.host.is_bound() {
+            self.output.clear();
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         if len > hydration::MAX_REPLAY_INPUT_BYTES || len > self.input.len() {
             self.output.clear();
             return ERR_BAD_INPUT_LEN;
@@ -1371,7 +1415,7 @@ impl Broker {
                 .ok()
                 .map(|idx| h.replay_context(idx, host_extra_live))
         });
-        let rc = hydration::admit_replay_with(
+        let rc = hydration::admit_replay_entry(
             &mut self.hydration_gate,
             actor_idx,
             ReplayAdmissionContext {
@@ -1382,7 +1426,6 @@ impl Broker {
                 dom_live_actor,
             },
             &self.input[..len],
-            |id, name, resume| self.host.consume_replay(actor_idx, id, name, resume),
         );
         self.output.clear();
         if rc == dom_broker::STATUS_ADMITTED {

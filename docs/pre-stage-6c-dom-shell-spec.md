@@ -259,7 +259,38 @@ Use mount-scoped operation keys for gate observations and actor-scoped keys for 
 
 For non-strict mode, preserve documented recoverable structural mismatches, including the narrow broker code `ERR_DOM_HYDRATION_MISMATCH`, and the separate stale-context policy. Ownership and admission errors remain fatal. Reset actor DOM, prior generation handles, replay cursor and sequence state together before an authorized fallback. Restore approved snapshots and preserve edits. Treat whole-mount fallback and a single actor’s replacement as different operations.
 
+### 8.1 Staged replay observations
+
+The experimental WHST v1 pair uses a single live replay plan bound
+to the current actor. A nonempty plan records ordered widths. A zero
+denotes an effect, a positive value the number of store updates in
+one actor call. Every observation checks the owner and turn. Require
+an admitted step before its response frame. Advance only after accepting
+that frame. Reject premature inspection and repeat admission.
+
+- `MATCH_REPLAY` carries the requested local ID (zero permits ordered
+  matching), operation, body, outcome name, variant or error code and
+  payload or message. The broker selects the pending intent and resolves
+  the host class or query grant from registration. It checks the payload
+  with the same hydration gate as the immediate protocol. On success the
+  response contains a delivery kind followed by the exact actor input.
+  A successful history response preserves a subscription.
+- `MATCH_STORES` carries the single update or counted batch in actor
+  layout. Rust checks the scheduled width, resolves names from the relay
+  registry and admits every row before publishing any duplicate keys.
+  The browser sends the same bytes to the actor only on success.
+- An active staged session rejects the immediate replay entry point.
+  Earlier experimental pairs are incompatible. Keep both artifacts
+  pinned together. JavaScript still identifies the relevant DOM scripts,
+  parses JSON, checks strict envelope structure, supplies the observations
+  and calls the actor and confirmation callback. Those remain explicit
+  C1 trust assumptions.
+
 ## 9. Make the result legible in source
+
+The [shell source guide](../src/backends/wasm/dom_shell/ASSETS.md)
+maps compile-time fragments, templates, generated protocol fields and
+cached modules to their Rust selectors. Count browser code after assembly.
 
 `src/backends/wasm/dom_shell.rs::emit_isolated_for_unminified` still assembles partial functions, including branches inside attribute application and teardown. Someone reading an individual fragment cannot see the whole control flow. Split the emitter along actual host responsibilities while migrating each path.
 

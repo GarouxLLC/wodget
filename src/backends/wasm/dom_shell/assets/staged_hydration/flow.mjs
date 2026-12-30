@@ -13,24 +13,43 @@
     if(entry.effect_id!==undefined && !isValidPosU32(entry.effect_id))throw Error('SSR_REPLAY_DENIED: invalid ID');
     const w=new BW(128);
     w.u32(entry.effect_id??0);w.str(entry.op);w.str(body);
+    w.str(typeof entry.kind==='string' ? entry.kind : '');
+    w.str(entry.kind==='error' ? String(entry.code??'') : entry.kind==='tagged' ? String(entry.variant??'') : '');
+    w.str(entry.kind==='error' ? String(entry.message??'') :
+      typeof entry.payload==='string' ? entry.payload : JSON.stringify(entry.payload??null));
     const [tag,r]=hostStep.match(slot.binding,slot.turn,w.out());
-    if(tag!==WORK)throw Error('SSR_REPLAY_DENIED: unmatched effect '+entry.op);
-    const localId=r.u(),opKind=r.y();
+    if(tag!==WORK){
+      stats.blockedAttacks++;
+      throw Error('SSR_REPLAY_DENIED: unmatched or denied effect '+entry.op);
+    }
+    const deliver=['actor_deliver_response','actor_deliver_tagged_response','actor_deliver_error'][r.y()];
+    const start=r.pos,localId=r.u();
+    guard(deliver && localId>0);
+    r.take(r.u());
+    if(deliver!=='actor_deliver_response')r.take(r.u());
     r.end();
-    const ef={localId,opKind,op:entry.op,actor,body};
-    brokerAdmitReplayEffect(actor,ef,entry);
-    ingestReplay(slot,deliverReplayEntryForActor(slot.ex,localId,entry));
-    if(consumed)consumed.push(Object.freeze({...entry,effect_id:localId,actor,op:ef.op,body}));
+    stats.brokerAdmittedReplayEntries++;
+    ingestReplay(slot,callWasm(slot.ex,'actor',deliver,r.bytes.subarray(start)));
+    if(consumed)consumed.push(Object.freeze({...entry,effect_id:localId,actor,body}));
   }
 
   function replayStores(slot,items,consumed){
     const actor=slot.idx;
-    for(const item of items)brokerAdmitReplayStoreUpdate(actor,item);
-    const [first]=items;
-    const result=items.length===1?
-      deliverStoreUpdateToSlot(slot,first.store,first.field,first.relay_seq,first.value_json):
-      deliverStoreUpdateBatchToSlot(slot,items.map(v=>({store:v.store,field:v.field,relaySeq:v.relay_seq,valueJson:v.value_json})));
-    ingestReplay(slot,result);
+    const batch=items.length>1,w=new BW(128);
+    if(batch)w.u32(items.length);
+    for(const item of items){
+      w.str(item.store);w.str(item.field);w.u32(item.relay_seq);w.str(item.value_json);
+    }
+    const bytes=w.out();
+    const [tag,r]=hostStep.match(slot.binding,slot.turn,bytes,MATCH_STORES);
+    if(tag!==WORK){
+      stats.blockedAttacks++;
+      throw Error('SSR_REPLAY_DENIED: store update');
+    }
+    r.end();
+    stats.brokerAdmittedReplayEntries+=items.length;
+    const fn=batch?'actor_deliver_store_update_batch':'actor_deliver_store_update';
+    ingestReplay(slot,callWasm(slot.ex,'actor',fn,bytes));
     if(consumed)for(const item of items)consumed.push(Object.freeze({...item,kind:'store_update',actor}));
   }
 
