@@ -133,6 +133,7 @@ pub(crate) struct Channel {
     issued: Option<DeliveryKey>,
     delivery_serial: u64,
     drain: Option<Drain>,
+    early_slots: Option<Box<DomBrokerState>>,
     session: Option<HostSession>,
     disposed: bool,
 }
@@ -141,12 +142,17 @@ impl Channel {
     pub(crate) const fn new() -> Self {
         Self {
             session: None,
+            early_slots: None,
             drain: None,
             issued: None,
             delivery_serial: 0,
             disposed: false,
         }
     }
+    pub(crate) fn end_early_swaps(&mut self) {
+        self.early_slots = None;
+    }
+
     pub(crate) fn begin(&mut self, count: usize) -> bool {
         self.session
             .as_mut()
@@ -214,7 +220,35 @@ impl Channel {
             return Err(ERR_BAD_INPUT_LEN);
         }
         if tag == BIND {
+            self.end_early_swaps();
             return self.bind(r, out, access.operations(), router);
+        }
+        if matches!(tag, EARLY_SLOTS | EARLY_SWAP) {
+            if self.is_bound() {
+                return Ok(STALE);
+            }
+            if tag == EARLY_SLOTS {
+                if !access.before_init() || router.is_some() {
+                    return Ok(STALE);
+                }
+                if self.early_slots.is_some() {
+                    return Err(ERR_PROTOCOL);
+                }
+                let slots = decode_init_dom_slots(r.payload()?)?;
+                let base = DomBrokerState::new(slots).map_err(|_| ERR_PROTOCOL)?;
+                self.early_slots = Some(Box::new(base));
+                return Ok(WORK);
+            }
+            let base = self.early_slots.as_ref().ok_or(ERR_PROTOCOL)?;
+            let payload = r.payload()?;
+            let actor = match base.swap_owner(payload) {
+                Ok(actor) => actor,
+                Err(code) => {
+                    status(out, code, 0);
+                    return Ok(REJECT);
+                }
+            };
+            return Self::check_swap(base, actor, payload, out);
         }
         let Some(session) = self.session.as_mut() else {
             return if self.disposed {
@@ -281,6 +315,21 @@ impl Channel {
         self.session = None;
         self.drain = None;
         self.disposed = true;
+    }
+
+    #[inline(never)]
+    fn check_swap(
+        base: &DomBrokerState,
+        actor: u32,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<u16, i32> {
+        let mut scratch = base.adoption_base(actor)?;
+        if let Err((code, index)) = scratch.adopt_subtree(actor, payload) {
+            status(out, code, index);
+            return Ok(REJECT);
+        }
+        Ok(WORK)
     }
 
     // Keep registration and observation decoding off the per-frame WASM
@@ -415,12 +464,7 @@ impl Channel {
                 if session.binding(owner.actor) != Some(owner) || session.pending() {
                     return Ok(STALE);
                 }
-                let mut scratch = session.dom().adoption_base(owner.actor)?;
-                if let Err((code, index)) = scratch.adopt_subtree(owner.actor, r.payload()?) {
-                    status(out, code, index);
-                    return Ok(REJECT);
-                }
-                Ok(WORK)
+                Self::check_swap(session.dom(), owner.actor, r.payload()?, out)
             }
             _ if session.holding() => {
                 Self::while_held(session, r, out, self.drain.as_mut().zip(router), access)

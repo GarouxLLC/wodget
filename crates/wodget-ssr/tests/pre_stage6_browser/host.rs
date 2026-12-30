@@ -591,6 +591,11 @@ fn cdp_staged_hydration() {
     let mut b = compile_two_actor_bundle();
     b.attach_staged_ssr(&candidate_runtime(), false).unwrap();
     for old in [
+        "broker_adopt_subtree",
+        "broker_init_dom_slots",
+        "broker_wfrm_input_ptr",
+        "broker_reset_actor_dom",
+        "brokerResetActorDom",
         "decodeHydrateEffects(",
         "adoptSubtreeBeforeHydrateFrame(",
         "nodeChildren",
@@ -616,53 +621,18 @@ fn cdp_staged_hydration() {
     );
     let server = StaticServer::start(routes);
     let mut browser = server.open_fixture("ssr.html");
-    let outcome=browser.cdp.eval_promise(r#"(async()=>{
-      const {mount}=await import('/dom-shell.mjs');
-      const html=await (await fetch('/fixture')).text();
-      const summaries=[];
-      for(const mode of ['strict','reject','mismatch','recover']){
-        const doc=new DOMParser().parseFromString(html,'text/html');
-        for(const script of doc.body.querySelectorAll('script[type=module]'))script.remove();
-        const main=document.querySelector('main');
-        main.innerHTML=doc.body.innerHTML;
-        const root=main.querySelector('[data-wodget-ssr=true]');
-        // The streamed result legitimately replaces the loading template.
-        // Capture the adopted button before the second actor can recover.
-        let alpha=null,early=null;
-        if(mode==='recover'||mode==='mismatch')root.querySelector('.beta-msg').textContent='different';
-        let calls=0,inside=null,count=-1,confirmed=0;
-        const opts={config:'/manifest.json',onFrameCommit:event=>{
-          if(event.actorIdx===0 && !alpha){
-            alpha=root.querySelector('.alpha-btn');
-            alpha.click();
-            early=root.querySelector('.alpha-clicks').textContent;
-          }
-        },transport:{fetch:async(url,init)=>{
-          if(String(url).includes('/api/')){calls++;throw Error('unexpected dispatch');}
-          return fetch(url,init);
-        }}};
-        if(mode!=='recover')opts.confirmReplay=receipt=>{
-          confirmed++;
-          if(!Object.isFrozen(receipt)||!Object.isFrozen(receipt.consumed))throw Error('mutable receipt');
-          count=receipt.consumed.length;
-          alpha.click();
-          inside=root.querySelector('.alpha-clicks').textContent;
-          return mode!=='reject';
-        };
-        try{
-          const app=await mount(root,opts);
-          alpha.click();
-          const stats=app.getStats();
-          summaries.push({mode,early,inside,calls,count,confirmed,clicks:root.querySelector('.alpha-clicks')?.textContent,
-            label:root.querySelector('.alpha-label')?.textContent,beta:root.querySelector('.beta-msg')?.textContent,
-            same:alpha===root.querySelector('.alpha-btn'),fallback:stats.hydrationFallback,terminal:stats.terminalEffectMappings,
-            faults:stats.isolatedActorFaults,hydrated:stats.hydrated});
-          app.unmount();
-        }catch(err){summaries.push({mode,inside,calls,count,confirmed,error:String(err),trace:String(err.stack).slice(0,480)});}
-      }
-      return summaries;
-    })()"#).unwrap();
+    let outcome = browser
+        .cdp
+        .eval_promise(include_str!("hydration.mjs"))
+        .unwrap();
     println!("staged SSR {outcome}");
+    assert_eq!(outcome[0]["swaps"], serde_json::json!([]));
+    assert_eq!(
+        outcome[3]["swaps"],
+        serde_json::json!([
+            "ok", "denied", "denied", "ok", "mounted", "ok", "denied", "denied"
+        ])
+    );
     for i in [0, 3] {
         let v = &outcome[i];
         assert_eq!(v["calls"], 0);

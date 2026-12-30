@@ -32,6 +32,10 @@ pub const FINISH: u16 = 3;
 pub const OBSERVE: u16 = 4;
 pub const DISPOSE: u16 = 5;
 pub const ADOPT: u16 = 6;
+/// Register before initialization, then inspect fragments until DOM binding.
+/// Neither request publishes a namespace.
+pub const EARLY_SLOTS: u16 = 7;
+pub const EARLY_SWAP: u16 = 8;
 
 pub const BOUND: u16 = 101;
 pub const APPLY: u16 = 102;

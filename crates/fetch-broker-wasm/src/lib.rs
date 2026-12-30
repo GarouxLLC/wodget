@@ -146,7 +146,7 @@ pub extern "C" fn broker_neutral_input_ptr(len: u32) -> usize {
 /// Ensures the broker's linear-memory input buffer holds at least `len` bytes
 /// for `broker_validate_frame` / `broker_adopt_subtree` (capped at `MAX_WFRM_BYTES` = 16 MiB)
 /// and returns its pointer, or `0` on failure.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_wfrm_input_ptr(len: u32) -> usize {
     let Ok(len) = usize::try_from(len) else {
         return 0;
@@ -524,7 +524,7 @@ pub extern "C" fn broker_route_invalidation(len: u32) -> i32 {
 /// Initializes the stateful DOM slot table & ownership tracker inside broker linear memory
 /// using `actor_broker_checked::surfaces::validate_slot_table`.
 /// Returns `1` when valid, `0` when rejected (clearing state fail-closed), or `< 0` on wire error.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_init_dom_slots(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return wire::ERR_BAD_INPUT_LEN;
@@ -536,7 +536,7 @@ pub extern "C" fn broker_init_dom_slots(len: u32) -> i32 {
 
 /// Clears all tracked DOM nodes and opaque hosts owned by `actor_idx` (e.g. during fallback reset).
 /// Returns `1` on success or `< 0` on uninitialized/out-of-range actor.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_reset_actor_dom(actor_idx: u32) -> i32 {
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.reset_actor_dom(actor_idx)
@@ -561,7 +561,7 @@ pub extern "C" fn broker_validate_frame(actor_idx: u32, len: u32) -> i32 {
 /// against `wodget-dom-vocab`, slot ownership, and decoy-slot rules, committing `NodeOwnership`
 /// ONLY if the entire subtree passes. Mutates zero state on failure.
 /// Returns `1` when admitted, or a distinct negative status code on violation.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_adopt_subtree(actor_idx: u32, len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return wire::ERR_BAD_INPUT_LEN;

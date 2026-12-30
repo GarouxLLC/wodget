@@ -51,8 +51,7 @@
       try {{ removeAllDomListeners(slot.nodes, slot.listeners); }} catch {{}}
       if (preserveDomOnUnmount) {{ try {{ clearNodeShellProps(slot.nodes); }} catch {{}} }}
       if (slot.ex && typeof slot.ex.actor_dispose === 'function') try {{ slot.ex.actor_dispose(); }} catch {{}}
-      try {{ brokerResetActorDom(slot.idx); }} catch {{}}
-      try {{ brokerRetireActor(slot.idx); }} catch {{}}
+{reset_dom}      try {{ brokerRetireActor(slot.idx); }} catch {{}}
       slot.nodes.clear();
       clearFrameState(slot);
       slot.listeners.clear();

@@ -13,16 +13,16 @@
     if(isValidPosU32(rev))recordSnapshot(actor,{store:'',field:k,relay_seq:rev,value_json:''});
   }
   function validateSwapFragmentWithBroker(slotId, fragment) {
-    if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_adopt_subtree !== 'function') {
+    if (!domSlotsInitialized || !hostStep) {
       stats.blockedAttacks += 1;
-      throw new HydrationMismatchError(`SSR_SWAP_REJECTED: broker_adopt_subtree unavailable for swap slot ${slotId}`);
+      throw new HydrationMismatchError(`SSR_SWAP_REJECTED: host channel unavailable for swap slot ${slotId}`);
     }
     let slotActorIdx = slotOwners.has(slotId) ? slotOwners.get(slotId) : -1;
     if (slotActorIdx < 0) {
       const m = /^a(0|[1-9]\d*)$/.exec(slotId);
       if (m) slotActorIdx = Number(m[1]);
     }
-    if (!Number.isInteger(slotActorIdx) || slotActorIdx < 0) {
+    if (!Number.isInteger(slotActorIdx) || slotActorIdx < 0 || !actorSlots[slotActorIdx]?.binding) {
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }

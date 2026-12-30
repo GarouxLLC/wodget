@@ -301,8 +301,8 @@ admission, including denying `print_page`):
   tag/node-kind mismatches on already-adopted hydration binds so non-strict SSR
   falls back cleanly to CSR while security/ownership rejections remain fatal;
   opaque `OP_SYNC_HOST` subtrees protected against child/attr writes;
-  `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
-  template and slot subtree is validated by `broker_adopt_subtree` with
+  immediate `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
+  template and slot subtree is validated by Rust subtree admission with
   per-namespace monotonic synthetic adopt IDs (`>= 0x8000_0000`) before
   ownership binding (`HydrationMismatchError`, Trusted Types compatible),
   `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
@@ -362,6 +362,17 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  Before initialization the staged channel accepts one named table
+  (`EARLY_SLOTS`). For each `EARLY_SWAP`, Rust reads the slot name from
+  the observed subtree, resolves the owner and validates in a fresh
+  namespace. No nodes, bindings or effects are published. The first
+  successful initialization keeps the table during capability preload.
+  A failed initialization, reinitialization, reset, disposal or DOM bind
+  discards it. Once bound, only `CHECK_SWAP` with a
+  current actor binding can use the mounted table. Strict confirmation
+  skips the prebind phase. Staged retirement already clears actor state
+  and requires no immediate DOM reset export. Browser callbacks remain
+  responsible for the actual fragment, its target and the swap timing.
   During strict staged SSR, every actor's replay plan must arrive in slot
   order before the broker accepts an initial replay frame. The broker
   rejects non-contiguous numbered batches, reuse across source lists and

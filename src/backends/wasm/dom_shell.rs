@@ -747,7 +747,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         core::IMMEDIATE_EFFECTS
     });
-    out.push_str(core::MOUNT_RETIRE);
+    out.push_str(if staged {
+        core::STAGED_RETIRE
+    } else {
+        core::MOUNT_RETIRE
+    });
     if !staged {
         out.push_str(core::IMMEDIATE_FRAME_CALLS);
     }
@@ -1155,6 +1159,7 @@ mod tests {
             core::MOUNT_PER_ACTOR_STATE_AND_HELPERS,
             staged::EFFECTS,
             core::MOUNT_RETIRE,
+            core::STAGED_RETIRE,
             core::MOUNT_BROKER_NETWORK,
             core::LOCAL_ONLY,
             core::AMBIENT_PROBE,

@@ -358,6 +358,15 @@ impl DomBrokerState {
         Some((slot_idx, slot_id))
     }
 
+    /// Resolve the observed slot from the same counted name used by adoption.
+    /// No browser-provided actor index or shared namespace is needed.
+    pub(crate) fn swap_owner(&self, subtree: &[u8]) -> Result<u32, i32> {
+        let name = RawDecoder::new(subtree).read_str(MAX_SLOT_NAME_BYTES)?;
+        self.lookup_slot_by_name(name)
+            .map(|(_, _, actor)| actor)
+            .ok_or(ERR_DOM_DECOY_SLOT)
+    }
+
     fn lookup_slot_by_name(&self, slot_name: &str) -> Option<(usize, u32, u32)> {
         let &slot_idx = self.slot_name_to_idx.get(slot_name)?;
         let entry = self.slots.get(slot_idx)?;

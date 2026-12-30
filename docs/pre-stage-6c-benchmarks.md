@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-with-buffered-packet-accounting) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#paired-gates-after-stream-handoff) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -2967,6 +2967,143 @@ remains in the run. Five groups passed and four failed (applications,
 fresh clicks, scaling and paint). The suite returned status 101.
 The immediate bundle stays the default.
 
+## Stream admission and callback lifetime after `4f32d0c`
+
+The staged shell no longer uses the immediate frame buffer, slot
+initializer, subtree adoption or actor DOM reset exports. The immediate
+profile still requires all four. The [channel](../crates/fetch-broker-wasm/src/host_wire.rs)
+now owns a provisional named slot table. It resolves the early slot
+from the fragment header and runs the same scratch admission as a
+mounted observation. An invalid subtree cannot consume an actor turn
+or publish nodes. The table survives the first successful broker
+initialization because capability preload may yield before DOM binding.
+A second initialization drops it. Binding discards it even on failure.
+
+A second asynchronous window occurs after binding, while the host checks
+context. An old callback would now reject valid fragments. Clearing the
+callback would also clear the stream's recorded rejection. Instead,
+the [mounted handler](../src/backends/wasm/dom_shell/assets/staged_hydration/swap_registration.mjs)
+replaces the prebind handler before the context wait. Strict replay
+keeps registration behind the context check.
+
+The [browser fixture](../crates/wodget-ssr/tests/pre_stage6_browser/hydration.mjs)
+calls both callbacks against real document fragments. A valid first
+fragment, unknown slot, script element and valid sibling produced
+accept, reject, reject, accept. During context validation the mounted
+callback accepted a span and rejected a script. After mount the saved
+prebind callback rejected a valid fragment. The recovered actor
+remained interactive and the first actor retained its element.
+The strict case observed no premature registration. These are browser
+observations. The fixture supplies the registration hook directly.
+
+The native broker passed 124 tests with one ignored. The standalone
+parser initially caught a retirement section ending midway through a
+function. The compiler now assembles and checks both complete functions.
+The two audits covered all 8,192 masks and matched all 12 immediate
+reference digests. There are 494 scoped source entries.
+
+| Broker | Raw bytes | Gzip | SHA-256 |
+| --- | ---: | ---: | --- |
+| WASI | 350098 | 127491 | `51374cb038e8279230474ef8864ed686348f0211e74c429c3f8ed8ba5bfde154` |
+| Import-free | 331375 | 119781 | `0a79f8967166021996f20cd0e9f05bf1fbb6c099912305e2f2bb66911b010baf` |
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 168300 | 88184 | 30042 | 3931 | `649381e6aff50180d25f86bdf37230f6b973a1616fcd95dd5b7bce7d29c0a7d0` |
+| 1800 | 250351 | 128590 | 41415 | 5900 | `2889b89d68aca9efc2b11e7a1c0251117827b5b06c152a9dbed1c54e0a108200` |
+| 17e0 | 295740 | 152687 | 50206 | 6792 | `505f6aba2ad2b7c069617e478b7507fdbe88d1226d1e12d26662a1a6bf4aea24` |
+| 1fe0 | 377811 | 193128 | 61969 | 8761 | `91d06f5a8a52c75111b67a01e7dadc8de083e314c58ac273c0088d30fc9b8746` |
+
+The minimal union contains 5,912 handwritten lines, including 12
+CSR-only lines. The compiler generates 3,124 bytes per mask.
+Relative to `4f32d0c` the minimal CSR shell and WASI broker together
+save 30 gzip bytes. The immediate default remains in place.
+
+The final broker passed 19 selected Chromium host and streaming tests,
+seven adapter tests and two target tests. Five focused serving and
+compatibility cases passed, including rollback and source inventory.
+Formatting, strict lint and the C1 registry checks passed.
+
+### Paired gates after stream handoff
+
+The arrow runs from the immediate reference to the staged pair. Bold
+entries missed the limit. The gate compares unrounded values. The one
+and 64 actor p95 pairs look identical at the printed precision, but
+only the first passed. Neither result changes the other misses.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517238 | 35.0 → 34.8 | 56.5 → 51.4 | -9.03% | 5696 → 5760 |
+| crm-board | 415480 → 433027 | 19.2 → 19.1 | 42.5 → 33.5 | -21.18% | 576 → 576 |
+| interactive-map | 416870 → 434417 | 19.5 → 19.3 | 38.7 → 39.2 | +1.29% | 768 → 768 |
+| plan-review | 418481 → 433714 | 18.3 → 17.8 | 36.2 → 33.7 | -6.91% | 768 → 768 |
+| ui-controls | 391873 → 409802 | 16.6 → 16.1 | 34.1 → 30.4 | -10.85% | 448 → 448 |
+| canvas-board | 403050 → 423125 | 19.1 → 18.8 | 34.4 → 38.0 | **+10.47%** | 576 → 576 |
+| viz-force-graph | 422019 → 439565 | 20.0 → 18.8 | 37.5 → 40.7 | +8.53% | 1024 → 1024 |
+
+| Fixture | Mount p95, ms | Click p95, µs | Click p99, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Two actors | 30.45 → 30.26 | **90 → 100** | **150 → 170** | — |
+| One actor | 31.035 → 32.32 | 100 → 105 | 170 → 155 | 393216 → 393216 |
+| 8 actors | **33.35 → 36.79** | **80 → 90** | **115 → 135** | 2228224 → 2228224 |
+| 32 actors | 60.995 → 56.315 | **90 → 100** | 140 → 140 | 8585216 → 8585216 |
+| 64 actors | 104.86 → 99.81 | **100 → 105** | **130 → 170** | 16973824 → 16973824 |
+| 32 actors, dense | 63.37 → 62.995 | 1170 → 855 | 1815 → 1150 | 8585216 → 8585216 |
+| 100,000 sustained | — | 20 → 20 | **40 → 45** | 655360 → 655360 |
+| First Paint end | — | **738 → 786** | 866 → 928 | — |
+
+| Fixture | Update p95, ms | Update p99, ms | Peak WASM, bytes |
+| --- | ---: | ---: | ---: |
+| Grid 1,000 | 4.55 → 4.375 | 6.535 → 6.77 | 2686976 → 2818048 |
+| List 100 | 1.705 → 1.775 | 2.16 → 2.25 | 655360 → 655360 |
+| List 500 | 6.865 → 6.975 | 8.795 → 8.675 | 1638400 → 1703936 |
+| List 2,000 | 28.895 → 29.88 | 34.93 → 34.73 | 5439488 → 5701632 |
+
+| Fixture | Cold gzip, bytes | Mount p95, ms | Compile median, µs | Compile p95, µs | Peak WASM, bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CSR | 390794 → 408722 | 38.4 → 36.2 | 14074 → 14145 | 16125 → 16229 | 655360 → 655360 |
+| SSR | 427232 → 439970 | 37.8 → 36 | 16921 → 16892 | 17895 → 18356 | 655360 → 655360 |
+| Site | 651858 → 665831 | 74.9 → 79.4 | — | — | 2031616 → 2031616 |
+
+All cold transfer and memory comparisons passed. The closest was
+Canvas Board, 77.5 bytes below its cold limit. CSR and SSR mount
+medians in ms were 15.6 → 15.8 and 16.0 → 16.3. Site median was
+55.4 → 56.5 ms. The first site sample was again much slower in the
+staged run (181.5 → 1,406 ms) and remains included. The cause of
+that cold outlier is unresolved. The sustained mean was 12.943 →
+13.351 µs (+3.15%), median 10 µs in both cases. Each profile had
+100,002 frames and zero live mappings. Four groups passed and five
+failed (applications, fresh clicks, scaling, sustained p99 and paint).
+The enforced suite returned 101. Keep the immediate default.
+
+### Click intervals after stream handoff
+
+Both diagnostics ran separately after the acceptance suite. Median
+hot calls measured 3.30 ns for version, 4.30 ns for output length
+and 74.30 ns for a complete count observation. The counter probe
+groups the first click on each of 100 new mounts separately from the
+900 subsequent clicks. Timers and wrappers perturb these intervals.
+The apply interval includes reply copying. Means are rounded.
+
+| Mean time per click, µs | Reference first | Staged first | Reference later | Staged later |
+| --- | ---: | ---: | ---: | ---: |
+| Input and handoff | 23.50 | 23.85 | 5.24 | 5.81 |
+| Actor | 55.60 | 49.65 | 21.54 | 22.73 |
+| Prepare I/O | 2.35 | 2.05 | 1.21 | 1.52 |
+| Prepare export | 3.15 | 4.70 | 2.20 | 2.95 |
+| Apply and publish | 15.05 | 19.00 | 5.61 | 6.96 |
+| Finish I/O | 0.00 | 1.80 | 0.00 | 1.19 |
+| Finish export | 0.00 | 2.85 | 0.00 | 2.08 |
+| Whole click | 99.65 | 103.90 | 35.81 | 43.24 |
+
+On subsequent clicks the staged path spent 3.27 µs on Finish out of a
+7.43 µs mean increase. The export interval includes broker commit and
+ticket checks. The other 1.19 µs includes buffer access, encoding and
+reply metadata. The identical actor binary also took 1.19 µs longer
+in this sample, so this comparison cannot isolate every cause. The
+additional acknowledgement prevents publication after a failed write.
+Retain that guarantee when reducing the cost of short traces.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -2976,7 +3113,7 @@ The immediate bundle stays the default.
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. The timer recording fixture now exercises the live CSR protocol. |
 | 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
 | 6C.4 | Rust owns live handles, observation ordering, relay drain, direct and confined live stream credits, attempts, actor reply admission and mutation uncertainty. Direct and confined drivers share dispatch, packet reads and the broker's failure disposition. Rust checks credential declarations and supplied masks. Rust charges each buffered packet to the live attempt. Remaining review covers single-result capability decoding, browser measurements for request budgets and wire status decisions. |
-| 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
+| 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Prebind fragment admission now uses the staged channel. The callback fixture covers replacement before asynchronous context validation. Continue checking activation and host adapter behavior. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
 The following checks remain before replacing the immediate profile.

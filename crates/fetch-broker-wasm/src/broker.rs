@@ -186,6 +186,10 @@ pub(crate) struct ReplayAccess<'a> {
 }
 
 impl<'a> ReplayAccess<'a> {
+    pub(crate) fn before_init(&self) -> bool {
+        self.session.is_none() && self.hosts.is_none() && self.operations.is_none()
+    }
+
     pub(crate) fn operations(&self) -> Option<(usize, &'a HostOps)> {
         self.hosts.map(|h| (h.actor_count, &h.op_meta))
     }
@@ -365,6 +369,7 @@ impl Broker {
         self.replay_ops = None;
         self.dom_state = None;
         self.hydration_gate.reset();
+        self.host.end_early_swaps();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -390,8 +395,16 @@ impl Broker {
         self.hydration_gate.reset();
         let config = match wire::decode_init(bytes) {
             Ok(c) => c,
-            Err(code) => return code,
+            Err(code) => {
+                self.host.end_early_swaps();
+                return code;
+            }
         };
+        // The first successful startup can yield during capability preload.
+        // Keep only the provisional slot table until the subsequent DOM bind.
+        if self.session.is_some() {
+            self.host.end_early_swaps();
+        }
         let machine = Machine::new_with_mode(
             config.policy,
             config.plans,
@@ -468,6 +481,7 @@ impl Broker {
             _ => {}
         }
         if disposed {
+            self.host.end_early_swaps();
             self.relay_session = None;
             self.host_op_session = None;
             self.replay_ops = None;

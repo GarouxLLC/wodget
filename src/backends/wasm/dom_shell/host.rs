@@ -64,6 +64,8 @@ pub(super) fn codec() -> String {
         HOST_STREAM_START = HOST_STREAM_START,
         STRICT = STRICT,
         ADOPT = ADOPT,
+        EARLY_SLOTS = EARLY_SLOTS,
+        EARLY_SWAP = EARLY_SWAP,
         INSPECT = INSPECT,
         REJECT = REJECT,
         PREPARE_INSPECT = PREPARE_INSPECT,

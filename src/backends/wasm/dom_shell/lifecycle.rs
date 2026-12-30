@@ -63,6 +63,11 @@ pub(super) fn isolated_cleanup(staged: bool) -> String {
     };
     format!(
         include_str!("assets/lifecycle/isolated_cleanup.mjs"),
+        reset_dom = if staged {
+            ""
+        } else {
+            include_str!("assets/lifecycle/immediate_unmount_reset.mjs")
+        },
         release_telemetry = release_telemetry
     )
 }

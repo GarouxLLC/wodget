@@ -75,7 +75,15 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str =
 
 pub(super) const IMMEDIATE_EFFECTS: &str = include_str!("assets/core/immediate_effects.mjs");
 
-pub(super) const MOUNT_RETIRE: &str = include_str!("assets/core/mount_retire.mjs");
+pub(super) const MOUNT_RETIRE: &str = concat!(
+    include_str!("assets/core/mount_retire.mjs"),
+    include_str!("assets/core/immediate_fault_reset.mjs"),
+    include_str!("assets/core/retire_views.mjs"),
+);
+pub(super) const STAGED_RETIRE: &str = concat!(
+    include_str!("assets/core/mount_retire.mjs"),
+    include_str!("assets/core/retire_views.mjs"),
+);
 
 pub(super) const IMMEDIATE_FRAME_CALLS: &str =
     include_str!("assets/core/immediate_frame_calls.mjs");

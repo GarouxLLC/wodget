@@ -720,6 +720,59 @@ fn unsupported_intent_fails_before_application() {
     assert!(!b.dom_state().unwrap().is_actor_live(0));
 }
 #[test]
+fn prebind_swaps_survive_preload_without_publishing_and_stop_at_bind() {
+    let mut b = Broker::new();
+    let mut table = slots();
+    table[21..23].copy_from_slice(b"xy");
+    let register = envelope(7, &counted(&table));
+    let root = [2, 0, 0, 0, b'x', b'y', 1, 0, 0, 0, 0, 0, 0, 0];
+    let check = envelope(8, &counted(&root));
+    assert_eq!(b.host_step_bytes(&check), ERR_PROTOCOL);
+    assert!(b.host_step_bytes(&envelope(7, &counted(&table[..22]))) < 0);
+    assert_eq!(b.host_step_bytes(&register), 1);
+    assert_eq!(b.output(), envelope(104, &[]));
+    assert_eq!(
+        b.host_step_bytes(&envelope(7, &counted(&slots()))),
+        ERR_PROTOCOL
+    );
+    for index in [4, 6, 10] {
+        let mut bad = root;
+        bad[index] ^= 1;
+        assert_eq!(b.host_step_bytes(&envelope(8, &counted(&bad))), 1);
+        assert_eq!(b.output()[6], 107);
+        assert_eq!(b.host_step_bytes(&check), 1);
+        assert_eq!(b.output(), envelope(104, &[]));
+        assert!(b.dom_state().is_none());
+    }
+    assert!(b.init_bytes(&[]) < 0);
+    assert_eq!(b.host_step_bytes(&check), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&register), 1);
+    let policy = fetch_boundary_checked::effect_plan::Policy {
+        declared: vec![],
+        approved: vec![],
+    };
+    let init = fetch_broker_wasm::wire::encode_init(1, 1, 10000, &policy, &[]);
+    assert_eq!(b.init_bytes(&init), 0);
+    assert_eq!(b.host_step_bytes(&register), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+    assert_eq!(b.host_step_bytes(&check), 1);
+    assert_eq!(b.output(), envelope(104, &[]));
+    assert!(b.dom_state().is_none());
+    assert_eq!(b.host_step_bytes(&bind()), 1);
+    for late in [&check, &register] {
+        assert_eq!(b.host_step_bytes(late), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+    }
+    assert_eq!(b.dom_state().unwrap().node_count(), 0);
+
+    let mut restarted = Broker::new();
+    assert_eq!(restarted.host_step_bytes(&register), 1);
+    assert_eq!(restarted.init_bytes(&init), 0);
+    assert_eq!(restarted.init_bytes(&init), 0);
+    assert_eq!(restarted.host_step_bytes(&check), ERR_PROTOCOL);
+}
+
+#[test]
 fn early_swap_does_not_publish_or_consume_a_turn() {
     let mut b = Broker::new();
     let mut request = bind();

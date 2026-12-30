@@ -33,10 +33,16 @@ pub(super) const IMMEDIATE_ADOPT: &str = include_str!("assets/hydrate/immediate_
 
 pub(super) const MOUNT_REPLAY: &str = concat!(
     include_str!("assets/hydrate/mount_replay.mjs"),
+    include_str!("assets/hydrate/immediate_swap_registration.mjs"),
+    include_str!("assets/hydrate/flush_swaps.mjs"),
     include_str!("assets/hydrate/immediate_delivery.mjs"),
 );
 
-pub(super) const STAGED_REPLAY: &str = include_str!("assets/hydrate/mount_replay.mjs");
+pub(super) const STAGED_REPLAY: &str = concat!(
+    include_str!("assets/hydrate/mount_replay.mjs"),
+    include_str!("assets/staged_hydration/swap_registration.mjs"),
+    include_str!("assets/hydrate/flush_swaps.mjs"),
+);
 
 pub(super) const RECOVERY: &str = concat!(
     include_str!("assets/hydrate/reset_slot.mjs"),

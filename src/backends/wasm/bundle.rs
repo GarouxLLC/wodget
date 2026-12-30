@@ -611,7 +611,6 @@ fn require_wasm_func_export(
 // single result are i32. Version functions have separate value checks.
 pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
     ("broker_input_ptr", 1),
-    ("broker_wfrm_input_ptr", 1),
     ("broker_transport_input_ptr", 1),
     ("broker_output_ptr", 0),
     ("broker_output_len", 0),
@@ -623,9 +622,6 @@ pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
     ("broker_admit_host_op_cached", 3),
     ("broker_init_replay_ops", 1),
     ("broker_admit_capability_pin", 1),
-    ("broker_init_dom_slots", 1),
-    ("broker_reset_actor_dom", 1),
-    ("broker_adopt_subtree", 2),
     ("broker_hydration_begin", 1),
     ("broker_hydration_mark_actor_bound", 1),
     ("broker_hydration_confirm", 1),
@@ -824,6 +820,10 @@ fn validate_parsed_wasm_role(
                     ("broker_admit_host_op", P1, R1),
                     ("broker_admit_dom_op", P1, R1),
                     ("broker_validate_frame", P2, R1),
+                    ("broker_wfrm_input_ptr", P1, R1),
+                    ("broker_init_dom_slots", P1, R1),
+                    ("broker_reset_actor_dom", P1, R1),
+                    ("broker_adopt_subtree", P2, R1),
                     ("broker_replay_input_ptr", P1, R1),
                     ("broker_admit_replay_entry", P2, R1),
                     ("broker_match_stream_start", P1, R1),

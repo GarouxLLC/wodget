@@ -1,4 +1,14 @@
 
+function earlyObservation(channel, tag, bytes) {
+  const reply = channel.request(tag, 4 + bytes.length, (view, buffer, offset) => {
+    view.setUint32(offset, bytes.length, true);
+    buffer.set(bytes, offset + 4);
+  });
+  if (reply.tag !== WORK) return false;
+  reply.end();
+  return true;
+}
+
 function adoptHostRoots(step,ticket,roots){
   return step.request(ADOPT,36+roots.length,(_,a,p)=>{a.set(ticket,p);a.set(roots,p+36);});
 }

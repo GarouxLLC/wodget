@@ -1418,6 +1418,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/immediate_fault_reset.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_fault_reset.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/immediate_frame_calls.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1786,6 +1794,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/retire_views.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/retire_views.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/shared_program_call.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2138,6 +2154,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/hydrate/flush_swaps.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/hydrate/flush_swaps.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/hydrate/immediate_adopt.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2199,6 +2223,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/hydrate/immediate_store_delivery.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/hydrate/immediate_swap_registration.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/hydrate/immediate_swap_registration.mjs"
         )),
     ),
     (
@@ -2407,6 +2439,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/lifecycle/fresh.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/lifecycle/immediate_unmount_reset.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/lifecycle/immediate_unmount_reset.mjs"
         )),
     ),
     (
@@ -3055,6 +3095,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged_hydration/scripts.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged_hydration/swap_registration.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged_hydration/swap_registration.mjs"
         )),
     ),
     (

@@ -260,6 +260,28 @@ This removes the second serialization of the same table without names.
 The immediate adapter still requires `broker_validate_slot_table` and
 `broker_hydration_state`. A matching staged pair omits both exports.
 
+The staged non-confirming stream may register before ordinary broker
+initialization. Each WHST request carries one u32 byte length and the
+exact counted payload. Separate requests preserve the full subtree
+limit without concatenating the table and fragment.
+
+| Request | Condition | Rust result |
+| --- | --- | --- |
+| `EARLY_SLOTS` (7) | Before initialization and binding, no prior table | Validate a named table and keep an empty base. Return `WORK`. Reject repeat registration. |
+| `EARLY_SWAP` (8) | The prebind base exists | Resolve the slot from the subtree header. Run normal admission in throwaway state. Return `WORK` or `REJECT` with code and index. |
+| `OBSERVE/CHECK_SWAP` | Current actor binding and no pending ticket | Check against the mounted table in throwaway state. |
+
+The first successful broker initialization preserves the base through
+capability preload. Failed initialization, reinitialization, reset,
+disposal or DOM binding drops it. Late prebind requests after binding
+return `STALE`. Replace the active callback before awaiting host
+context validation so a valid fragment arriving then uses the mounted
+binding. Preserve recorded stream rejections across this handoff.
+Strict confirmation skips early registration.
+Staged actor retirement and disposal clear state through the channel.
+Only immediate bundles require `broker_init_dom_slots`,
+`broker_wfrm_input_ptr`, `broker_adopt_subtree` and `broker_reset_actor_dom`.
+
 The same subtree writer serves early swap validation, held swap validation
 and final adoption. Swap observations have no bound positions and take
 fresh synthetic IDs. Final adoption uses the broker's bound positions,
