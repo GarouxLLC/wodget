@@ -1,0 +1,49 @@
+module {
+  import "./theme.wodget";
+  import {
+    Menu,
+    MenuItem
+  } from "../../libraries/ui/menu.wodget";
+  export component ActionMenuDemo {
+    event focus_requested: element_ref<focusable>;
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    state open: bool = false;
+    state choice: text = "No action selected";
+    state items: list<MenuItem<text>> = [ {
+      key: "Copy",
+      label: "Copy",
+      disabled: false
+    }, {
+      key: "Rename",
+      label: "Rename",
+      disabled: false
+    }, {
+      key: "Delete",
+      label: "Delete",
+      disabled: true
+    }];
+    action toggle(value: bool) {
+      set open = value;
+    }
+    action choose(key: text) {
+      set choice = key;
+      set open = false;
+    }
+    view {
+      <div class="demo">
+        <Menu
+          types={text}
+          items={items}
+          open={open}
+          label="File actions"
+          on:changed={toggle(event)}
+          on:chosen={choose(event)}
+          on:focus_requested={forward(event)}
+        ></Menu>
+        <p>Last choice — {choice}</p>
+      </div>
+    }
+  }
+}

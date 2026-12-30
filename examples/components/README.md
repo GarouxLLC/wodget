@@ -9,6 +9,12 @@ own no capabilities.
 | Demo | Shows |
 | --- | --- |
 | [disclosure.wodget](disclosure.wodget) | A caller-owned open flag that other controls can change too |
+| [accordion.wodget](accordion.wodget) | One expanded section and keyboard navigation across headings |
+| [dialog.wodget](dialog.wodget) | A modal with focus restored to its trigger |
+| [drawer.wodget](drawer.wodget) | A side panel with document details and a close action |
+| [live-announcer.wodget](live-announcer.wodget) | Polite updates and urgent alerts for screen readers |
+| [menu.wodget](menu.wodget) | Choosing a command from a menu of file actions |
+| [tree-view.wodget](tree-view.wodget) | Independent selection and expansion of notebook entries |
 | [form-field.wodget](form-field.wodget) | Validation computed by a pure function from the caller's state |
 | [tabs.wodget](tabs.wodget) | Live orientation and activation changes, and focus requests forwarded to the host |
 | [listbox.wodget](listbox.wodget) | Single and multiple selection, with revision-checked range requests |

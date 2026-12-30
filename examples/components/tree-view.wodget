@@ -1,0 +1,68 @@
+module {
+  import "./theme.wodget";
+  import {
+    TreeView,
+    TreeNode
+  } from "../../libraries/ui/tree-view.wodget";
+  export component TreeViewDemo {
+    event focus_requested: element_ref<focusable>;
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    state expanded: list<text> = ["notes"];
+    state selected: option<text> = "notes";
+    state nodes: list<TreeNode<text>> = [ {
+      key: "notes",
+      label: "Notes",
+      parent: null,
+      level: 1,
+      expandable: true,
+      disabled: false
+    }, {
+      key: "drafts",
+      label: "Drafts",
+      parent: "notes",
+      level: 2,
+      expandable: false,
+      disabled: false
+    }, {
+      key: "ideas",
+      label: "Ideas",
+      parent: "notes",
+      level: 2,
+      expandable: false,
+      disabled: false
+    }, {
+      key: "archive",
+      label: "Archive",
+      parent: null,
+      level: 1,
+      expandable: false,
+      disabled: false
+    }];
+    action choose(key: text) {
+      set selected = key;
+    }
+    action toggle(key: text) {
+      if (any(expanded, item => item == key)) {
+        set expanded = filter(expanded, item => item != key);
+      } else {
+        set expanded = append(expanded, key);
+      }
+    }
+    view {
+      <div class="demo">
+        <TreeView
+          types={text}
+          nodes={nodes}
+          expanded={expanded}
+          selected={selected}
+          label="Notebooks"
+          on:selected_changed={choose(event)}
+          on:toggled={toggle(event)}
+          on:focus_requested={forward(event)}
+        ></TreeView>
+      </div>
+    }
+  }
+}

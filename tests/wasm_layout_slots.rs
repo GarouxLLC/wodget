@@ -847,8 +847,16 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
             .contains("a.actorIdx !== b.actorIdx && (a.el.contains(b.el) || b.el.contains(a.el))"),
         "initDeclaredSurfaces must reject nesting across ALL surface pairs including same-actor pairs"
     );
-    assert!(shell.contains("SURFACE_INVALID: manifest.surfaces must be an array"));
-    assert!(shell.contains("SURFACE_CONFLICT: duplicate declared surface slot"));
+    assert!(
+        shell.contains(
+            "function invalidSurface(detail) { shellFailure('SURFACE_INVALID', detail); }"
+        )
+    );
+    assert!(shell.contains("invalidSurface('manifest.surfaces must be an array')"));
+    assert!(shell.contains(
+        "function conflictingSurface(detail) { shellFailure('SURFACE_CONFLICT', detail); }"
+    ));
+    assert!(shell.contains("conflictingSurface(`duplicate declared surface slot"));
     assert!(shell.contains("el === rootEl"));
     assert!(shell.contains("el.contains(rootEl)"));
     assert!(shell.contains("el === document.documentElement || el === document.body"));

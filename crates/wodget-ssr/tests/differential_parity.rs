@@ -1314,13 +1314,18 @@ fn differential_parity_capacity_refusals_and_indeterminate_vs_mutation_uncertain
     for mutation_guard in [
         "unknown_completion",
         "neutral evaluator verdict indeterminate",
-        "neutral stream evaluator verdict indeterminate",
     ] {
         assert!(
             app.bundle.dom_shell_mjs.contains(mutation_guard),
             "dom-shell.mjs missing mutation uncertainty guard {mutation_guard:?}"
         );
     }
+    // Streaming and one-shot receipts now share the same error text. Check
+    // the stream's call and terminal condition before identifier minification.
+    let shell =
+        wodget::wasm::dom_shell::emit_for_unminified(app.bundle.manifest.dom_shell_features);
+    assert!(shell.contains("decideResponse(ef,route,resp,allStreamBytes,'end')"));
+    assert!(shell.contains("kind==='end' && result.settledOutcome===2"));
 
     // 6. End-to-end sync `stream_page` AND async `stream_page_async` for TrustedHost
     //    on capacity refusal receipts (429 -> "budget", 409 -> "conflict") AND

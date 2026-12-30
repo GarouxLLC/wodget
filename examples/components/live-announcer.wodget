@@ -1,0 +1,29 @@
+module {
+  import "./theme.wodget";
+  import {
+    LiveAnnouncer
+  } from "../../libraries/ui/live-announcer.wodget";
+  export component LiveAnnouncerDemo {
+    state polite: text = "";
+    state urgent: text = "";
+    state count: number = 0;
+    action save() {
+      set count = count + 1;
+      set urgent = "";
+      set polite = "Draft saved. Revision " + text(count);
+    }
+    action warn() {
+      set count = count + 1;
+      set polite = "";
+      set urgent = "Save failed. Attempt " + text(count);
+    }
+    view {
+      <div class="demo">
+        <button type="button" class="demo-button" on:click={save()}>Simulate save</button>
+        <button type="button" class="demo-button" on:click={warn()}>Simulate error</button>
+        <p>{polite}{urgent}</p>
+        <LiveAnnouncer polite={polite} assertive={urgent}></LiveAnnouncer>
+      </div>
+    }
+  }
+}
