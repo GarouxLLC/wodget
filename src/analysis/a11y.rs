@@ -137,6 +137,29 @@ pub struct A11yFinding {
     pub column: usize,
 }
 
+/// Explicit status for an individual Tier 2 browser accessibility check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier2CheckStatus {
+    Pass,
+    Fail,
+    Partial,
+    Unresolved,
+    NotRun,
+}
+
+impl Tier2CheckStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Partial => "partial",
+            Self::Unresolved => "unresolved",
+            Self::NotRun => "not_run",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier2BrowserReport {
     pub status: String,
@@ -148,6 +171,10 @@ pub struct Tier2BrowserCheck {
     pub id: String,
     pub wcag_sc: Vec<String>,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
 }
@@ -204,68 +231,113 @@ pub struct HumanReviewWidget {
 impl Tier2BrowserReport {
     pub fn not_run() -> Self {
         Self {
-            status: "not_run".into(),
+            status: Tier2CheckStatus::NotRun.as_str().into(),
             checks: vec![
                 Tier2BrowserCheck {
                     id: "WCAG_1_4_4_RESIZE_TEXT_200".into(),
                     wcag_sc: vec!["1.4.4".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_1_4_10_REFLOW_320".into(),
                     wcag_sc: vec!["1.4.10".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_1_4_3_COMPUTED_CONTRAST".into(),
                     wcag_sc: vec!["1.4.3".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_2_4_7_FOCUS_VISIBLE".into(),
                     wcag_sc: vec!["2.4.7".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_2_4_11_FOCUS_NOT_OBSCURED".into(),
                     wcag_sc: vec!["2.4.11".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_2_5_8_TARGET_SIZE_24PX".into(),
                     wcag_sc: vec!["2.5.8".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
                 Tier2BrowserCheck {
                     id: "WCAG_4_1_3_STATUS_MESSAGES".into(),
                     wcag_sc: vec!["4.1.3".into()],
-                    status: "not_run".into(),
+                    status: Tier2CheckStatus::NotRun.as_str().into(),
+                    scope: None,
+                    conditions: None,
                     details: None,
                 },
             ],
         }
     }
 
-    /// Updates a named Tier 2 check result and recomputes the overall Tier 2 status.
-    pub fn record_check(&mut self, id: &str, passed: bool, details: impl Into<String>) {
-        let status = if passed { "pass" } else { "fail" }.to_owned();
-        let details = Some(details.into());
+    /// Updates a named Tier 2 check with an explicit status (`pass`, `fail`,
+    /// `partial`, `unresolved`, or `not_run`) plus scope/conditions metadata
+    /// and recomputes the aggregate Tier 2 status.
+    ///
+    /// Aggregate rollup never reports `"pass"` when any check is `"fail"`,
+    /// `"unresolved"`, `"partial"`, or `"not_run"`.
+    pub fn record_status(
+        &mut self,
+        id: &str,
+        status: Tier2CheckStatus,
+        scope: Option<String>,
+        conditions: Option<String>,
+        details: impl Into<String>,
+    ) {
         if let Some(entry) = self.checks.iter_mut().find(|c| c.id == id) {
-            entry.status = status;
-            entry.details = details;
+            entry.status = status.as_str().to_owned();
+            entry.scope = scope;
+            entry.conditions = conditions;
+            entry.details = Some(details.into());
         }
+        self.recompute_status();
+    }
+
+    /// Updates a named Tier 2 check as `"pass"` or `"fail"` and recomputes
+    /// the aggregate Tier 2 status.
+    pub fn record_check(&mut self, id: &str, passed: bool, details: impl Into<String>) {
+        let status = if passed {
+            Tier2CheckStatus::Pass
+        } else {
+            Tier2CheckStatus::Fail
+        };
+        self.record_status(id, status, None, None, details);
+    }
+
+    fn recompute_status(&mut self) {
         if self.checks.iter().any(|c| c.status == "fail") {
-            self.status = "fail".into();
-        } else if self.checks.iter().all(|c| c.status == "pass") {
-            self.status = "pass".into();
-        } else if self.checks.iter().any(|c| c.status == "pass") {
-            self.status = "partial".into();
+            self.status = Tier2CheckStatus::Fail.as_str().into();
+        } else if self.checks.iter().all(|c| c.status == "not_run") {
+            self.status = Tier2CheckStatus::NotRun.as_str().into();
+        } else if !self.checks.is_empty() && self.checks.iter().all(|c| c.status == "pass") {
+            self.status = Tier2CheckStatus::Pass.as_str().into();
+        } else if self.checks.iter().any(|c| c.status == "unresolved") {
+            self.status = Tier2CheckStatus::Unresolved.as_str().into();
+        } else {
+            self.status = Tier2CheckStatus::Partial.as_str().into();
         }
     }
 }

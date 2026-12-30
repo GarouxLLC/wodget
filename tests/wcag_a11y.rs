@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use wodget::{
     Severity,
-    analysis::a11y::{ALL_RULES, WcagLedger, analyse_ast},
+    analysis::a11y::{ALL_RULES, Tier2BrowserReport, Tier2CheckStatus, WcagLedger, analyse_ast},
     check::{CheckOptions, Policy, check_profile_with_options},
     modules, parser,
     web::profile::Profile,
@@ -1507,4 +1507,85 @@ app "GoodBranchNames" {
             .tier1_static
             .passed
     );
+}
+
+#[test]
+fn p2_5_tier2_ledger_schema_status_rollup_never_claims_pass_when_unresolved_or_partial() {
+    let mut rep = Tier2BrowserReport::not_run();
+    assert_eq!(rep.status, "not_run");
+
+    // Recording 6 passes + 1 partial (e.g. WCAG 4.1.3 DOM live-region check requiring Tier 3 AT verification)
+    // MUST roll up to "partial", NEVER "pass"!
+    for id in [
+        "WCAG_1_4_4_RESIZE_TEXT_200",
+        "WCAG_1_4_10_REFLOW_320",
+        "WCAG_1_4_3_COMPUTED_CONTRAST",
+        "WCAG_2_4_7_FOCUS_VISIBLE",
+        "WCAG_2_4_11_FOCUS_NOT_OBSCURED",
+        "WCAG_2_5_8_TARGET_SIZE_24PX",
+    ] {
+        rep.record_status(
+            id,
+            Tier2CheckStatus::Pass,
+            Some("full visible population".into()),
+            Some("1280x800 light".into()),
+            "verified",
+        );
+    }
+    assert_eq!(
+        rep.status, "partial",
+        "1 remaining not_run check must keep aggregate status partial"
+    );
+
+    rep.record_status(
+        "WCAG_4_1_3_STATUS_MESSAGES",
+        Tier2CheckStatus::Partial,
+        Some("DOM live-region presence & action-triggered mutation; AT speech requires Tier 3 human review".into()),
+        Some("1280x800".into()),
+        "status text mutated without focus shift",
+    );
+    assert_eq!(
+        rep.status, "partial",
+        "partial check must prevent aggregate pass"
+    );
+
+    // If any check is unresolved (e.g., gradient/transparent background contrast), aggregate MUST be "unresolved"!
+    rep.record_status(
+        "WCAG_1_4_3_COMPUTED_CONTRAST",
+        Tier2CheckStatus::Unresolved,
+        Some("solid-color backgrounds only".into()),
+        Some("gradient background detected".into()),
+        "2 elements have non-solid background-image",
+    );
+    assert_eq!(
+        rep.status, "unresolved",
+        "unresolved check must roll up to unresolved, never pass"
+    );
+
+    // Any fail overrides unresolved/partial to "fail".
+    rep.record_status(
+        "WCAG_2_4_7_FOCUS_VISIBLE",
+        Tier2CheckStatus::Fail,
+        None,
+        None,
+        "no computed focus indicator delta",
+    );
+    assert_eq!(rep.status, "fail");
+
+    // Only when ALL 7 checks are Pass does aggregate become "pass".
+    for id in [
+        "WCAG_1_4_3_COMPUTED_CONTRAST",
+        "WCAG_2_4_7_FOCUS_VISIBLE",
+        "WCAG_4_1_3_STATUS_MESSAGES",
+    ] {
+        rep.record_status(id, Tier2CheckStatus::Pass, None, None, "verified");
+    }
+    assert_eq!(rep.status, "pass");
+
+    // JSON round-trip preserves scope & conditions metadata cleanly.
+    let json = serde_json::to_string(&rep).unwrap();
+    assert!(json.contains("\"scope\""));
+    assert!(json.contains("\"conditions\""));
+    let decoded: Tier2BrowserReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, rep);
 }

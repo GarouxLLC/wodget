@@ -453,7 +453,7 @@ fn p2_2_deep_tree_view_16_levels_compiles_without_hardcoded_depth_cap() {
         "TreeView must not use a hardcoded 8-step depth array"
     );
     assert!(
-        tree_src.contains("open_expandable_nodes") && tree_src.contains("visible_rows"),
+        tree_src.contains("open_exp_keys") && tree_src.contains("visible_rows"),
         "TreeView must use input-driven fixpoint and hoisted visible_rows"
     );
 
