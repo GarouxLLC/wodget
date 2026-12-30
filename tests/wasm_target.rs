@@ -5492,8 +5492,20 @@ app "Pass5 Finding2 Stream EOF And Staging Splitting" {
         shell.contains("capability ended stream before browser EOF with unread bytes remaining")
     );
     assert!(shell.contains("STREAM_STAGING_EXCEEDED"));
-    assert!(shell.contains("u8.subarray(off, nextOff)"));
-    assert!(shell.contains("rawBuf.subarray(off, nextOff)"));
+    // Both browser input kinds pass through one slice loop. The browser
+    // fixture checks identical results over the two physical transports.
+    let stream = shell
+        .split_once("async function readWasmStream(")
+        .unwrap()
+        .1;
+    let reader = stream
+        .split_once("async function runWasmSingle(")
+        .unwrap()
+        .0;
+    assert!(reader.contains("await reader.read()"));
+    assert!(reader.contains("await readBoundedResponseBytes(resp, remainingBodyBytes)"));
+    assert!(reader.contains("bytes.subarray(off, end)"));
+    assert!(reader.contains("reader.releaseLock()"));
 }
 
 #[test]
@@ -5530,19 +5542,29 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
     );
 }
 
+fn wasm_stream_error_branch(shell: &str) -> &str {
+    let (_, stream) = shell.split_once("async function runWasmStream(").unwrap();
+    let (dispatch, handler) = stream
+        .split_once("async function handleWasmStreamError(")
+        .unwrap();
+    let reject = dispatch
+        .find("if (!resp.ok) return handleWasmStreamError(call, capEx, response)")
+        .unwrap();
+    assert!(reject < dispatch.find("evaluateNeutralStreamStart(").unwrap());
+    let (failure, _) = handler
+        .split_once("async function readWasmStream(")
+        .unwrap();
+    assert!(failure.contains("if (neutralEval) {"));
+    failure
+}
+
 #[test]
 fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception() {
     let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
 
     // 1. WASM stream non-2xx neutral path must NOT synthesize httpRefusalCode/unavailable
     //    and MUST fail closed immediately if cap_on_response is not a function.
-    let stream_err_start = shell
-        .find("if (!resp.ok) {\n            if (neutralEval) {")
-        .expect("WASM stream non-2xx neutral branch");
-    let stream_err_end = shell[stream_err_start..]
-        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
-        .expect("end of WASM stream non-2xx branch");
-    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    let stream_err_block = wasm_stream_error_branch(&shell);
     assert!(
         !stream_err_block.contains("let compPayload = httpRefusalCode(resp.status)"),
         "WASM stream non-2xx neutral path must never synthesize httpRefusalCode fallback"
@@ -5603,13 +5625,7 @@ fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
     assert!(helper_body.contains("resp.arrayBuffer()"));
 
     // Non-2xx neutral stream branch must read via readBoundedStreamBytes BEFORE cap_on_response & evaluateNeutralResponse.
-    let stream_err_start = shell
-        .find("if (!resp.ok) {\n            if (neutralEval) {")
-        .expect("WASM stream non-2xx neutral branch");
-    let stream_err_end = shell[stream_err_start..]
-        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
-        .expect("end of WASM stream non-2xx branch");
-    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    let stream_err_block = wasm_stream_error_branch(&shell);
     let bounded_pos = stream_err_block
         .find("await readBoundedStreamBytes(")
         .expect("readBoundedStreamBytes call in non-2xx neutral stream branch");
@@ -13264,7 +13280,7 @@ async function runPass5LiveChecks() {{
       max_response_bytes: 256,
     }}],
   }};
-  const runP5Stream = async (chunksList) => {{
+  const runP5Stream = async (chunksList, buffered = false) => {{
     const host = document.createElement('div');
     host.hidden = true;
     document.body.appendChild(host);
@@ -13273,6 +13289,11 @@ async function runPass5LiveChecks() {{
       transport: {{
         fetch: async (url, init) => {{
           if (String(url).includes('/api/p5/stream')) {{
+            if (buffered) {{
+              const data = encUtf8.encode(chunksList.join(''));
+              return {{ status:200, ok:true, headers:new Headers({{'content-type':'application/x-ndjson'}}),
+                body:null, arrayBuffer:async () => data.buffer }};
+            }}
             const body = new ReadableStream({{
               start(controller) {{
                 for (const chunkStr of chunksList) controller.enqueue(encUtf8.encode(chunkStr));
@@ -13311,6 +13332,12 @@ async function runPass5LiveChecks() {{
   const p5SplitOk = await runP5Stream([
     '{{"id":"s1","body":"One"}}\n{{"id":"s2","body":"Two"}}\n',
   ]);
+  const bufferedSplit = await runP5Stream([
+    '{{"id":"s1","body":"One"}}\n{{"id":"s2","body":"Two"}}\n',
+  ], true);
+  if (bufferedSplit.status !== 'ready' || bufferedSplit.items !== p5SplitOk.items ||
+      bufferedSplit.stats.wasmCapCalls !== 1 || bufferedSplit.stats.inFlight !== 0)
+    throw Error('buffered stream diverged from reader '+JSON.stringify(bufferedSplit));
   // #2b: Single 120-byte native chunk > staging_bytes (96) fails with STREAM_STAGING_EXCEEDED!
   const p5StagingErr = await runP5Stream([
     '{{"id":"s1","body":"' + 'S'.repeat(100) + '"}}\n',
@@ -13327,6 +13354,9 @@ async function runPass5LiveChecks() {{
           const body = new ReadableStream({{
             start(controller) {{
               controller.enqueue(encUtf8.encode('{{"id":"s1","body":"Prefix"}}\n'));
+              // Empty chunks after capability EOF still count against the
+              // transport limit. They cannot hide a later data packet.
+              controller.enqueue(new Uint8Array(0));
               controller.enqueue(encUtf8.encode('{{"id":"s2","body":"TrailingUnread"}}\n'));
               controller.close();
             }},

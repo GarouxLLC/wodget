@@ -1138,6 +1138,9 @@ fn cdp_staged_measure_mounted() {
     let (rows, clicks) = measure_counters(&mut browser, bytes, [0, 1]);
     gates.mount("two actors", &rows);
     gates.interaction("two actors us", &clicks);
+    if env::var_os("WODGET_PROFILE_FRESH").is_some() {
+        profile_fresh_clicks();
+    }
     if env::var_os("WODGET_CALIBRATE_6C").is_some() {
         // Each alias has its own module state and JIT feedback. Measure
         // noise separately. No control result can clear a missed gate.
@@ -1153,6 +1156,78 @@ fn cdp_staged_measure_mounted() {
         }
     }
     gates.finish();
+}
+
+// Run after the acceptance samples in an independent page. Wrapping calls
+// adds overhead, so the component timings are diagnostic only.
+fn profile_fresh_clicks() {
+    let (_server, mut browser, _) = paired_counters();
+    let script = r#"(async()=>{
+      const root=document.querySelector('main');
+      const modules=await Promise.all([import('/reference.mjs'),import('/dom-shell.mjs')]);
+      const instantiate=WebAssembly.instantiate;
+      const rows=[[],[]];
+      let sample=null;
+      WebAssembly.instantiate=async(...args)=>{
+        const instance=await instantiate(...args);
+        const exports=Object.assign(Object.create(null),instance.exports);
+        for(const name of ['actor_dispatch_event','broker_validate_frame','broker_host_step']){
+          const target=exports[name];
+          if(!target)continue;
+          exports[name]=(...params)=>{
+            if(!sample)return target(...params);
+            const key=name==='actor_dispatch_event'?'actor':sample.count++===0?'validate':'finish';
+            const t=performance.now();
+            const result=target(...params);
+            sample[key]+=(performance.now()-t)*1000;
+            return result;
+          };
+        }
+        return {exports};
+      };
+      try {
+        for(let i=0;i<100;i++)for(const k of [i%2,1-i%2]){
+          const app=await modules[k].mount(root,{config:k?'/manifest.json':'/reference.json'});
+          const button=root.querySelector('button');
+          for(let j=0;j<10;j++){
+            const row={actor:0,validate:0,finish:0,count:0};
+            sample=row;
+            const t=performance.now();
+            button.click();
+            row.total=(performance.now()-t)*1000;
+            sample=null;
+            if(row.count!==1+k || button.textContent!==String(j+1))throw Error('unexpected turn');
+            row.other=row.total-row.actor-row.validate-row.finish;
+            rows[k].push(row);
+          }
+          app.unmount();
+        }
+        return rows;
+      }finally{WebAssembly.instantiate=instantiate;}
+    })()"#;
+    let data = browser.cdp.eval_promise(script).unwrap();
+    for k in 0..2 {
+        let events = data[k].as_array().unwrap();
+        assert_eq!(events.len(), 1000);
+        for first in [true, false] {
+            let group: Vec<_> = events
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| ((i % 10 == 0) == first).then_some(e))
+                .collect();
+            for label in ["actor", "validate", "finish", "other", "total"] {
+                let mut samples: Vec<_> =
+                    group.iter().map(|e| e[label].as_f64().unwrap()).collect();
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "component us profile={k} first={first} {label} mean={:.2} p50={:.2} p95={:.2}",
+                    samples.iter().sum::<f64>() / samples.len() as f64,
+                    samples[samples.len() / 2 - 1],
+                    samples[samples.len() * 95 / 100 - 1]
+                );
+            }
+        }
+    }
 }
 
 fn measure_counters(

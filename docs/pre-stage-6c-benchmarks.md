@@ -1211,6 +1211,95 @@ Clippy passed. The initial compatibility build ran out of disk
 space while linking. With one build job the 5 freeze, 12 parity,
 12 serving, 54 target and 9 staged compatibility cases passed.
 
+### Enforced loader run at `0b4660e`
+
+The full serial Chromium command with `WODGET_ENFORCE_6C_GATES=1`
+completed all 30 cases in 392 seconds. It returned 101, with 25
+passes and five failures in performance cases. All behavior assertions
+passed, including the early streaming handshake, staged listeners,
+strict edit preservation and recovery. The following table lists
+every missed threshold, with the immediate value first.
+
+| Measurement | Immediate | Staged | Increase | Limit |
+|---|---:|---:|---:|---:|
+| CRM mount p95 ms | 49.4 | 56.5 | 14.37% | 10% |
+| List 500 p99 ms | 10.060 | 13.040 | 29.62% | 10% |
+| 1 actor p95 / p99 µs | 125 / 205 | 155 / 240 | 24.00% / 17.07% | 5% / 10% |
+| 2 actors p95 / p99 µs | 90 / 165 | 105 / 185 | 16.67% / 12.12% | 5% / 10% |
+| 8 actors p95 µs | 90 | 100 | 11.11% | 5% |
+| 32 actors p95 / p99 µs | 95 / 115 | 110 / 150 | 15.79% / 30.43% | 5% / 10% |
+| 64 actors mount p95 ms | 103.110 | 114.420 | 10.97% | 10% |
+| 64 actors p99 µs | 125 | 140 | 12.00% | 10% |
+| First Paint end p95 µs | 670 | 709 | 5.82% | 5% |
+
+The 32-actor dense relay passed at 1,015 / 1,210 → 840 / 1,140 µs.
+Sustained clicks passed at 15 / 35 → 15 / 25 µs. First Paint end p99
+passed at 795 → 858 µs. The grid, 100-row and 2,000-row lists passed.
+All measured cold transfer and peak WASM gates passed.
+
+| Startup | Cold gzip bytes | Repeat gzip bytes | Mount p95 ms | Compiler median / p95 µs |
+|---|---:|---:|---:|---:|
+| CSR | 390,794 → 406,496 | 352,230 → 376,064 | 39.4 → 36.5 | 14,340 / 15,986 → 14,288 / 15,868 |
+| Strict SSR | 426,683 → 441,125 | 355,590 → 379,433 | 38.3 → 37.3 | 16,344 / 18,173 → 16,544 / 18,434 |
+| Site | 651,973 → 665,712 | — | 85.6 → 90.4 | — |
+
+Keep the immediate profile as the default. The loader reduced fixed
+cost. Fresh clicks remain the repeatable performance problem.
+
+### WASM capability driver after `0b4660e`
+
+The shared driver now separates module lifetime, operation start, request
+dispatch, streaming, single-result transport and typed completion. One
+invocation holds the live grant and records whether dispatch and refusal
+occurred. The outer finally block owns the instance even if cancellation
+races instantiation. The request owns its deadline through completion.
+
+The reader uses a single slice loop. A buffered response marks EOF on
+its final slice. A reader reports EOF separately, and any earlier
+capability EOF still requires checking for trailing data. Empty packets
+count against the chunk limit. Failure cancels unread input once and
+releases the lock. Single-result operations still buffer through EOF.
+The new Chromium fixture compares split NDJSON over both input paths
+and checks an empty packet followed by data after capability EOF.
+
+The function audit no longer flags the former 920-line WASM driver.
+Credential injection (234 lines), direct fetch (377), JS invocation
+(489) and its mediated fetch (230) remain review items. Both minimal
+shell digests are unchanged. The following byte counts include the
+generated readers. The rich CSR profile saved 651 minified bytes and
+grew by 568 compressed bytes.
+
+| Mask | Immediate min / gzip | Staged min / gzip | Staged SHA-256 |
+|---|---:|---:|---|
+| 17e0 | 211,904 / 61,815 | 171,530 / 53,342 | `be0207f86852f2f4636393362b90635040e3c80400dca6ba04a40aa6e136249f` |
+| 1fe0 | 268,700 / 76,324 | 218,156 / 66,597 | `9fedff1c3c45e36b765291f805aaedf4e5dd48687406157bb9638fcfc1eb10f2` |
+
+Two static checks first failed because they located the non-2xx branch
+by indentation. They now check the named handler, its position before
+stream admission, the bounds and the typed failure path. All 54 target,
+12 parity, 12 serving, five freeze, nine staged compatibility and 21
+packaging cases passed. The complete mask audit, formatting, strict
+Clippy and registry checks passed.
+
+Set `WODGET_PROFILE_FRESH=1` on `cdp_staged_measure_mounted` to repeat
+the component diagnostic. It uses a separate page after the paired
+samples and wraps three WebAssembly entry points. Each click checks the
+counter and requires one immediate validation or one staged prepare
+and one finish. Wrappers and the 5 µs timer granularity affect these
+numbers. The residual includes browser dispatch, DOM work, all JS and
+other exports. These are means in µs across 100 fresh mounts per
+profile. The 900 subsequent clicks follow the first in the same mounts.
+
+| Profile | Actor | Validate or prepare | Finish | Residual | Total |
+|---|---:|---:|---:|---:|---:|
+| First immediate | 72.00 | 5.20 | 0 | 48.05 | 125.25 |
+| First staged | 62.85 | 6.30 | 4.85 | 54.80 | 128.80 |
+| Later immediate | 29.92 | 3.14 | 0 | 16.72 | 49.78 |
+| Later staged | 29.66 | 3.87 | 2.64 | 20.77 | 56.93 |
+
+The extra acknowledgement and the residual both warrant attention.
+The diagnostic does not alter the independent promotion samples.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
