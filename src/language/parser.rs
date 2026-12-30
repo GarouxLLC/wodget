@@ -3218,10 +3218,15 @@ fn parse_layout_nodes(
                             )));
                         }
                         if tag == "actor-slot" {
-                            if attr_name != "name" {
-                                return Err(
-                                    self.error("actor-slot only permits the `name` attribute")
-                                );
+                            if attr_name != "name" && attr_name != "overlay" {
+                                return Err(self.error(
+                                    "actor-slot only permits the `name` and `overlay` attributes",
+                                ));
+                            }
+                            if attr_name == "overlay" && value != "true" && value != "false" {
+                                return Err(self.error(
+                                    "actor-slot `overlay` attribute must be \"true\" or \"false\"",
+                                ));
                             }
                         } else if !is_allowed_layout_attr(&attr_name) {
                             return Err(self.error(&format!(
@@ -3232,10 +3237,16 @@ fn parse_layout_nodes(
                     }
                     self.charge_node()?;
                     if tag == "actor-slot" {
-                        let name = attrs
-                            .into_iter()
-                            .find(|(k, _)| k == "name")
-                            .map(|(_, v)| v)
+                        let mut name: Option<String> = None;
+                        let mut overlay = false;
+                        for (k, v) in attrs {
+                            if k == "name" {
+                                name = Some(v);
+                            } else if k == "overlay" {
+                                overlay = v == "true";
+                            }
+                        }
+                        let name = name
                             .ok_or_else(|| self.error("actor-slot requires a `name` attribute"))?;
                         if !is_valid_slot_name(&name) {
                             return Err(self.error(
@@ -3258,6 +3269,7 @@ fn parse_layout_nodes(
                         }
                         out.push(LayoutNode::ActorSlot {
                             name,
+                            overlay,
                             span: start_span.through(self.offset + self.at),
                         });
                     } else {

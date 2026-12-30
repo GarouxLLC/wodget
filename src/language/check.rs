@@ -410,6 +410,7 @@ pub struct Checked<'a> {
     pub warnings: Vec<crate::Diagnostic>,
     pub(crate) ir: crate::ir::Program,
     pub(crate) a11y_ledger: crate::analysis::a11y::WcagLedger,
+    pub(crate) check_options: CheckOptions,
     pub(crate) flow_contract: crate::flow_contract::analysis::Report,
     pub(crate) flow_contract_identity: String,
 }
@@ -2025,6 +2026,7 @@ fn check_target<'a>(
         warnings,
         ir,
         a11y_ledger,
+        check_options: options,
         flow_contract,
         flow_contract_identity,
     })
@@ -5046,7 +5048,7 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
                     collect_layout_slots(children, declared)?;
                 }
                 LayoutNode::Text { .. } => {}
-                LayoutNode::ActorSlot { name, span } => {
+                LayoutNode::ActorSlot { name, span, .. } => {
                     if !super::parser::is_valid_slot_name(name) {
                         return Err(Diagnostic::new(
                             "PARSE",

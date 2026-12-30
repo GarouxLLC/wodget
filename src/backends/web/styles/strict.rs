@@ -13,10 +13,10 @@
 
 use crate::{
     Diagnostic,
-    ast::{Program, Span, Style, StyleScope},
+    ast::{LayoutNode, Program, Span, Style, StyleScope},
 };
 
-use super::{scoped::is_overlay_slot_name, syntax};
+use super::{scoped::scope_token, syntax};
 
 /// Attributes whose exact values may safely be matched in `--strict-css`
 /// selectors (ARIA/semantic control states and compiler-controlled scope/drag
@@ -28,6 +28,7 @@ const SAFE_VALUE_MATCH_ATTRS: &[&str] = &[
     "role",
     "type",
     "open",
+    "popover",
     "hidden",
     "inert",
     "disabled",
@@ -43,13 +44,50 @@ const SAFE_VALUE_MATCH_ATTRS: &[&str] = &[
     "data-compartment",
 ];
 
+fn collect_declared_overlay_slots<'a>(
+    nodes: &'a [LayoutNode],
+    out: &mut std::collections::BTreeSet<&'a str>,
+) {
+    for node in nodes {
+        match node {
+            LayoutNode::Element { children, .. } => {
+                collect_declared_overlay_slots(children, out);
+            }
+            LayoutNode::ActorSlot {
+                name,
+                overlay: true,
+                ..
+            } => {
+                out.insert(name.as_str());
+            }
+            LayoutNode::ActorSlot { overlay: false, .. } | LayoutNode::Text { .. } => {}
+        }
+    }
+}
+
 /// Validates all styles in `program` under `--strict-css`.
 pub fn validate_program(program: &Program) -> Result<(), Diagnostic> {
-    let overlay_slots: std::collections::BTreeSet<&str> = program
+    // Only slots explicitly declared `<actor-slot name="..." overlay="true" />`
+    // in the static layout receive overlay/layering privileges (never substring
+    // heuristics on slot names).
+    let mut overlay_slots = std::collections::BTreeSet::new();
+    collect_declared_overlay_slots(&program.layout_nodes, &mut overlay_slots);
+
+    // An actor's scoped rules receive overlay privileges only when the actor
+    // mounts exclusively into declared `overlay="true"` slot(s). If a
+    // multi-surface actor targets any non-overlay slot, its actor-wide rules
+    // cannot rely on overlay-slot permission.
+    let overlay_actor_tokens: std::collections::BTreeSet<String> = program
         .actors
         .iter()
-        .flat_map(|a| a.surfaces.iter().map(|s| s.slot.as_str()))
-        .filter(|slot| is_overlay_slot_name(slot))
+        .filter(|actor| {
+            !actor.surfaces.is_empty()
+                && actor
+                    .surfaces
+                    .iter()
+                    .all(|surface| overlay_slots.contains(surface.slot.as_str()))
+        })
+        .map(|actor| scope_token("actor", &actor.name))
         .collect();
 
     // Collect all custom property definitions from light/dark tokens, style rules,
@@ -85,7 +123,7 @@ pub fn validate_program(program: &Program) -> Result<(), Diagnostic> {
         if style.keyframes.is_none() {
             validate_strict_selector(&style.selector, style.selector_span)?;
         }
-        let allows_overlay = rule_targets_overlay(style, &overlay_slots);
+        let allows_overlay = rule_targets_overlay(style, &overlay_slots, &overlay_actor_tokens);
         for (idx, (key, value)) in style.properties.iter().enumerate() {
             let span = style.property_spans.get(idx).copied().unwrap_or(style.span);
             validate_strict_property(key, value, &vars, allows_overlay, span)?;
@@ -227,6 +265,10 @@ fn rightmost_compound(selector: &str) -> &str {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             if b == q {
                 quote = None;
             }
@@ -264,35 +306,147 @@ fn rightmost_compound(selector: &str) -> &str {
     selector[last_start..].trim()
 }
 
-fn compound_is_native_top_layer(compound: &str) -> bool {
-    let lower = compound.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
+fn find_matching_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
     }
-    // Native `<dialog>` element target (e.g. `dialog`, `dialog.ui-dialog`,
-    // `dialog[open]`, `dialog::backdrop`), never a descendant like `dialog .spoof`.
-    let tag_end = lower.find(['.', '#', '[', ':']).unwrap_or(lower.len());
-    if &lower[..tag_end] == "dialog" {
-        return true;
-    }
-    // Native Popover API target (`[popover]` / `[popover="manual"]` / `[popover="auto"]`).
-    lower.contains("[popover]") || lower.contains("[popover=")
+    None
 }
 
-fn rule_targets_overlay(style: &Style, overlay_slots: &std::collections::BTreeSet<&str>) -> bool {
-    if let Some(StyleScope::ActorIsolated { slots, .. } | StyleScope::Containment { slots, .. }) =
-        &style.scope
-        && !slots.is_empty()
-        && slots
-            .iter()
-            .all(|slot| overlay_slots.contains(slot.as_str()) || is_overlay_slot_name(slot))
-    {
-        return true;
+fn is_positive_popover_attr(attr_inner: &str) -> bool {
+    let inner = attr_inner.trim();
+    if inner.is_empty() {
+        return false;
+    }
+    let name_end = inner
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(inner.len());
+    let attr_name = &inner[..name_end];
+    if !attr_name.eq_ignore_ascii_case("popover") {
+        return false;
+    }
+    let rest = inner[name_end..].trim_start();
+    // Accept `[popover]` presence or exact `[popover=...]` match only.
+    rest.is_empty() || rest.starts_with('=')
+}
+
+/// Parses a single rightmost compound selector into top-level simple selectors
+/// and returns `true` ONLY when it positively targets a native top-layer
+/// surface: a leading `dialog` type selector OR a top-level `[popover]` /
+/// `[popover=...]` attribute selector.
+///
+/// Rejects negations (`:not(dialog)`, `:not([popover])`), relational pseudos
+/// (`:has([popover])`), quoted attribute values (`[data-x="[popover]"]`),
+/// non-popover attribute names (`[data-popover="true"]`), and class/descendant
+/// spoofs.
+fn compound_is_native_top_layer(compound: &str) -> bool {
+    let trimmed = compound.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+
+    // Optional leading type selector (stops at `.`, `#`, `[`, `:`).
+    if !matches!(bytes[0], b'.' | b'#' | b'[' | b':') {
+        let tag_end = trimmed.find(['.', '#', '[', ':']).unwrap_or(trimmed.len());
+        if trimmed[..tag_end].eq_ignore_ascii_case("dialog") {
+            return true;
+        }
+        i = tag_end;
+    }
+
+    // Parse remaining top-level simple selectors in this compound.
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' | b'#' => {
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+            }
+            b'[' => {
+                let Some(close) = find_matching_delim(bytes, i, b'[', b']') else {
+                    return false;
+                };
+                if is_positive_popover_attr(&trimmed[i + 1..close]) {
+                    return true;
+                }
+                i = close + 1;
+            }
+            b':' => {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                }
+                while i < bytes.len() && !matches!(bytes[i], b'(' | b'.' | b'#' | b'[' | b':') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'(' {
+                    let Some(close) = find_matching_delim(bytes, i, b'(', b')') else {
+                        return false;
+                    };
+                    i = close + 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn rule_targets_overlay(
+    style: &Style,
+    overlay_slots: &std::collections::BTreeSet<&str>,
+    overlay_actor_tokens: &std::collections::BTreeSet<String>,
+) -> bool {
+    match &style.scope {
+        Some(StyleScope::ActorIsolated { slots, .. } | StyleScope::Containment { slots, .. })
+            if !slots.is_empty()
+                && slots
+                    .iter()
+                    .all(|slot| overlay_slots.contains(slot.as_str())) =>
+        {
+            return true;
+        }
+        Some(StyleScope::Token(tok)) if overlay_actor_tokens.contains(tok) => {
+            return true;
+        }
+        _ => {}
     }
 
     // Every comma-separated selector in the rule must have a rightmost (target)
     // compound that is a native top-layer surface (`dialog` or `[popover]`),
-    // preventing class-name spoofing (`.ui-overlay`) or descendant escapes (`dialog .spoof`).
+    // preventing class-name spoofing (`.ui-overlay`), `:not(dialog)`,
+    // `[data-x="[popover]"]`, or descendant escapes (`dialog .spoof`).
     let Ok(groups) = syntax::split(&style.selector, ',') else {
         return false;
     };
@@ -302,9 +456,19 @@ fn rule_targets_overlay(style: &Style, overlay_slots: &std::collections::BTreeSe
             .all(|group| compound_is_native_top_layer(rightmost_compound(group)))
 }
 
+const MAX_STRICT_VAR_CANDIDATES: usize = 64;
+
 /// Expands a CSS property value through any `var(--name[, fallback])` references
-/// against `vars`. Returns `None` if any referenced variable is unresolved,
-/// cyclic, exceeds depth bounds, or cannot be statically proven safe.
+/// against `vars`.
+///
+/// Under `--strict-css`, custom properties may be defined in narrower selectors,
+/// `@media` blocks, or dark themes and remain unset at runtime on another
+/// element. Therefore whenever a `var(--name, fallback)` has a fallback, BOTH
+/// all matching definitions in `vars` (case-sensitive `--Foo` != `--foo`) AND
+/// the fallback expression are evaluated and checked. Returns `None` (fails
+/// closed) if any referenced variable without fallback is undefined, any
+/// fallback is empty, any branch is cyclic/unresolved, or candidate expansion
+/// exceeds depth/count bounds.
 fn resolve_possible_values(
     raw: &str,
     vars: &std::collections::BTreeMap<String, Vec<String>>,
@@ -315,35 +479,44 @@ fn resolve_possible_values(
         return None;
     }
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     let lower = trimmed.to_ascii_lowercase();
     if !lower.contains("var(") {
         return Some(vec![trimmed.to_owned()]);
     }
-    // Only admit direct `var(--name)` or `var(--name, fallback)` expressions
-    // when statically resolving strict-mode positioning/layering properties;
-    // any complex/mixed expression fails closed (`None`).
-    let inner = lower
-        .starts_with("var(")
-        .then(|| trimmed.get(4..trimmed.len().checked_sub(1)?))
-        .flatten()?;
+    // Only admit a single top-level `var(--name)` or `var(--name, fallback)`
+    // expression whose closing `)` matches the opening `var(`; any complex or
+    // mixed expression (e.g. `var(--a) var(--b)`) fails closed (`None`).
+    if !lower.starts_with("var(") {
+        return None;
+    }
+    let after_open = trimmed.get(4..)?;
+    let close_pos = syntax::until(after_open, ')').ok()??;
+    if close_pos + 1 != after_open.len() {
+        return None;
+    }
+    let inner = &after_open[..close_pos];
     let (var_name_raw, fallback_raw) = match syntax::until(inner, ',').ok()? {
         Some(pos) => (&inner[..pos], Some(inner[pos + 1..].trim())),
         None => (inner, None),
     };
     let var_name = var_name_raw.trim();
-    if !var_name.starts_with("--") || !active.insert(var_name.to_owned()) {
+    if !var_name.starts_with("--") || var_name.len() <= 2 || !active.insert(var_name.to_owned()) {
         return None;
     }
+
     let mut resolved = Vec::new();
     let mut ok = true;
-    if let Some(defs) = vars.get(var_name)
-        && !defs.is_empty()
-    {
+    let has_defs = vars.get(var_name).is_some_and(|defs| !defs.is_empty());
+
+    if let Some(defs) = vars.get(var_name) {
         for def in defs {
             match resolve_possible_values(def, vars, depth + 1, active) {
                 Some(vals) => {
                     resolved.extend(vals);
-                    if resolved.len() > 64 {
+                    if resolved.len() > MAX_STRICT_VAR_CANDIDATES {
                         ok = false;
                         break;
                     }
@@ -354,14 +527,23 @@ fn resolve_possible_values(
                 }
             }
         }
-    } else if let Some(fb) = fallback_raw {
+    }
+
+    if ok && let Some(fb) = fallback_raw {
         match resolve_possible_values(fb, vars, depth + 1, active) {
-            Some(vals) => resolved.extend(vals),
+            Some(vals) => {
+                resolved.extend(vals);
+                if resolved.len() > MAX_STRICT_VAR_CANDIDATES {
+                    ok = false;
+                }
+            }
             None => ok = false,
         }
-    } else {
+    } else if !has_defs {
+        // Undefined custom property with no fallback -> fail closed.
         ok = false;
     }
+
     active.remove(var_name);
     if ok && !resolved.is_empty() {
         Some(resolved)

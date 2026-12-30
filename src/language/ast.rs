@@ -486,6 +486,8 @@ pub enum LayoutNode {
     },
     ActorSlot {
         name: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        overlay: bool,
         span: Span,
     },
 }

@@ -4533,6 +4533,31 @@ fn emit_bundle_scoped(
     #[cfg(test)]
     LAST_ACTOR_SLICE_ENCODE_COUNT.with(|c| c.set(0));
 
+    if options.strict_css && !checked.check_options.strict_css {
+        crate::css::strict::validate_program(&checked.program).map_err(|diagnostic| {
+            diagnostic
+                .with_fallback_span(checked.program.span)
+                .locate(&checked.program.sources)
+        })?;
+    }
+    let enforced_a11y_ledger = if options.require_wcag_aa && !checked.check_options.require_wcag_aa
+    {
+        let locale = policy
+            .and_then(|p| p.formatting.as_ref())
+            .map(|f| f.locale.as_str())
+            .unwrap_or("en");
+        let (a11y_diags, ledger) =
+            crate::analysis::a11y::analyse_ir(&checked.program, &checked.ir, locale, true);
+        if let Some(first) = a11y_diags.into_iter().next() {
+            return Err(first
+                .with_fallback_span(checked.program.span)
+                .locate(&checked.program.sources));
+        }
+        Some(ledger)
+    } else {
+        None
+    };
+
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
     }
@@ -4993,7 +5018,7 @@ fn emit_bundle_scoped(
         broker_policy: derived.policy,
         broker_plans: derived.plans,
         warnings,
-        a11y_ledger: checked.a11y_ledger().clone(),
+        a11y_ledger: enforced_a11y_ledger.unwrap_or_else(|| checked.a11y_ledger().clone()),
     })
 }
 

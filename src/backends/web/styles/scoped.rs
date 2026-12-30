@@ -590,16 +590,3 @@ fn rewrite_compound(compound: &str, attr_selector: &str) -> String {
         None => format!("{compound}{attr_selector}"),
     }
 }
-
-/// Returns whether a layout slot name or selector targets an overlay/dialog
-/// slot (used by `--strict-css` for `position: fixed` and `z-index`).
-pub(crate) fn is_overlay_slot_name(slot: &str) -> bool {
-    let lower = slot.to_ascii_lowercase();
-    lower.contains("overlay")
-        || lower.contains("dialog")
-        || lower.contains("modal")
-        || lower.contains("drawer")
-        || lower.contains("popover")
-        || lower.contains("toast")
-        || lower.contains("banner")
-}

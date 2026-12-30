@@ -1,7 +1,7 @@
 use wodget::{
     check::{CheckOptions, Policy, check_profile, check_profile_with_options},
     compile, css, parser,
-    wasm::{WasmEmitOptions, compile_wasm},
+    wasm::{self, WasmEmitOptions, compile_wasm},
     web::{self, profile::Profile},
 };
 
@@ -292,7 +292,7 @@ app "StrictGood" {
   layout workspace {
     <main>
       <actor-slot name="content" />
-      <actor-slot name="dialog_overlay" />
+      <actor-slot name="dialog_overlay" overlay="true" />
     </main>
   }
   style {
@@ -986,4 +986,420 @@ app "SlotFallbackScoping" {
         Some(main_tok.as_str()),
         "caller-supplied slot fill must retain caller's scope token"
     );
+}
+
+#[test]
+fn p1_1_explicit_overlay_slots_and_strict_top_layer_selectors() {
+    let strict_opts = CheckOptions {
+        strict_css: true,
+        require_wcag_aa: false,
+    };
+
+    // 1. Slot named `dialog_overlay` WITHOUT `overlay="true"` must NOT grant overlay privileges.
+    let heuristic_slot = r#"
+app "HeuristicSlotRejected" {
+  layout workspace {
+    <main>
+      <actor-slot name="dialog_overlay" />
+    </main>
+  }
+  actor modal isolated_style {
+    style {
+      .panel { position: fixed; z-index: 100; }
+    }
+    view in dialog_overlay { <div class="panel">Not overlay</div> }
+  }
+}
+"#;
+    let err = check_profile_with_options(
+        &parser::parse(heuristic_slot).unwrap(),
+        &empty_policy(&["modal"]),
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("slot name heuristic must not grant overlay privileges");
+    assert_eq!(err.code, "STRICT_CSS_POSITION_FIXED");
+
+    // 2. Explicit `overlay="false"` also denies overlay privileges; invalid value fails parse.
+    let explicit_false = r#"
+app "ExplicitFalseSlot" {
+  layout workspace {
+    <main>
+      <actor-slot name="modal" overlay="false" />
+    </main>
+  }
+  actor modal isolated_style {
+    style { .panel { z-index: 50; } }
+    view in modal { <div class="panel">No</div> }
+  }
+}
+"#;
+    let err_false = check_profile_with_options(
+        &parser::parse(explicit_false).unwrap(),
+        &empty_policy(&["modal"]),
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("overlay=\"false\" must deny arbitrary z-index");
+    assert_eq!(err_false.code, "STRICT_CSS_Z_INDEX");
+
+    let bad_overlay_attr = r#"
+app "BadOverlayAttr" {
+  layout workspace {
+    <main><actor-slot name="modal" overlay="yes" /></main>
+  }
+  actor modal { view in modal { <div>No</div> } }
+}
+"#;
+    assert!(
+        parser::parse(bad_overlay_attr).is_err(),
+        "non-boolean actor-slot overlay attribute must be rejected"
+    );
+
+    // 3. Explicit `overlay="true"` on an arbitrary slot name admits both isolated_style and scoped actor rules.
+    let explicit_true = r#"
+app "ExplicitTrueSlot" {
+  layout workspace {
+    <main>
+      <actor-slot name="custom_panel" overlay="true" />
+      <actor-slot name="toast_zone" overlay="true" />
+    </main>
+  }
+  actor panel isolated_style {
+    style { .box { position: fixed; z-index: 200; } }
+    view in custom_panel { <div class="box">Overlay</div> }
+  }
+  actor scoped_toast {
+    scoped style { .msg { position: fixed; z-index: 300; } }
+    view in toast_zone { <div class="msg">Toast</div> }
+  }
+}
+"#;
+    check_profile_with_options(
+        &parser::parse(explicit_true).unwrap(),
+        &empty_policy(&["panel", "scoped_toast"]),
+        Profile::Uix1,
+        strict_opts,
+    )
+    .expect("explicit overlay=\"true\" slots must admit fixed/z-index");
+
+    // 4. Multi-surface actor mixing one overlay="true" slot and one regular slot must be REJECTED.
+    let mixed_surfaces = r#"
+app "MixedSurfacesRejected" {
+  layout workspace {
+    <main>
+      <actor-slot name="sheet" overlay="true" />
+      <actor-slot name="body" />
+    </main>
+  }
+  actor hybrid isolated_style {
+    style { .box { position: fixed; z-index: 50; } }
+    view in sheet { <div class="box">Sheet</div> }
+    view in body { <div class="box">Body</div> }
+  }
+}
+"#;
+    let err_mixed = check_profile_with_options(
+        &parser::parse(mixed_surfaces).unwrap(),
+        &empty_policy(&["hybrid"]),
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("multi-surface actor with any non-overlay slot must be rejected");
+    assert_eq!(err_mixed.code, "STRICT_CSS_POSITION_FIXED");
+
+    // 5. Multi-surface actor whose EVERY slot is overlay="true" is ADMITTED.
+    let all_overlay_surfaces = r#"
+app "AllOverlaySurfaces" {
+  layout workspace {
+    <main>
+      <actor-slot name="sheet" overlay="true" />
+      <actor-slot name="backdrop" overlay="true" />
+    </main>
+  }
+  actor hybrid isolated_style {
+    style { .box { position: fixed; z-index: 50; } }
+    view in sheet { <div class="box">Sheet</div> }
+    view in backdrop { <div class="box">Backdrop</div> }
+  }
+}
+"#;
+    check_profile_with_options(
+        &parser::parse(all_overlay_surfaces).unwrap(),
+        &empty_policy(&["hybrid"]),
+        Profile::Uix1,
+        strict_opts,
+    )
+    .expect("multi-surface actor targeting only overlay=\"true\" slots must pass");
+
+    // 6. Strict top-layer selector parsing: reject :not(dialog), :not([popover]),
+    //    :has([popover]), [data-x="[popover]"], [data-popover="true"], mixed comma lists.
+    let mut base_prog = parser::parse(
+        r#"app "TopLayerSelectors" { layout workspace; style { .x { position: relative; } } actor main { view { <div class="x">X</div> } } }"#,
+    )
+    .unwrap();
+    for bad_sel in [
+        ":not(dialog)",
+        ":not([popover])",
+        "div:not([popover])",
+        "div:has([popover])",
+        r#"[role="[popover]"]"#,
+        r#"div[data-popover="true"]"#,
+        "dialog .spoof",
+        "dialog > .spoof",
+        "dialog, .spoof",
+        "div[popover], span",
+    ] {
+        base_prog.styles[0].selector = bad_sel.into();
+        base_prog.styles[0].properties = vec![("position".into(), "fixed".into())];
+        assert!(
+            css::strict::validate_program(&base_prog).is_err(),
+            "selector `{bad_sel}` must NOT bypass --strict-css position: fixed"
+        );
+    }
+    for good_sel in [
+        "dialog",
+        "dialog.ui-dialog",
+        "dialog[open]::backdrop",
+        "div[popover]",
+        r#"div[popover="manual"]"#,
+        r#"div.menu[ popover = "auto" ]:hover"#,
+        "dialog[open], div[popover]",
+    ] {
+        base_prog.styles[0].selector = good_sel.into();
+        base_prog.styles[0].properties = vec![
+            ("position".into(), "fixed".into()),
+            ("z-index".into(), "40".into()),
+        ];
+        assert!(
+            css::strict::validate_program(&base_prog).is_ok(),
+            "native top-layer selector `{good_sel}` must be admitted under --strict-css"
+        );
+    }
+}
+
+#[test]
+fn p1_2_strict_css_evaluates_var_fallbacks_even_when_defined_and_preserves_case() {
+    let policy = empty_policy(&["main"]);
+    let strict_opts = CheckOptions {
+        strict_css: true,
+        require_wcag_aa: false,
+    };
+
+    // 1. `--pos: relative` defined on `.other`, but `.target` has `var(--pos, fixed)` -> REJECTED!
+    let defined_with_fixed_fallback = r#"
+app "DefinedWithFixedFallback" {
+  layout workspace;
+  style {
+    .other { --pos: relative; }
+    .target { position: var(--pos, fixed); }
+  }
+  actor main { view { <div class="target">T</div> } }
+}
+"#;
+    let err1 = check_profile_with_options(
+        &parser::parse(defined_with_fixed_fallback).unwrap(),
+        &policy,
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("must evaluate fallback even when custom property is defined elsewhere");
+    assert_eq!(err1.code, "STRICT_CSS_POSITION_FIXED");
+
+    // 2. `--z: 1` defined on `.other`, `.target` has `z-index: var(--z, 9999)` -> REJECTED!
+    let defined_with_z_fallback = r#"
+app "DefinedWithZFallback" {
+  layout workspace;
+  style {
+    .other { --z: 1; }
+    .target { z-index: var(--z, 9999); }
+  }
+  actor main { view { <div class="target">T</div> } }
+}
+"#;
+    let err2 = check_profile_with_options(
+        &parser::parse(defined_with_z_fallback).unwrap(),
+        &policy,
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("must reject unsafe z-index fallback even when --z is defined as 1");
+    assert_eq!(err2.code, "STRICT_CSS_Z_INDEX");
+
+    // 3. Nested fallback `var(--a, var(--b, fixed))` where both `--a` and `--b` are `relative` -> REJECTED!
+    let nested_fallback = r#"
+app "NestedFallback" {
+  layout workspace;
+  style {
+    .other { --a: relative; --b: relative; }
+    .target { position: var(--a, var(--b, fixed)); }
+  }
+  actor main { view { <div class="target">T</div> } }
+}
+"#;
+    let err3 = check_profile_with_options(
+        &parser::parse(nested_fallback).unwrap(),
+        &policy,
+        Profile::Uix1,
+        strict_opts,
+    )
+    .err()
+    .expect("must evaluate nested fallbacks");
+    assert_eq!(err3.code, "STRICT_CSS_POSITION_FIXED");
+
+    // 4. Safe definition AND safe fallback -> ADMITTED!
+    let safe_both = r#"
+app "SafeBoth" {
+  layout workspace;
+  style {
+    .other { --pos: relative; --z: 1; }
+    .target { position: var(--pos, relative); z-index: var(--z, 0); }
+  }
+  actor main { view { <div class="target">T</div> } }
+}
+"#;
+    check_profile_with_options(
+        &parser::parse(safe_both).unwrap(),
+        &policy,
+        Profile::Uix1,
+        strict_opts,
+    )
+    .expect("safe defined var + safe fallback must pass");
+
+    // 5. Case-sensitive custom property names: `--Pos` != `--pos`!
+    let mut case_prog = parser::parse(
+        r#"app "CaseVars" { layout workspace; style { .target { position: relative; } } actor main { view { <div class="target">T</div> } } }"#,
+    )
+    .unwrap();
+    case_prog.styles[0].properties = vec![
+        ("--Pos".into(), "fixed".into()),
+        ("position".into(), "var(--pos, relative)".into()),
+    ];
+    assert!(
+        css::strict::validate_program(&case_prog).is_ok(),
+        "--Pos must not collide with lowercase --pos"
+    );
+
+    case_prog.styles[0].properties = vec![
+        ("--Pos".into(), "fixed".into()),
+        ("position".into(), "var(--Pos, relative)".into()),
+    ];
+    assert_eq!(
+        css::strict::validate_program(&case_prog).unwrap_err().code,
+        "STRICT_CSS_POSITION_FIXED"
+    );
+
+    case_prog.styles[0].properties = vec![
+        ("--Pos".into(), "relative".into()),
+        ("position".into(), "var(--pos, fixed)".into()),
+    ];
+    assert_eq!(
+        css::strict::validate_program(&case_prog).unwrap_err().code,
+        "STRICT_CSS_POSITION_FIXED"
+    );
+
+    // 6. Compound expression `var(--a) var(--b)` fails closed.
+    case_prog.styles[0].properties = vec![
+        ("--a".into(), "relative".into()),
+        ("--b".into(), "relative".into()),
+        ("position".into(), "var(--a) var(--b)".into()),
+    ];
+    assert_eq!(
+        css::strict::validate_program(&case_prog).unwrap_err().code,
+        "STRICT_CSS_POSITION_FIXED"
+    );
+}
+
+#[test]
+fn p1_3_public_wasm_emit_entrypoints_enforce_strict_css_and_require_wcag_aa() {
+    let policy = empty_policy(&["main"]);
+
+    // 1. Default-checked program with `position: fixed` rejected by `wasm::emit_bundle` & `emit_bundle_with_approval`
+    let bad_fixed_src = r#"
+app "DirectEmitStrictCss" {
+  layout workspace;
+  style { .spoof { position: fixed; } }
+  actor main { view { <div class="spoof">Spoof</div> } }
+}
+"#;
+    let parsed_fixed = parser::parse(bad_fixed_src).unwrap();
+    let checked_fixed = check_profile(&parsed_fixed, &policy, Profile::Uix1)
+        .expect("default check succeeds without --strict-css");
+    let strict_wasm_opts = WasmEmitOptions {
+        strict_css: true,
+        ..WasmEmitOptions::default()
+    };
+    let err_emit = wasm::emit_bundle(&checked_fixed, Some(&policy), &strict_wasm_opts)
+        .err()
+        .expect("emit_bundle must enforce WasmEmitOptions.strict_css");
+    assert_eq!(err_emit.code, "STRICT_CSS_POSITION_FIXED");
+    assert!(err_emit.line > 0, "diagnostic should be source-located");
+
+    let err_approval =
+        wasm::emit_bundle_with_approval(&checked_fixed, Some(&policy), None, &strict_wasm_opts)
+            .err()
+            .expect("emit_bundle_with_approval must enforce WasmEmitOptions.strict_css");
+    assert_eq!(err_approval.code, "STRICT_CSS_POSITION_FIXED");
+
+    // 2. Default-checked program with unnamed `<button>` rejected by `wasm::emit_bundle` when `require_wcag_aa: true`
+    let bad_a11y_src = r#"
+app "DirectEmitWcag" {
+  layout workspace { <main><actor-slot name="main_slot" /></main> }
+  actor main {
+    view in main_slot {
+      <div>
+        <h1>Title</h1>
+        <button type="button"></button>
+      </div>
+    }
+  }
+}
+"#;
+    let parsed_a11y = parser::parse(bad_a11y_src).unwrap();
+    let checked_a11y = check_profile(&parsed_a11y, &policy, Profile::Uix1)
+        .expect("default check emits warnings without --require-wcag-aa");
+    let wcag_wasm_opts = WasmEmitOptions {
+        require_wcag_aa: true,
+        ..WasmEmitOptions::default()
+    };
+    let err_wcag = wasm::emit_bundle(&checked_a11y, Some(&policy), &wcag_wasm_opts)
+        .err()
+        .expect("emit_bundle must enforce WasmEmitOptions.require_wcag_aa");
+    assert_eq!(err_wcag.code, "A11Y_INTERACTIVE_NAME");
+    assert!(
+        err_wcag.line > 0,
+        "WCAG diagnostic should be source-located"
+    );
+
+    // 3. Default-checked compliant program succeeds under `emit_bundle` with both flags enabled
+    //    and reports `require_wcag_aa: true` on the emitted ledger.
+    let compliant_src = r#"
+app "DirectEmitCompliant" {
+  layout workspace { <main><actor-slot name="main_slot" /></main> }
+  actor main {
+    view in main_slot {
+      <div>
+        <h1>Compliant</h1>
+        <p>Accessible content</p>
+      </div>
+    }
+  }
+}
+"#;
+    let parsed_ok = parser::parse(compliant_src).unwrap();
+    let checked_ok = check_profile(&parsed_ok, &policy, Profile::Uix1).unwrap();
+    let both_opts = WasmEmitOptions {
+        strict_css: true,
+        require_wcag_aa: true,
+        ..WasmEmitOptions::default()
+    };
+    let bundle = wasm::emit_bundle(&checked_ok, Some(&policy), &both_opts)
+        .expect("compliant app must pass direct emit_bundle with strict_css + require_wcag_aa");
+    assert!(bundle.a11y_ledger.require_wcag_aa);
+    assert!(bundle.a11y_ledger.tier1_static.passed);
 }
