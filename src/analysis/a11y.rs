@@ -406,10 +406,16 @@ pub fn analyse_ir(
     for (actor_idx, actor) in ir_program.actors.iter().enumerate() {
         if !actor.view.is_empty() {
             let labels = collect_ir_label_targets(&actor.view, &[]);
-            let controllers = collect_ir_composite_controllers(&actor.view, &[], &actor.actions);
+            let controllers = collect_ir_composite_controllers(
+                &actor.view,
+                &[],
+                &actor.actions,
+                &ir_program.functions,
+            );
             ctx.walk_ir_nodes(
                 &actor.view,
                 actor,
+                &ir_program.functions,
                 "view",
                 &[],
                 &labels,
@@ -425,11 +431,17 @@ pub fn analyse_ir(
                 continue;
             }
             let labels = collect_ir_label_targets(&surface.view, &[]);
-            let controllers = collect_ir_composite_controllers(&surface.view, &[], &actor.actions);
+            let controllers = collect_ir_composite_controllers(
+                &surface.view,
+                &[],
+                &actor.actions,
+                &ir_program.functions,
+            );
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ir_nodes(
                 &surface.view,
                 actor,
+                &ir_program.functions,
                 &branch,
                 &[],
                 &labels,
@@ -1023,11 +1035,13 @@ impl<'a> Collector<'a> {
                                     &surface.view,
                                     &[],
                                     &actor.actions,
+                                    &ir_program.functions,
                                 );
                                 let branch = format!("surface:{}", surface.slot);
                                 self.walk_ir_nodes(
                                     &surface.view,
                                     actor,
+                                    &ir_program.functions,
                                     &branch,
                                     &[],
                                     &labels,
@@ -1118,6 +1132,7 @@ impl<'a> Collector<'a> {
         &mut self,
         nodes: &[ir::Node],
         actor_ir: &ir::Actor,
+        functions: &[ir::Function],
         branch: &str,
         scope_path: &[usize],
         labels: &LabelTargets,
@@ -1361,7 +1376,8 @@ impl<'a> Collector<'a> {
                     {
                         let role = attrs.get("role").copied();
                         let reachable_focus = ir_has_reachable_focus(&attrs, dynamic);
-                        let key_stats = ir_element_key_handler_stats(events, &actor_ir.actions);
+                        let key_stats =
+                            ir_element_key_handler_stats(events, &actor_ir.actions, functions);
                         if let Some(reason) = evaluate_clickable_non_interactive(
                             tag,
                             role,
@@ -1395,6 +1411,7 @@ impl<'a> Collector<'a> {
                         events,
                         scope_path,
                         &actor_ir.actions,
+                        functions,
                         controllers,
                     ) {
                         next_ancestors.push(anc);
@@ -1403,6 +1420,7 @@ impl<'a> Collector<'a> {
                     self.walk_ir_nodes(
                         children,
                         actor_ir,
+                        functions,
                         branch,
                         scope_path,
                         labels,
@@ -1420,6 +1438,7 @@ impl<'a> Collector<'a> {
                         self.walk_ir_nodes(
                             yes,
                             actor_ir,
+                            functions,
                             branch,
                             scope_path,
                             labels,
@@ -1434,6 +1453,7 @@ impl<'a> Collector<'a> {
                         self.walk_ir_nodes(
                             no,
                             actor_ir,
+                            functions,
                             branch,
                             scope_path,
                             labels,
@@ -1457,17 +1477,20 @@ impl<'a> Collector<'a> {
                             yes,
                             scope_path,
                             &actor_ir.actions,
+                            functions,
                         ));
                         let no_ctrls = controllers.union_with(&collect_ir_composite_controllers(
                             no,
                             scope_path,
                             &actor_ir.actions,
+                            functions,
                         ));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
                         self.walk_ir_nodes(
                             yes,
                             actor_ir,
+                            functions,
                             &yes_branch,
                             scope_path,
                             &yes_labels,
@@ -1480,6 +1503,7 @@ impl<'a> Collector<'a> {
                         self.walk_ir_nodes(
                             no,
                             actor_ir,
+                            functions,
                             &no_branch,
                             scope_path,
                             &no_labels,
@@ -1500,6 +1524,7 @@ impl<'a> Collector<'a> {
                         children,
                         scope_path,
                         &actor_ir.actions,
+                        functions,
                     ));
                     // Compute finite 7-bit heading fixpoint across 0, 1, 2+ iterations
                     // before walking `children` once (catching cross-iteration skips
@@ -1519,6 +1544,7 @@ impl<'a> Collector<'a> {
                     self.walk_ir_nodes(
                         children,
                         actor_ir,
+                        functions,
                         &loop_branch,
                         scope_path,
                         &each_labels,
@@ -1534,6 +1560,7 @@ impl<'a> Collector<'a> {
                     self.walk_ir_nodes(
                         children,
                         actor_ir,
+                        functions,
                         branch,
                         scope_path,
                         labels,
@@ -1566,8 +1593,12 @@ impl<'a> Collector<'a> {
                             scope_labels.dynamic_for_refs.insert(exp_k);
                         }
                     }
-                    let mut scope_ctrls =
-                        collect_ir_composite_controllers(children, &child_scope, &actor_ir.actions);
+                    let mut scope_ctrls = collect_ir_composite_controllers(
+                        children,
+                        &child_scope,
+                        &actor_ir.actions,
+                        functions,
+                    );
                     scope_ctrls
                         .static_control_ids
                         .extend(controllers.static_control_ids.iter().cloned());
@@ -1583,6 +1614,7 @@ impl<'a> Collector<'a> {
                     self.walk_ir_nodes(
                         children,
                         actor_ir,
+                        functions,
                         branch,
                         &child_scope,
                         &scope_labels,
@@ -1600,6 +1632,7 @@ impl<'a> Collector<'a> {
                         fallback,
                         scope_path,
                         &actor_ir.actions,
+                        functions,
                     ));
                     let mut fb_main = *has_main;
                     let mut fb_heading = *last_heading;
@@ -1607,6 +1640,7 @@ impl<'a> Collector<'a> {
                     self.walk_ir_nodes(
                         fallback,
                         actor_ir,
+                        functions,
                         &fb_branch,
                         scope_path,
                         &fb_labels,
@@ -4448,6 +4482,87 @@ fn is_composite_child_role(role: &str) -> bool {
     )
 }
 
+fn ir_const_number(expr: &ir::Expr, depth: usize) -> Option<f64> {
+    if depth > 16 {
+        return None;
+    }
+    match &expr.kind {
+        ir::ExprKind::Literal(Value::Number(n)) => Some(*n),
+        ir::ExprKind::Unary(ast::UnaryOp::Negate, inner) => {
+            ir_const_number(inner, depth + 1).map(|n| -n)
+        }
+        _ => None,
+    }
+}
+
+fn ir_tabindex_definitely_negative(expr: &ir::Expr, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(n) = ir_const_number(expr, depth) {
+        return n < 0.0;
+    }
+    match &expr.kind {
+        ir::ExprKind::Literal(Value::Text(s)) => s.trim().parse::<i32>().is_ok_and(|n| n < 0),
+        ir::ExprKind::If(cond, yes, no) => match ir_const_bool(cond) {
+            Some(true) => ir_tabindex_definitely_negative(yes, depth + 1),
+            Some(false) => ir_tabindex_definitely_negative(no, depth + 1),
+            None => {
+                ir_tabindex_definitely_negative(yes, depth + 1)
+                    && ir_tabindex_definitely_negative(no, depth + 1)
+            }
+        },
+        ir::ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|arm| ir_tabindex_definitely_negative(&arm.body, depth + 1))
+        }
+        ir::ExprKind::Let { body, .. } => ir_tabindex_definitely_negative(body, depth + 1),
+        _ => false,
+    }
+}
+
+fn ast_const_number(expr: &ast::Expr, depth: usize) -> Option<f64> {
+    if depth > 16 {
+        return None;
+    }
+    match &expr.kind {
+        ast::ExprKind::Literal(Value::Number(n)) => Some(*n),
+        ast::ExprKind::Unary(ast::UnaryOp::Negate, inner) => {
+            ast_const_number(inner, depth + 1).map(|n| -n)
+        }
+        _ => None,
+    }
+}
+
+fn ast_tabindex_definitely_negative(expr: &ast::Expr, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if let Some(n) = ast_const_number(expr, depth) {
+        return n < 0.0;
+    }
+    match &expr.kind {
+        ast::ExprKind::Literal(Value::Text(s)) => s.trim().parse::<i32>().is_ok_and(|n| n < 0),
+        ast::ExprKind::If(cond, yes, no) => match ast_const_bool(cond) {
+            Some(true) => ast_tabindex_definitely_negative(yes, depth + 1),
+            Some(false) => ast_tabindex_definitely_negative(no, depth + 1),
+            None => {
+                ast_tabindex_definitely_negative(yes, depth + 1)
+                    && ast_tabindex_definitely_negative(no, depth + 1)
+            }
+        },
+        ast::ExprKind::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|arm| ast_tabindex_definitely_negative(&arm.body, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 fn ir_has_reachable_focus(
     attrs: &BTreeMap<&str, &str>,
     dynamic: &BTreeMap<String, ir::Expr>,
@@ -4458,13 +4573,7 @@ fn ir_has_reachable_focus(
         return true;
     }
     if let Some(expr) = dynamic.get("tabindex") {
-        return !matches!(
-            &expr.kind,
-            ir::ExprKind::Literal(Value::Number(n)) if *n < 0.0
-        ) && !matches!(
-            &expr.kind,
-            ir::ExprKind::Literal(Value::Text(s)) if s.trim().parse::<i32>().is_ok_and(|n| n < 0)
-        );
+        return !ir_tabindex_definitely_negative(expr, 0);
     }
     false
 }
@@ -4479,22 +4588,18 @@ fn ast_has_reachable_focus(
         return true;
     }
     if let Some(expr) = dynamic.get("tabindex") {
-        return !matches!(
-            &expr.kind,
-            ast::ExprKind::Literal(Value::Number(n)) if *n < 0.0
-        ) && !matches!(
-            &expr.kind,
-            ast::ExprKind::Unary(ast::UnaryOp::Negate, inner)
-                if matches!(inner.kind, ast::ExprKind::Literal(Value::Number(n)) if n > 0.0)
-        ) && !matches!(
-            &expr.kind,
-            ast::ExprKind::Literal(Value::Text(s)) if s.trim().parse::<i32>().is_ok_and(|n| n < 0)
-        );
+        return !ast_tabindex_definitely_negative(expr, 0);
     }
     false
 }
 
-fn inspect_ir_expr_keys(expr: &ir::Expr, stats: &mut KeyHandlerStats, depth: usize) {
+fn inspect_ir_expr_keys(
+    expr: &ir::Expr,
+    functions: &[ir::Function],
+    stats: &mut KeyHandlerStats,
+    visited_fns: &mut BTreeSet<String>,
+    depth: usize,
+) {
     if depth > 24 {
         return;
     }
@@ -4508,48 +4613,55 @@ fn inspect_ir_expr_keys(expr: &ir::Expr, stats: &mut KeyHandlerStats, depth: usi
                     stats.record_key_literal(s);
                 }
             }
-            inspect_ir_expr_keys(lhs, stats, depth + 1);
-            inspect_ir_expr_keys(rhs, stats, depth + 1);
+            inspect_ir_expr_keys(lhs, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(rhs, functions, stats, visited_fns, depth + 1);
         }
         ir::ExprKind::Unary(_, inner)
         | ir::ExprKind::Field(inner, _)
         | ir::ExprKind::Length(inner) => {
-            inspect_ir_expr_keys(inner, stats, depth + 1);
+            inspect_ir_expr_keys(inner, functions, stats, visited_fns, depth + 1);
         }
         ir::ExprKind::If(c, y, n) => {
-            inspect_ir_expr_keys(c, stats, depth + 1);
-            inspect_ir_expr_keys(y, stats, depth + 1);
-            inspect_ir_expr_keys(n, stats, depth + 1);
+            inspect_ir_expr_keys(c, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(y, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(n, functions, stats, visited_fns, depth + 1);
         }
         ir::ExprKind::Match { value, arms } => {
-            inspect_ir_expr_keys(value, stats, depth + 1);
+            inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
             for arm in arms {
-                inspect_ir_expr_keys(&arm.body, stats, depth + 1);
+                inspect_ir_expr_keys(&arm.body, functions, stats, visited_fns, depth + 1);
             }
         }
         ir::ExprKind::Let { bindings, body } => {
             for (_, v) in bindings {
-                inspect_ir_expr_keys(v, stats, depth + 1);
+                inspect_ir_expr_keys(v, functions, stats, visited_fns, depth + 1);
             }
-            inspect_ir_expr_keys(body, stats, depth + 1);
+            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
         }
-        ir::ExprKind::Call(_, args)
-        | ir::ExprKind::List(args)
-        | ir::ExprKind::UserCall {
-            arguments: args, ..
-        } => {
+        ir::ExprKind::Call(_, args) | ir::ExprKind::List(args) => {
             for a in args {
-                inspect_ir_expr_keys(a, stats, depth + 1);
+                inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
+            }
+        }
+        ir::ExprKind::UserCall { name, arguments } => {
+            for a in arguments {
+                inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
+            }
+            if visited_fns.insert(name.clone()) {
+                if let Some(func) = functions.iter().find(|f| f.name == *name) {
+                    inspect_ir_expr_keys(&func.body, functions, stats, visited_fns, depth + 1);
+                }
+                visited_fns.remove(name);
             }
         }
         ir::ExprKind::Record(fields) => {
             for (_, v) in fields {
-                inspect_ir_expr_keys(v, stats, depth + 1);
+                inspect_ir_expr_keys(v, functions, stats, visited_fns, depth + 1);
             }
         }
         ir::ExprKind::Transform { items, body, .. } => {
-            inspect_ir_expr_keys(items, stats, depth + 1);
-            inspect_ir_expr_keys(body, stats, depth + 1);
+            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
         }
         ir::ExprKind::Fold {
             items,
@@ -4557,24 +4669,30 @@ fn inspect_ir_expr_keys(expr: &ir::Expr, stats: &mut KeyHandlerStats, depth: usi
             body,
             ..
         } => {
-            inspect_ir_expr_keys(items, stats, depth + 1);
-            inspect_ir_expr_keys(initial, stats, depth + 1);
-            inspect_ir_expr_keys(body, stats, depth + 1);
+            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(initial, functions, stats, visited_fns, depth + 1);
+            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
         }
         ir::ExprKind::PairTransform {
             items, other, body, ..
         } => {
-            inspect_ir_expr_keys(items, stats, depth + 1);
+            inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
             if let Some(o) = other {
-                inspect_ir_expr_keys(o, stats, depth + 1);
+                inspect_ir_expr_keys(o, functions, stats, visited_fns, depth + 1);
             }
-            inspect_ir_expr_keys(body, stats, depth + 1);
+            inspect_ir_expr_keys(body, functions, stats, visited_fns, depth + 1);
         }
         _ => {}
     }
 }
 
-fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, depth: usize) {
+fn inspect_ir_stmts_keys(
+    stmts: &[ir::Statement],
+    functions: &[ir::Function],
+    stats: &mut KeyHandlerStats,
+    visited_fns: &mut BTreeSet<String>,
+    depth: usize,
+) {
     if depth > 24 {
         return;
     }
@@ -4590,7 +4708,7 @@ fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, d
                 argument: value, ..
             } => {
                 stats.has_effect = true;
-                inspect_ir_expr_keys(value, stats, depth + 1);
+                inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
             }
             ir::Statement::Emit {
                 argument,
@@ -4598,9 +4716,9 @@ fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, d
                 ..
             } => {
                 stats.has_effect = true;
-                inspect_ir_expr_keys(argument, stats, depth + 1);
+                inspect_ir_expr_keys(argument, functions, stats, visited_fns, depth + 1);
                 for a in arguments {
-                    inspect_ir_expr_keys(a, stats, depth + 1);
+                    inspect_ir_expr_keys(a, functions, stats, visited_fns, depth + 1);
                 }
             }
             ir::Statement::ResourceCommand { .. }
@@ -4611,20 +4729,20 @@ fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, d
                 stats.has_effect = true;
             }
             ir::Statement::For { items, body, .. } => {
-                inspect_ir_expr_keys(items, stats, depth + 1);
-                inspect_ir_stmts_keys(body, stats, depth + 1);
+                inspect_ir_expr_keys(items, functions, stats, visited_fns, depth + 1);
+                inspect_ir_stmts_keys(body, functions, stats, visited_fns, depth + 1);
             }
             ir::Statement::If {
                 condition, yes, no, ..
             } => {
-                inspect_ir_expr_keys(condition, stats, depth + 1);
-                inspect_ir_stmts_keys(yes, stats, depth + 1);
-                inspect_ir_stmts_keys(no, stats, depth + 1);
+                inspect_ir_expr_keys(condition, functions, stats, visited_fns, depth + 1);
+                inspect_ir_stmts_keys(yes, functions, stats, visited_fns, depth + 1);
+                inspect_ir_stmts_keys(no, functions, stats, visited_fns, depth + 1);
             }
             ir::Statement::Match { value, arms, .. } => {
-                inspect_ir_expr_keys(value, stats, depth + 1);
+                inspect_ir_expr_keys(value, functions, stats, visited_fns, depth + 1);
                 for arm in arms {
-                    inspect_ir_stmts_keys(&arm.body, stats, depth + 1);
+                    inspect_ir_stmts_keys(&arm.body, functions, stats, visited_fns, depth + 1);
                 }
             }
         }
@@ -4634,16 +4752,18 @@ fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, d
 fn ir_element_key_handler_stats(
     events: &BTreeMap<String, ir::Event>,
     actions: &[ir::Action],
+    functions: &[ir::Function],
 ) -> KeyHandlerStats {
     let mut total = KeyHandlerStats::default();
+    let mut visited_fns = BTreeSet::new();
     for key_ev in ["keydown", "textkeydown"] {
         if let Some(ev) = events.get(key_ev) {
             total.present = true;
             for arg in &ev.arguments {
-                inspect_ir_expr_keys(arg, &mut total, 0);
+                inspect_ir_expr_keys(arg, functions, &mut total, &mut visited_fns, 0);
             }
             if let Some(action) = actions.iter().find(|a| a.name == ev.action) {
-                inspect_ir_stmts_keys(&action.body, &mut total, 0);
+                inspect_ir_stmts_keys(&action.body, functions, &mut total, &mut visited_fns, 0);
             }
         }
     }
@@ -4836,6 +4956,7 @@ fn collect_ir_composite_controllers_into(
     nodes: &[ir::Node],
     scope_path: &[usize],
     actions: &[ir::Action],
+    functions: &[ir::Function],
     out: &mut CompositeControllers,
 ) {
     for node in nodes {
@@ -4857,7 +4978,7 @@ fn collect_ir_composite_controllers_into(
                 let has_activedescendant = attributes.contains_key("aria-activedescendant")
                     || dynamic.contains_key("aria-activedescendant");
                 if focusable && has_activedescendant {
-                    let stats = ir_element_key_handler_stats(events, actions);
+                    let stats = ir_element_key_handler_stats(events, actions, functions);
                     if stats.supports_composite_management("listbox") {
                         if let Some(ctrl_id) = attributes.get("aria-controls") {
                             for id in ctrl_id.split_whitespace() {
@@ -4873,10 +4994,14 @@ fn collect_ir_composite_controllers_into(
                         }
                     }
                 }
-                collect_ir_composite_controllers_into(children, scope_path, actions, out);
+                collect_ir_composite_controllers_into(
+                    children, scope_path, actions, functions, out,
+                );
             }
             ir::Node::Fragment { children, .. } => {
-                collect_ir_composite_controllers_into(children, scope_path, actions, out);
+                collect_ir_composite_controllers_into(
+                    children, scope_path, actions, functions, out,
+                );
             }
             ir::Node::Scope {
                 instance,
@@ -4886,7 +5011,8 @@ fn collect_ir_composite_controllers_into(
             } => {
                 let mut child_scope = scope_path.to_vec();
                 child_scope.push(instance.0);
-                let child = collect_ir_composite_controllers(children, &child_scope, actions);
+                let child =
+                    collect_ir_composite_controllers(children, &child_scope, actions, functions);
                 out.static_control_ids
                     .extend(child.static_control_ids.iter().cloned());
                 for alias in reference_aliases {
@@ -4902,11 +5028,18 @@ fn collect_ir_composite_controllers_into(
             ir::Node::If {
                 condition, yes, no, ..
             } => match ir_const_bool(condition) {
-                Some(true) => collect_ir_composite_controllers_into(yes, scope_path, actions, out),
-                Some(false) => collect_ir_composite_controllers_into(no, scope_path, actions, out),
+                Some(true) => {
+                    collect_ir_composite_controllers_into(yes, scope_path, actions, functions, out)
+                }
+                Some(false) => {
+                    collect_ir_composite_controllers_into(no, scope_path, actions, functions, out)
+                }
                 None => {
-                    let both = collect_ir_composite_controllers(yes, scope_path, actions)
-                        .intersect_with(&collect_ir_composite_controllers(no, scope_path, actions));
+                    let both =
+                        collect_ir_composite_controllers(yes, scope_path, actions, functions)
+                            .intersect_with(&collect_ir_composite_controllers(
+                                no, scope_path, actions, functions,
+                            ));
                     out.static_control_ids.extend(both.static_control_ids);
                     out.dynamic_control_refs.extend(both.dynamic_control_refs);
                 }
@@ -4923,9 +5056,10 @@ fn collect_ir_composite_controllers(
     nodes: &[ir::Node],
     scope_path: &[usize],
     actions: &[ir::Action],
+    functions: &[ir::Function],
 ) -> CompositeControllers {
     let mut out = CompositeControllers::default();
-    collect_ir_composite_controllers_into(nodes, scope_path, actions, &mut out);
+    collect_ir_composite_controllers_into(nodes, scope_path, actions, functions, &mut out);
     out
 }
 
@@ -5024,6 +5158,7 @@ fn collect_ast_composite_controllers(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ir_composite_ancestor(
     tag: &str,
     attrs: &BTreeMap<&str, &str>,
@@ -5031,13 +5166,14 @@ fn ir_composite_ancestor(
     events: &BTreeMap<String, ir::Event>,
     scope_path: &[usize],
     actions: &[ir::Action],
+    functions: &[ir::Function],
     controllers: &CompositeControllers,
 ) -> Option<CompositeAncestor> {
     let role = attrs.get("role").copied()?;
     if !is_composite_container_role(role) {
         return None;
     }
-    let key_stats = ir_element_key_handler_stats(events, actions);
+    let key_stats = ir_element_key_handler_stats(events, actions, functions);
     let managed_roving_keyboard = key_stats.supports_composite_management(role);
     let focusable =
         wodget_dom_vocab::is_interactive_html_tag(tag) || ir_has_reachable_focus(attrs, dynamic);

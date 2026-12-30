@@ -2165,6 +2165,142 @@ app "BranchMissingKey" {
             .code,
         "A11Y_CLICKABLE_NON_INTERACTIVE"
     );
+
+    // 8. Negative dynamic `tabindex={-1}` (parsed as `Unary(Negate, 1)`) must NOT count as
+    //    Tab-reachable focus in IR or AST (standalone, all-negative roving, and activedescendant).
+    let neg_tabindex_standalone = r#"
+app "UnreachableNegTabindex" {
+  layout workspace;
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") { set n = n + 1; }
+    }
+    view {
+      <div role="button" tabindex={-1} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(neg_tabindex_standalone, &["main"])
+            .expect_err("standalone tabindex={-1} must fail in IR")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_neg1, _) = analyse_ast(&parser::parse(neg_tabindex_standalone).unwrap(), "en", true);
+    assert!(
+        ast_neg1
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    let neg_tabindex_roving = r#"
+app "AllNegativeRovingMenu" {
+  layout workspace;
+  actor main {
+    state active: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_menu_key(k: text) {
+      if (k == "ArrowDown") { set active = 1; }
+      if (k == "ArrowUp") { set active = 0; }
+      if (k == "Enter" || k == " ") { set chosen = active; }
+    }
+    view {
+      <div role="menu" aria-label="Actions" on:keydown={on_menu_key(event.key)}>
+        <div role="menuitem" tabindex={-1} on:click={pick(0)}>Open</div>
+        <div role="menuitem" tabindex={if active == 1 then -1 else -2} on:click={pick(1)}>Close</div>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(neg_tabindex_roving, &["main"])
+            .expect_err("composite menu items with only negative tabindex must fail in IR")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_neg2, _) = analyse_ast(&parser::parse(neg_tabindex_roving).unwrap(), "en", true);
+    assert!(
+        ast_neg2
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    let neg_tabindex_activedescendant = r#"
+app "UnreachableActivedescendantListbox" {
+  layout workspace;
+  actor main {
+    ref opt0: element_ref<option>;
+    ref opt1: element_ref<option>;
+    state active: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_list_key(k: text) {
+      if (k == "ArrowDown") { set active = 1; }
+      if (k == "ArrowUp") { set active = 0; }
+      if (k == "Enter" || k == " ") { set chosen = active; }
+    }
+    view {
+      <div role="listbox" aria-label="Choices" tabindex={-1} aria-activedescendant={if active == 0 then opt0 else opt1} on:keydown={on_list_key(event.key)}>
+        <div ref={opt0} role="option" aria-selected={active == 0} on:click={pick(0)}>One</div>
+        <div ref={opt1} role="option" aria-selected={active == 1} on:click={pick(1)}>Two</div>
+      </div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(neg_tabindex_activedescendant, &["main"])
+            .expect_err("listbox with tabindex={-1} and aria-activedescendant must fail in IR")
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_neg3, _) = analyse_ast(
+        &parser::parse(neg_tabindex_activedescendant).unwrap(),
+        "en",
+        true,
+    );
+    assert!(
+        ast_neg3
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 9. User helper function called from on:keydown (`ir::ExprKind::UserCall`) must pass
+    //    equally in both IR and AST.
+    let helper_fn_keydown = r#"
+app "HelperFnKeydown" {
+  layout workspace;
+  fn is_activate_key(k: text) -> bool = k == "Enter" || k == " ";
+  actor main {
+    state n: number = 0;
+    action save() { set n = n + 1; }
+    action on_key(k: text) {
+      if (is_activate_key(k)) { set n = n + 1; }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(helper_fn_keydown, &["main"])
+            .expect("helper-delegating on:keydown must pass in IR")
+            .tier1_static
+            .passed
+    );
+    let (ast_helper, _) = analyse_ast(&parser::parse(helper_fn_keydown).unwrap(), "en", true);
+    assert!(
+        !ast_helper
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE"),
+        "helper-delegating on:keydown must pass in AST: {ast_helper:?}"
+    );
 }
 
 #[test]
