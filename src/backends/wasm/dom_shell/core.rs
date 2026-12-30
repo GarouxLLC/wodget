@@ -1617,8 +1617,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         mem: null,
         capFlags: 1,
         nodes: new Map(),
-        nodeChildren: new Map(),
-        nodeParent: new Map(),
+        ...newFrameState(),
         listeners: new Map(),
         nodeListeners: new Map(),
         hostViews: new Map(),
@@ -1657,8 +1656,7 @@ pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  const declaredIsolatio
         slot.mod = null;
         slot.wirBytes = null;
         slot.nodes.clear();
-        slot.nodeChildren.clear();
-        slot.nodeParent.clear();
+        clearFrameState(slot);
         slot.listeners.clear();
         slot.nodeListeners.clear();
         slot.hostViews.clear();
@@ -1864,8 +1862,6 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   let activeNativeEvent = null;
 
   const nodes = new Map();
-  const nodeChildren = new Map();
-  const nodeParent = new Map();
   const actorRoots = new Map();
   const layoutSlots = new Map();
   const hostSurfaceSlots = new Map();
@@ -1895,6 +1891,40 @@ pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
   const strictHydrateCommentSwaps = [];
   const strictSwapRollbacks = [];
   let preserveDomOnUnmount = false;
+"#;
+
+pub(super) const IMMEDIATE_DOM: &str = r#"
+  function deferObservation(){ return false; }
+  const nodeChildren = new Map();
+  const nodeParent = new Map();
+  function disposeFrameSession() {
+    nodeChildren.clear();
+    nodeParent.clear();
+  }
+  function registerFrameSlots(bytes) {
+    return callWasm(brokerEx, 'broker', 'broker_init_dom_slots', bytes);
+  }
+"#;
+
+pub(super) const IMMEDIATE_ACTOR_STATE: &str = r#"
+  function newFrameState() {
+    return { nodeChildren: new Map(), nodeParent: new Map() };
+  }
+  function clearFrameState(slot) {
+    slot.nodeChildren.clear();
+    slot.nodeParent.clear();
+  }
+  function actorNodeChildrenMap(actorIdx) {
+    return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
+      ? actorSlots[actorIdx].nodeChildren
+      : nodeChildren;
+  }
+
+  function actorNodeParentMap(actorIdx) {
+    return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
+      ? actorSlots[actorIdx].nodeParent
+      : nodeParent;
+  }
 "#;
 
 pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
@@ -1970,18 +2000,6 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
       ? actorSlots[actorIdx].nodes
       : nodes;
-  }
-
-  function actorNodeChildrenMap(actorIdx) {
-    return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
-      ? actorSlots[actorIdx].nodeChildren
-      : nodeChildren;
-  }
-
-  function actorNodeParentMap(actorIdx) {
-    return (actorIdx !== null && actorIdx !== undefined && actorSlots[actorIdx])
-      ? actorSlots[actorIdx].nodeParent
-      : nodeParent;
   }
 
   function actorListenersMap(actorIdx) {
@@ -2084,8 +2102,7 @@ pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
     try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
     slot.listeners.clear();
     slot.nodeListeners.clear();
-    slot.nodeChildren.clear();
-    slot.nodeParent.clear();
+    clearFrameState(slot);
     try { brokerRetireActor(actorIdx); } catch {}
     try { brokerResetActorDom(actorIdx); } catch {}
     for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
@@ -2802,6 +2819,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
       const actFn = (e) => {
         if (e.defaultPrevented || el.disabled || stats.disposed || isActorFaulted(ownerActor)) return;
         if (isHydrationGateBlocked()) return;
+        if (deferObservation(ownerActor, key, null, null)) return;
         const slotEx = getActorExports(ownerActor);
         if (!slotEx) return;
         const w = new BW(16);
@@ -2830,12 +2848,18 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
       const inFn = (e) => {
         if (stats.disposed || isActorFaulted(ownerActor)) return;
         if (isHydrationGateBlocked()) return;
-        if (!el._fw) { el._fw = true; dispatchJsonEventForActor(ownerActor, lid, { within: true }); }
+        if (!el._fw) {
+          el._fw = true;
+          if (!deferObservation(ownerActor,key,lid,true)) dispatchJsonEventForActor(ownerActor, lid, { within: true });
+        }
       };
       const outFn = (e) => {
         if (stats.disposed || isActorFaulted(ownerActor)) return;
         if (isHydrationGateBlocked()) return;
-        if (el._fw && (!e.relatedTarget || !el.contains(e.relatedTarget))) { el._fw = false; dispatchJsonEventForActor(ownerActor, lid, { within: false }); }
+        if (el._fw && (!e.relatedTarget || !el.contains(e.relatedTarget))) {
+          el._fw = false;
+          if (!deferObservation(ownerActor,key,lid,false)) dispatchJsonEventForActor(ownerActor, lid, { within: false });
+        }
       };
       el.addEventListener('focusin', inFn, { signal: shellDomAbort.signal });
       el.addEventListener('focusout', outFn, { signal: shellDomAbort.signal });
@@ -2848,6 +2872,7 @@ pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMou
         if ((flags & 1) || (flags & 8)) { e.preventDefault(); stats.syncPreventCount += 1; }
         if (flags & 2) e.stopPropagation();
         if (ev === 'input' && el._comp) return;
+        if (deferObservation(ownerActor,key,lid,null,e,ev,flags)) return;
         const slotEx = getActorExports(ownerActor);
         if (!slotEx) return;
         if (ev === 'submit' && el.tagName === 'FORM' && config.profile === 'web-uix-1') {
@@ -3551,7 +3576,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       for (const [na, nb] of nestedPairs) {
         idw.u32(na); idw.u32(nb);
       }
-      const dsRes = callWasm(brokerEx, 'broker', 'broker_init_dom_slots', idw.out());
+      const dsRes = registerFrameSlots(idw.out());
       if (dsRes.rc !== 1) {
         const err = new Error(`SURFACE_INVALID: broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
         err.code = 'SURFACE_INVALID';
@@ -5521,7 +5546,9 @@ pub(super) const MOUNT_APPLY_TELEMETRY_AND_DISPATCH: &str = r#"    const telKey 
 
 pub(super) const MOUNT_APPLY_RETURN_AND_WIRE: &str = r#"    return effects;
   }
+"#;
 
+pub(super) const MOUNT_WIRE: &str = r#"
   function extractRawHeaderPairs(rawHeaders) {
     const out = [];
     if (!rawHeaders) return out;
@@ -5912,8 +5939,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
       slot.mod = null;
       slot.wirBytes = null;
       slot.nodes.clear();
-      slot.nodeChildren.clear();
-      slot.nodeParent.clear();
+      clearFrameState(slot);
       slot.listeners.clear();
       slot.nodeListeners.clear();
       slot.hostViews.clear();
@@ -5966,8 +5992,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitF
       try { brokerResetActorDom(slot.idx); } catch {}
       try { brokerRetireActor(slot.idx); } catch {}
       slot.nodes.clear();
-      slot.nodeChildren.clear();
-      slot.nodeParent.clear();
+      clearFrameState(slot);
       slot.listeners.clear();
       slot.nodeListeners.clear();
       slot.localToShellEffect.clear();
@@ -6042,8 +6067,7 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFli
     }
     try { clearHostSurfaceElements(true, preserveDomOnUnmount); } catch {}
     nodes.clear();
-    nodeChildren.clear();
-    nodeParent.clear();
+    disposeFrameSession();
     actorRoots.clear();
     layoutSlots.clear();
     hostSurfaceSlots.clear();

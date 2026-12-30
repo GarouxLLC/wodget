@@ -24,6 +24,7 @@ mod legacy;
 #[cfg(feature = "minify-js")]
 mod precomputed;
 mod services;
+mod staged;
 mod stream_swap;
 mod tile_map;
 mod timers;
@@ -589,12 +590,33 @@ pub(super) fn push_network_effect_dispatch(out: &mut String, features: DomShellF
 /// Emits the audited default isolated per-actor ES module kernel (`dom-shell.mjs`)
 /// with ZERO legacy shared-VM branches.
 fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
+    emit_isolated_variant(features, false)
+}
+
+/// Experimental in-process CSR emitter for the candidate ABI. Select the
+/// protocol before constructing a bundle. No fallback on failed activation.
+#[doc(hidden)]
+pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
+    let supported = DomShellFeatures {
+        has_per_actor_isolation: true,
+        ..Default::default()
+    };
+    if features != supported {
+        return None;
+    }
+    Some(emit_isolated_variant(features, true))
+}
+
+fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     debug_assert!(features.has_per_actor_isolation);
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
     out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    if staged {
+        out.push_str(&host::codec());
+    }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
         out.push_str(hydrate::TOP_LEVEL_HYDRATE);
@@ -627,6 +649,12 @@ fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
     out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
     out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    if staged {
+        out.push_str(staged::SESSION);
+    } else {
+        out.push_str(core::IMMEDIATE_DOM);
+        out.push_str(core::IMMEDIATE_ACTOR_STATE);
+    }
     out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
     out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
@@ -659,54 +687,59 @@ fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
     out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
-    if features.has_hydration {
-        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
-    }
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
-    if features.has_clipboard_print {
-        out.push_str(
+    if staged {
+        out.push_str(staged::APPLY);
+    } else {
+        out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
+        if features.has_hydration {
+            out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
+        }
+        out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
+        if features.has_clipboard_print {
+            out.push_str(
             "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
         );
-    }
-    out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
-    if features.has_hydration {
-        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
-        // hydration fallback mount before replayEdits) is active.
-        out.push_str(
+        }
+        out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
+        if features.has_hydration {
+            // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
+            // hydration fallback mount before replayEdits) is active.
+            out.push_str(
             "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
         );
-    } else {
-        out.push_str("            el.setAttribute(k, v);\n");
-    }
-    out.push_str(
+        } else {
+            out.push_str("            el.setAttribute(k, v);\n");
+        }
+        out.push_str(
         "            if ((k === 'data-drag-source' || k === 'data-drag-target') && config.dom_shell_features && config.dom_shell_features.has_drag === true) bindDrag(el, id);\n",
     );
-    if features.has_history {
-        out.push_str(
+        if features.has_history {
+            out.push_str(
             "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
         );
-    }
-    if features.has_clipboard_print {
-        out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
-    }
-    out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
-    if features.has_clipboard_print {
-        out.push_str(
+        }
+        if features.has_clipboard_print {
+            out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
+        }
+        out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
+        if features.has_clipboard_print {
+            out.push_str(
             "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
         );
+        }
+        out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
+        if features.has_hydration {
+            out.push_str(hydrate::APPLY_BIND_OPS);
+        }
+        out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
+        out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
+        out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
+        if features.has_hydration {
+            out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
+        }
+        out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
     }
-    out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
-    if features.has_hydration {
-        out.push_str(hydrate::APPLY_BIND_OPS);
-    }
-    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
-    out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
-    out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
-    if features.has_hydration {
-        out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
-    }
-    out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
+    out.push_str(core::MOUNT_WIRE);
 
     // 6. Capabilities & direct brokered fetch
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
@@ -801,6 +834,38 @@ pub fn emit() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_csr_is_opt_in_and_uses_only_projected_commands() {
+        let isolated = DomShellFeatures {
+            has_per_actor_isolation: true,
+            ..Default::default()
+        };
+        let src = emit_staged_csr(isolated).unwrap();
+        for mask in 0..1 << 14 {
+            if mask != isolated.bitmask() {
+                assert!(emit_staged_csr(DomShellFeatures::from_bitmask(mask)).is_none());
+            }
+        }
+        for old in [
+            "nodeParent",
+            "nodeChildren",
+            "actorNodeChildrenMap",
+            "new BR(bytes)",
+            "broker_validate_wfrm(",
+        ] {
+            assert!(
+                !src.contains(old),
+                "old isolated path leaked into staged CSR: {old}"
+            );
+        }
+        for js in [&src, &minify_js(&src, true)] {
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, js, oxc_span::SourceType::mjs()).parse();
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        }
+    }
 
     #[test]
     fn emitted_dom_shell_parses_cleanly_as_es_module_across_feature_combinations() {

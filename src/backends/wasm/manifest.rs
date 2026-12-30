@@ -604,6 +604,8 @@ pub struct WasmManifest {
     pub wfrm_abi_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi_version: Option<u32>,
     pub runtime_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capabilities: Option<u32>,
@@ -4196,6 +4198,7 @@ pub(crate) fn build_manifest_checked(
         dom_vocab_abi_version: Some(DOM_VOCAB_ABI_VERSION),
         wfrm_abi_version: Some(WFRM_ABI_VERSION),
         transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+        host_abi_version: None,
         runtime_profile,
         required_capabilities,
         dom_shell_features,

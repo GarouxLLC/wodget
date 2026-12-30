@@ -125,18 +125,20 @@ impl HostSession {
         self.prepare_with(binding, turn, bytes, Projection::default())
     }
 
-    pub(crate) fn prepare_fixture(
+    pub(crate) fn prepare_csr(
         &mut self,
         binding: Binding,
         turn: u64,
         bytes: &[u8],
+        fixture: bool,
     ) -> Result<Batch, Fault> {
         self.prepare_with(
             binding,
             turn,
             bytes,
             Projection {
-                fixture: true,
+                csr: true,
+                fixture,
                 ..Projection::default()
             },
         )
@@ -222,6 +224,7 @@ pub const MAX_COMMAND_BYTES: usize =
 
 #[derive(Default)]
 pub(crate) struct Projection {
+    pub(crate) csr: bool,
     pub(crate) fixture: bool,
     bytes: Vec<u8>,
 }
@@ -235,7 +238,9 @@ impl Projection {
         operands: &[u8],
         releases: &[u32],
     ) -> Result<(), i32> {
-        if self.fixture && !matches!(tag, 0..=3 | 7..=9) {
+        if (self.fixture && !matches!(tag, 0..=3 | 7..=9))
+            || (self.csr && matches!(tag, 14 | 15 | 17))
+        {
             return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
         }
         let extra = if tag == OP_REMOVE_NODE {

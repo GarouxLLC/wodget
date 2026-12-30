@@ -80,6 +80,7 @@ fn status(out: &mut Vec<u8>, code: i32, index: u32) {
 pub(crate) struct Channel {
     session: Option<HostSession>,
     disposed: bool,
+    fixture: bool,
 }
 
 impl Channel {
@@ -87,6 +88,7 @@ impl Channel {
         Self {
             session: None,
             disposed: false,
+            fixture: false,
         }
     }
     pub(crate) fn is_bound(&self) -> bool {
@@ -131,9 +133,11 @@ impl Channel {
                 return Err(ERR_PROTOCOL);
             }
             let epoch = r.u64()?;
-            if r.byte()? != 1 {
-                return Err(ERR_INVALID_TAG);
-            }
+            let fixture = match r.byte()? {
+                1 => true,
+                2 => false,
+                _ => return Err(ERR_INVALID_TAG),
+            };
             let slots = decode_init_dom_slots(r.payload()?)?;
             let session = HostSession::bind(epoch, slots)?;
             let count = session.dom().actor_count() as u32;
@@ -143,6 +147,7 @@ impl Channel {
             }
             out.extend((MAX_WFRM_BYTES as u32).to_le_bytes());
             out.extend((crate::host_session::MAX_COMMAND_BYTES as u32).to_le_bytes());
+            self.fixture = fixture;
             self.session = Some(session);
             return Ok(BOUND);
         }
@@ -154,7 +159,7 @@ impl Channel {
             };
         };
         match tag {
-            PREPARE => Self::prepare(session, r, out),
+            PREPARE => Self::prepare(session, r, out, self.fixture),
             FINISH => Self::finish(session, r, out),
             DISPOSE => {
                 let scope = match r.byte()? {
@@ -185,6 +190,7 @@ impl Channel {
         session: &mut HostSession,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
+        fixture: bool,
     ) -> Result<u16, i32> {
         let owner = r.binding()?;
         let turn = r.u64()?;
@@ -193,7 +199,7 @@ impl Channel {
             return Err(ERR_INVALID_TAG);
         }
         let bytes = r.payload()?;
-        match session.prepare_fixture(owner, turn, bytes) {
+        match session.prepare_csr(owner, turn, bytes, fixture) {
             Ok(batch) => {
                 binding(out, batch.ticket.binding);
                 out.extend(batch.ticket.turn.to_le_bytes());

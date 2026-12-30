@@ -3822,12 +3822,60 @@ impl WasmBundle {
 
     #[cfg(feature = "wasm-validate")]
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
+        self.attach_local_runtime(runtime_dir, None)
+    }
+
+    /// Development-only WHST profile. Bind the emitter, broker and manifest
+    /// together before publication. A failed selection leaves the bundle intact.
+    #[doc(hidden)]
+    #[cfg(feature = "wasm-validate")]
+    pub fn attach_staged_csr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
+        let manifest = &self.manifest;
+        let shell = dom_shell::emit_staged_csr(manifest.dom_shell_features)
+            .filter(|_| {
+                manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
+                    && manifest.runtime.stream_swap.is_none()
+                    && manifest.host_ops.is_empty()
+                    && manifest.relays.as_ref().is_some_and(|r| {
+                        r.declared_writes.is_empty()
+                            && r.declared_invalidations.is_empty()
+                            && r.op_ids.is_empty()
+                            && r.cap_ids.is_empty()
+                    })
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "unsupported staged CSR profile")
+            })?;
+        let shell = if minify {
+            dom_shell::minify_js(&shell, true)
+        } else {
+            shell
+        };
+        self.attach_local_runtime(runtime_dir, Some(shell))
+    }
+
+    #[cfg(feature = "wasm-validate")]
+    fn attach_local_runtime(
+        &mut self,
+        runtime_dir: &Path,
+        shell: Option<String>,
+    ) -> io::Result<()> {
         let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
             || self.manifest.dom_shell_features.has_per_actor_isolation;
         let enable_ssr = self.manifest.dom_shell_features.has_hydration
             || self.manifest.runtime.stream_swap.is_some();
 
         let mut next_manifest = self.manifest.clone();
+        if let Some(source) = &shell {
+            next_manifest.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
+            next_manifest.artifacts.insert(
+                "dom-shell.mjs".into(),
+                ArtifactDigest {
+                    bytes: source.len(),
+                    sha256: digest(source.as_bytes()),
+                },
+            );
+        }
         let mut required_roles: Vec<(String, WasmRuntimeRole)> = Vec::new();
 
         let broker_fname = local_runtime_filename(&next_manifest.runtime.broker_wasm)
@@ -3984,6 +4032,12 @@ impl WasmBundle {
             let (_, _, parsed) = loaded.get(filename).expect("loaded runtime");
             validate_parsed_wasm_role(parsed, *role, &src.display().to_string())
                 .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+            if let WasmRuntimeRole::Broker { .. } = role
+                && let Some(version) = next_manifest.host_abi_version
+            {
+                validate_host_exports(parsed, version, filename)
+                    .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+            }
         }
 
         let mut next_binary_files = self.binary_files.clone();
@@ -4030,11 +4084,35 @@ impl WasmBundle {
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
 
         // Commit all updates atomically only after every runtime passed validation.
+        if let Some(shell) = shell {
+            self.dom_shell_mjs = shell;
+        }
         self.manifest = next_manifest;
         self.binary_files = next_binary_files;
         self.manifest_json = next_manifest_json;
         Ok(())
     }
+}
+
+#[cfg(feature = "wasm-validate")]
+fn validate_host_exports(
+    parsed: &ParsedWasmModule,
+    version: u32,
+    label: &str,
+) -> Result<(), String> {
+    use wasmparser::ValType::I32;
+    let idx = require_wasm_func_export(parsed, "broker_host_abi_version", &[], &[I32], label)?;
+    if version != u32::from(wodget_dom_vocab::host::VERSION)
+        || parsed.func_const_i32(idx) != Some(version)
+    {
+        return Err(format!(
+            "{label}: incompatible broker_host_abi_version (expected {version})"
+        ));
+    }
+    for name in ["broker_host_input_ptr", "broker_host_step"] {
+        require_wasm_func_export(parsed, name, &[I32], &[I32], label)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "wasm-validate")]

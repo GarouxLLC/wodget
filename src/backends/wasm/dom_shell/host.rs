@@ -5,6 +5,12 @@ use std::fmt::Write;
 use wodget_dom_vocab::host::*;
 
 pub fn emit() -> String {
+    let mut out = codec();
+    out.push_str(FIXTURE);
+    out
+}
+
+pub(super) fn codec() -> String {
     let mut out = String::new();
     writeln!(out, "const ABI={VERSION}, BIND={BIND}, PREPARE={PREPARE}, FINISH={FINISH}, DISPOSE={DISPOSE}, BOUND={BOUND}, APPLY={APPLY}, WORK={WORK}, RETIRE={RETIRE}, CLEANUP={CLEANUP};").unwrap();
     out.push_str("function command(tag,r,frame){ switch(tag){\n");
@@ -77,9 +83,9 @@ function channel(ex,metrics){
     return [result,r];
   }
   return {
-    bind(slots){
+    bind(slots,profile=1){
       return call(BIND,13+slots.length,(v,a,p)=>{
-        v.setBigUint64(p,1n,true);a[p+8]=1;v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
+        v.setBigUint64(p,1n,true);a[p+8]=profile;v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
       });
     },
     prepare(owner,turn,frame){
@@ -93,6 +99,9 @@ function channel(ex,metrics){
         a.set(ticket,p);v.setUint32(p+36,i,true);a[p+40]=failed?1:0;
         if(failed){v.setUint32(p+41,i,true);v.setUint32(p+45,1,true);}
       });
+    },
+    retire(owner){
+      return call(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});
     },
     dispose(){
       return call(DISPOSE,5,(v,a,p)=>{a[p]=0;v.setUint32(p+1,0,true);});
@@ -115,6 +124,9 @@ function decodeBatch(r,maxBytes,frame){
   return {ticket,ops};
 }
 
+"#;
+
+const FIXTURE: &str = r#"
 function executor(root,actor,onEvent){
   const nodes=new Map(), listeners=new Map();
   const node=id=>{const el=nodes.get(id);guard(el && (!el.isConnected || root.contains(el)));return el;};

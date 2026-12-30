@@ -322,7 +322,7 @@ admission, including denying `print_page`):
   `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
   evidence only (`W-A1..W-A5`).
 - **Pre-Stage 6C candidate host session (C1).** The development-only
-  `candidate-host` broker exports the WHST v1 fixture interface described in
+  `candidate-host` broker exports the WHST v1 interface described in
   [the implementation spec](pre-stage-6c-dom-shell-spec.md). One session owns
   an isolated DOM namespace table. A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
@@ -331,6 +331,15 @@ admission, including denying `print_page`):
   state and browser writes may already have advanced. Drop an uncertain mount
   without retrying. The CSR fixture accepts only root, element, text, listener,
   insert and removal commands plus timer intents for a recording sink.
+  The bind profile byte selects either that fixture (1) or isolated live
+  CSR (2). Only the development API `WasmBundle::attach_staged_csr` selects
+  the latter. It checks local broker signatures and the static ABI version,
+  then publishes `host_abi_version`, the shell and artifact digests together.
+  Profile 2 allows live DOM commands and rejects adoption. The initial
+  emitter limits selection to the minimal isolated mask without host ops,
+  relay writes, invalidations or provider operations. Browser containment
+  failures are fatal to the binding. Focus and dialog activation follow
+  acknowledgement. These ordering changes require parity review before rollout.
   The loader remains responsible for authentic instance binding and faithful
   delivery. Default bundles still use the 6B immediate validation protocol.
 - **Pre-Stage 6B DOM shell slimming (`src/backends/wasm/dom_shell/{legacy,documents,canvas,canvas_board,force_graph,tile_map,drag}.rs`, `crates/fetch-broker-wasm/src/transport.rs`, `docs/pre-stage-6b-benchmarks.md`):**

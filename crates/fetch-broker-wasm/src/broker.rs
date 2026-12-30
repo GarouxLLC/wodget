@@ -281,7 +281,9 @@ impl Broker {
 
     pub fn reset(&mut self) -> i32 {
         self.output.clear();
-        self.host = crate::host_wire::Channel::new();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.relay_session = None;
         self.host_op_session = None;
         self.replay_ops = None;
@@ -302,6 +304,9 @@ impl Broker {
 
     pub fn init_bytes_with_mode(&mut self, bytes: &[u8], query_only: bool) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.relay_session = None;
         self.host_op_session = None;
         self.replay_ops = None;

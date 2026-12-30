@@ -89,6 +89,8 @@ fn timer_disclosed_only_on_matching_finish() {
 #[test]
 fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
     let mut b = bound();
+    assert_eq!(b.reset(), ERR_PROTOCOL);
+    assert_eq!(b.init_bytes(&[]), ERR_PROTOCOL);
     assert_eq!(b.init_dom_slots_bytes(&slots()), ERR_PROTOCOL);
     assert!(b.output().is_empty());
     assert_eq!(b.host_step_bytes(&bind()), ERR_PROTOCOL);
@@ -111,6 +113,28 @@ fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
     let mut old = Broker::new();
     assert_eq!(old.init_dom_slots_bytes(&slots()), 1);
     assert_eq!(old.host_step_bytes(&bind()), ERR_PROTOCOL);
+}
+
+#[test]
+fn live_csr_empty_frame_and_rejected_rebind() {
+    let mut request=bind();
+    request[20]=2;
+    let mut broker=Broker::new();
+    assert_eq!(broker.host_step_bytes(&request),1);
+    assert_eq!(broker.host_step_bytes(&bind()),ERR_PROTOCOL);
+    let mut body=prepare(&[])[12..42].to_vec();
+    let mut empty=b"MRFW".to_vec();
+    empty.extend([0;36]);
+    body.extend(counted(&empty));
+    assert_eq!(broker.host_step_bytes(&envelope(2,&body)),1);
+    assert_eq!(broker.output()[6],102);
+    assert_eq!(&broker.output()[48..],&[0;4]);
+    let mut finish=broker.output()[12..48].to_vec();
+    finish.extend([0;5]);
+    assert_eq!(broker.host_step_bytes(&envelope(3,&finish)),1);
+    assert_eq!(broker.output(),envelope(104,&[0;36]));
+    assert_eq!(broker.host_step_bytes(&envelope(2,&body)),1);
+    assert_eq!(broker.output(),envelope(106,&[]));
 }
 
 #[test]

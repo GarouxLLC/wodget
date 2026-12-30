@@ -75,6 +75,14 @@ The partial-write fixture uses the actor encoder and an actual DOM. Its first tw
 
 The separate compiled counter exercises 100 warmup clicks and 40 interleaved groups of 25 clicks per path. Both rendered 1,100, with 2,203 broker steps and 299,885 channel bytes for the candidate through the measured turns. The early prototype used different actor targets and measured 32 vs 40 µs median batch means. After reusing small response storage and simplifying message writes, the same-WASI-actor run measured 48 vs 40 µs. The reference path includes the full shell, while the fixture uses a direct binding and synthetic pointer payload. Treat these as feasibility samples. They cannot isolate the effect of the optimization or establish end-to-paint percentiles.
 
+## 6C.3 integrated CSR candidate
+
+The development-only local bundle API checks the exact broker version export, input and step signatures before it atomically changes the shell digest, runtime files and manifest. A second attachment of the original runtime fails. The original bundle stays usable after failed selection. The staged WASI broker measured 320,889 bytes (`13d0e9ec9583ab286ce84737b65d09c978f19879aff2efa108099193c94cc769`). The 6B actor is unchanged.
+
+The first integrated two-actor Chromium run produced 103 callbacks for 103 validated frames on both raw and minified builds. Independent counters finished at 100 and 11. Unmount removed both buttons and the detached click produced no callback. The initial raw shell was 247,520 bytes and minified JS was 130,854 bytes before the nested focus queue. The duplicate JS tree and isolated raw frame parser are absent. The existing loader, relay pump, transport, optional adapter loading and hydration-related helpers still contribute substantial fixed cost. This increment does not establish a shell size improvement.
+
+The channel suite added an empty live frame, failed rebind and stale turn. The emitter tests passed across the 12 cached variants and rejected every mask outside the candidate selection. During application at most 256 noncancelable focus observations are retained including those appended during the drain. A callback whose listener was replaced or whose owner was retired is discarded. A nested synchronous event that requires actor execution interrupts the mount. Treat that behavior as a rollout blocker pending browser parity. The test-only timer fixture remains profile 1.
+
 ## Promotion ledger
 
 | Increment | Status |
@@ -82,4 +90,5 @@ The separate compiled counter exercises 100 warmup clicks and 40 interleaved gro
 | 6C.0 | Local artifact identities recorded. Matched performance series pending. |
 | 6C.1 | Native handoff and error parity cases passed. |
 | 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
-| 6C.3–6 | Pending. Retain the previous default until the gates in the specification are met. |
+| 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
+| 6C.4–6 | Pending. Retain the previous default until the gates in the specification are met. |

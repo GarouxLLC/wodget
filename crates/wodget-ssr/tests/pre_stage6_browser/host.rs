@@ -2,6 +2,193 @@ use super::*;
 use actor_wasm_runtime::ir_bin::{EffectIntent, PatchOp::*, encode::encode_response_frame};
 use fetch_broker_wasm::dom_broker::{DomSlotDecl, InitDomSlotsInput, encode_init_dom_slots};
 
+fn candidate_runtime() -> PathBuf {
+    let dir = unique_temp_dir("staged-runtime");
+    for (src, name) in [
+        (stage_runtime_dir(), "actor_wasm_runtime.wasm"),
+        (
+            repo_root().join("crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release"),
+            "fetch_broker_wasm.wasm",
+        ),
+    ] {
+        fs::copy(src.join(name), dir.join(name)).unwrap();
+    }
+    dir
+}
+
+fn counter_bundle() -> wodget::wasm::WasmBundle {
+    let policy = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
+            "actors":{"alpha":{"reads":[],"uses":[]},"beta":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    compile_wasm(
+        r#"app "Counters" {
+          layout shell;
+          actor alpha {
+            state clicks: number = 0;
+            action bump() { set clicks = clicks + 1; }
+            view { <button on:click={bump()}>{clicks}</button> }
+          }
+          actor beta {
+            state clicks: number = 10;
+            action bump() { set clicks = clicks + 1; }
+            view { <button on:click={bump()}>{clicks}</button> }
+          }
+        }"#,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            per_actor_isolation: true,
+            minify_js: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+#[ignore = "paired local Chromium measurements using release WASI runtimes"]
+fn cdp_staged_measure_mounted() {
+    let mut b = counter_bundle();
+    b.attach_runtime_dir(&stage_runtime_dir()).unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &b);
+    let broker = "fetch_broker_wasm.wasm";
+    let old = routes.remove(&format!("/{broker}")).unwrap();
+    routes.insert("/reference.wasm".to_owned(), old);
+    routes.insert(
+        "/reference.json".to_owned(),
+        (
+            "application/json".into(),
+            b.manifest_json
+                .replace(broker, "reference.wasm")
+                .into_bytes(),
+        ),
+    );
+    let js = routes.remove("/dom-shell.mjs").unwrap();
+    let original_bytes = js.1.len();
+    routes.insert("/reference.mjs".into(), js);
+    b.attach_staged_csr(&candidate_runtime(), true).unwrap();
+    add_bundle_routes(&mut routes, &b);
+    routes.insert(
+        "/perf.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/perf.html", server.base_url));
+    let mut rows = [Vec::new(), Vec::new()];
+    let mut clicks = [Vec::new(), Vec::new()];
+    for i in 0..100 {
+        for k in [i % 2, 1 - i % 2] {
+            let value = browser
+                .cdp
+                .eval_promise(&format!("({MEASURE})({k})"))
+                .unwrap();
+            rows[k].push(value["ms"].as_f64().unwrap());
+            assert_eq!(value["alpha"], "10", "{value}");
+            assert_eq!(value["beta"], "10", "{value}");
+            assert_eq!(value["frames"], 12);
+            assert_eq!(value["terminal"], 0);
+            assert_eq!(value["live"], 0);
+            clicks[k].extend(
+                value["clicks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap()),
+            );
+            if i == 0 {
+                println!("first mount {k} {value}");
+            }
+        }
+    }
+    for k in 0..2 {
+        rows[k].sort_by(f64::total_cmp);
+        clicks[k].sort_by(f64::total_cmp);
+        println!(
+            "profile {k} js={} mount ms p50={} p95={} click us p50={} p95={} p99={}",
+            [original_bytes, b.dom_shell_mjs.len()][k],
+            rows[k][49],
+            rows[k][94],
+            clicks[k][499],
+            clicks[k][949],
+            clicks[k][989]
+        );
+    }
+}
+
+const MEASURE: &str = r#"async k=>{
+    const root=document.querySelector('main');
+    const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+    const start=performance.now();
+    const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
+    const ms=performance.now()-start;
+    const [a,b]=root.querySelectorAll('button'),clicks=[];
+    for(let i=0;i<10;i++){
+      const t=performance.now();a.click();clicks.push((performance.now()-t)*1000);
+    }
+    const stats=app.getStats();
+    app.unmount();
+    return {ms,clicks,alpha:a.textContent,beta:b.textContent,frames:stats.frameApplyCount,
+      terminal:stats.terminalEffectMappings,live:root.childNodes.length,brokerBytes:stats.brokerMemoryBytes};
+}"#;
+
+#[test]
+#[ignore = "real Chromium and release candidate host WASM"]
+fn cdp_staged_bundle() {
+    let mut b = counter_bundle();
+    let original = b.manifest_json.clone();
+    let err = b
+        .attach_staged_csr(&stage_runtime_dir(), false)
+        .unwrap_err();
+    assert!(err.to_string().contains("broker_host_abi_version"), "{err}");
+    assert_eq!(original, b.manifest_json);
+    let dir = candidate_runtime();
+    for minify in [false, true] {
+        b.attach_staged_csr(&dir, minify).unwrap();
+        assert_eq!(b.manifest.host_abi_version, Some(1));
+        let pinned = b.manifest_json.clone();
+        assert!(b.attach_runtime_dir(&stage_runtime_dir()).is_err());
+        assert_eq!(pinned, b.manifest_json);
+        let mut routes = BTreeMap::new();
+        add_bundle_routes(&mut routes, &b);
+        routes.insert(
+            "/mount.html".into(),
+            ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+        );
+        let server = StaticServer::start(routes);
+        let mut browser = BrowserSession::launch();
+        browser.navigate(&format!("{}/mount.html", server.base_url));
+        let result=browser.cdp.eval_promise(r#"(async()=>{
+          const root=document.querySelector('main'), commits=[];
+          const {mount}=await import('/dom-shell.mjs');
+          const app=await mount(root,{config:'/manifest.json',onFrameCommit:r=>commits.push(r)});
+          const [a,b]=root.querySelectorAll('button');
+          if(!a || !b) throw Error(JSON.stringify(app.getStats()));
+          for(let i=0;i<100;i++)a.click();
+          b.click();
+          const stats=app.getStats(), values=[a.textContent,b.textContent];
+          app.unmount();
+          a.click();
+          return {values,commits:commits.length,frames:stats.frameApplyCount,validated:stats.wfrmValidatedFrames,
+            rejected:stats.wfrmRejectedFrames,remaining:root.querySelectorAll('button').length};
+        })()"#).unwrap();
+        println!(
+            "WHST mount minify={minify} JS={} {result}",
+            b.dom_shell_mjs.len()
+        );
+        assert_eq!(result["values"], json!(["100", "11"]));
+        assert_eq!(result["commits"], 103);
+        assert_eq!(result["frames"], result["commits"]);
+        assert_eq!(result["validated"], result["frames"]);
+        assert_eq!(result["rejected"], 0);
+        assert_eq!(result["remaining"], 0);
+    }
+}
+
 #[test]
 #[ignore = "real Chromium and release candidate host WASM"]
 fn cdp_staged_click_and_failed_insert() {

@@ -456,7 +456,7 @@ impl DomBrokerState {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
             let start = dec.pos;
             validate_effect_intent(actor_idx, self, &mut dec).map_err(|c| (c, idx_u32))?;
-            if projection.as_ref().is_some_and(|p| p.fixture) && bytes[start] != EFFECT_TIMER {
+            if projection.as_ref().is_some_and(|p| p.csr) && bytes[start] != EFFECT_TIMER {
                 return Err((ERR_DOM_UNSUPPORTED_OP, idx_u32));
             }
         }

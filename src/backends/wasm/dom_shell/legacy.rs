@@ -939,6 +939,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
     out.push_str(MOUNT_OPEN_STATS_LEGACY_FIELDS);
     out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    out.push_str(core::IMMEDIATE_DOM);
     out.push_str(MOUNT_LEGACY_ACTOR_SHIMS);
     out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
     out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
@@ -1013,6 +1014,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
         out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
     }
     out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
+    out.push_str(core::MOUNT_WIRE);
 
     // 6. Capabilities & direct brokered fetch
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
