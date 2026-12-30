@@ -3543,6 +3543,42 @@ passed and four failed (CRM mount, two actors, sparse scale and
 first Paint). The enforced run returned 101. Keep the immediate
 default.
 
+### Fresh broker replay after `3f0ea99`
+
+The [broker control](../crates/wodget-ssr/tests/pre_stage6_browser/broker_replay_cost.mjs)
+now also measures short traces with `cdp_staged_broker_batches`.
+Each mount captures one real click, then replays the same 50-byte
+actor frame with fresh tickets and successful acknowledgements. The
+Rust harness checks frame equality across the 100 alternating pairs
+in each series. This times input reservation, request copies, broker
+execution, snapshots and reply checks. Capture, mount, actor, DOM
+and paint are outside the interval.
+
+The [ordinary counter](../crates/wodget-ssr/tests/pre_stage6_browser/click_batches.mjs)
+uses the same interval boundaries in a separate Chromium session.
+The paired columns give the median of within-pair differences in µs
+per turn. Before and after use new mounts on either side of the long
+series in each session.
+
+| Series | Turns | Broker medians | Paired increase | Full click medians | Paired increase |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Before | 2–10 | 2.778 → 3.889 | 1.111 | 26.667 → 31.944 | 4.444 |
+| Long | 2–10 | 1.667 → 2.778 | 0.556 | 13.333 → 13.889 | 0.556 |
+| Long | 11–100 | 0.722 → 1.389 | 0.667 | 10.639 → 11.250 | 0.500 |
+| Long | 101–1,000 | 0.436 → 0.822 | 0.394 | 9.892 → 10.361 | 0.456 |
+| After | 2–10 | 2.222 → 2.778 | 0.556 | 15.000 → 16.111 | 1.667 |
+
+The initial short replay was slower in 88 of 100 pairs and the
+ordinary short trace in 82. After warm-up the corresponding counts
+were 59 and 66. In the separate hot control the paired median rose
+by 342 ns and the p95 of batch differences by 409 ns relative to
+immediate validation. The signed paired deltas describe these local
+runs only. Differences between the replay and real click cannot be
+assigned to a single component by subtraction. In particular, the
+replay has its own JS encoder and never issues a DOM operation.
+The extra transaction is visible even when warm. It leaves the
+larger early gap in the full shell only partly explained.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

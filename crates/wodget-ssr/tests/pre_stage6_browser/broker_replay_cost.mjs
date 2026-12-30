@@ -2,7 +2,8 @@
 // broker. Use the original WASM exports inside the timed batches. Each
 // staged iteration models a successful text assignment with a fresh ticket.
 // No actor, DOM write, shell callbacks or per-export clocks in the loop.
-(async () => {
+(async (profile,long) => {
+  if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
   async function capture(module,config,staged) {
     const root=document.body.appendChild(document.createElement('main'));
     const {mount}=await import(module);
@@ -34,7 +35,7 @@
       button.click();
       record=false;
       if(button.textContent!=='1' || requests.length!==(staged?2:1))throw Error('capture');
-      return {app,broker,requests};
+      return {app,broker,requests,root};
     } finally {
       WebAssembly.instantiate=instantiate;
     }
@@ -83,6 +84,27 @@
     };
   }
 
+  // A fresh instance has already applied the recorded click. Time the next
+  // nine transactions before a large replay loop can warm the broker.
+  if(profile!==undefined){
+    const sample=profile?await capture('/dom-shell.mjs','/manifest.json',true)
+                        :await capture('/reference.mjs','/reference.json',false);
+    try {
+      const execute=runner(sample), times=[];
+      for(const n of long?[9,90,900]:[9]){
+        const start=performance.now();
+        for(let j=0;j<n;j++)execute();
+        times.push((performance.now()-start)*1000/n);
+      }
+      const [request,ack]=sample.requests;
+      if(ack && ack.length!==53)throw Error('finish size');
+      return {frame:Array.from(request.subarray(profile?46:0)),times};
+    } finally {
+      sample.app.unmount();
+      sample.root.remove();
+    }
+  }
+
   const reference=await capture('/reference.mjs','/reference.json',false);
   const staged=await capture('/dom-shell.mjs','/manifest.json',true);
   try {
@@ -102,4 +124,4 @@
     staged.app.unmount();
     reference.app.unmount();
   }
-})()
+})

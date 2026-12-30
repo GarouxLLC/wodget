@@ -1323,15 +1323,45 @@ fn cdp_staged_click_batches() {
 
 fn report_batches<const N: usize>(browser: &mut BrowserSession, series: &str) {
     let script = include_str!("click_batches.mjs");
+    measure_intervals::<N>(browser, series, script, false);
+}
+
+#[test]
+#[ignore = "broker-only short traces on fresh mounts in a separate local Chromium page"]
+fn cdp_staged_broker_batches() {
+    let (_server, mut browser, _) = paired_counters();
+    let script = include_str!("broker_replay_cost.mjs");
+    measure_intervals::<1>(&mut browser, "before", script, true);
+    measure_intervals::<3>(&mut browser, "long", script, true);
+    measure_intervals::<1>(&mut browser, "after", script, true);
+}
+
+fn measure_intervals<const N: usize>(
+    browser: &mut BrowserSession,
+    series: &str,
+    script: &str,
+    replay: bool,
+) {
+    let mut captured = None;
+    let long = N > 2;
+    let label = if replay { "broker" } else { "counter" };
     let mut pairs = Vec::new();
     for i in 0..100 {
         let mut pair = [[0.0; N]; 2];
         for k in [i % 2, 1 - i % 2] {
             let row = browser
                 .cdp
-                .eval_promise(&format!("({script})({k},{})", N == 4))
+                .eval_promise(&format!("({script})({k},{long})"))
                 .unwrap();
-            let values = row.as_array().unwrap();
+            let values = if replay {
+                let frame = row["frame"].as_array().unwrap();
+                assert_eq!(frame.len(), 50);
+                assert_eq!(captured.get_or_insert_with(|| frame.clone()), frame);
+                &row["times"]
+            } else {
+                &row
+            };
+            let values = values.as_array().unwrap();
             assert_eq!(values.len(), N);
             pair[k] = std::array::from_fn(|i| values[i].as_f64().unwrap());
         }
@@ -1339,6 +1369,7 @@ fn report_batches<const N: usize>(browser: &mut BrowserSession, series: &str) {
     }
     for (i, turns) in ["1", "2-10", "11-100", "101-1000"]
         .into_iter()
+        .skip(usize::from(replay))
         .take(N)
         .enumerate()
     {
@@ -1350,7 +1381,7 @@ fn report_batches<const N: usize>(browser: &mut BrowserSession, series: &str) {
         let delta = median(pairs.iter().map(|p| p[1][i] - p[0][i]).collect());
         let slower = pairs.iter().filter(|p| p[1][i] > p[0][i]).count();
         println!(
-            "counter batch {series} {turns}, median us/click {reference:.3} -> {staged:.3}, paired delta {delta:.3}, staged slower in {slower}/100"
+            "{label} batch {series} {turns}, median us/turn {reference:.3} -> {staged:.3}, paired delta {delta:.3}, staged slower in {slower}/100"
         );
     }
 }
@@ -1361,7 +1392,7 @@ fn cdp_staged_broker_replay_cost() {
     let (_server, mut browser, _) = paired_counters();
     let result = browser
         .cdp
-        .eval_promise(include_str!("broker_replay_cost.mjs"))
+        .eval_promise(&format!("({})()", include_str!("broker_replay_cost.mjs")))
         .unwrap();
     let samples = |i: usize| {
         result["samples"][i]
