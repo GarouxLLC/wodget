@@ -74,6 +74,7 @@ app "ScopedCssSsrParity" {
 
   actor left isolated_style {
     state status_msg: text = "";
+    state alert_msg: text = "";
     state clicks: number = 0;
 
     style {
@@ -83,6 +84,7 @@ app "ScopedCssSsrParity" {
     action announce_click() {
       set clicks = clicks + 1;
       set status_msg = "Saved item " + text(clicks);
+      set alert_msg = "Alert #" + text(clicks);
     }
 
     view in left_slot {
@@ -92,6 +94,12 @@ app "ScopedCssSsrParity" {
         <ScopedChip label="Left Chip"></ScopedChip>
         <button class="announce-btn" type="button" on:click={announce_click()}>Announce</button>
         <div class="live-region" role="status" aria-live="polite" aria-atomic="true">{status_msg}</div>
+        <div class="live-assertive" role="alert" aria-live="assertive" aria-atomic="true">{alert_msg}</div>
+        <div class="implicit-status" role="status">
+          {#if clicks > 0}
+            <span class="implicit-badge">{status_msg}</span>
+          {/if}
+        </div>
       </section>
     }
   }
@@ -817,4 +825,181 @@ fn real_chromium_ssr_and_hydrated_computed_styles_parity_and_live_announcer_hydr
                 && left_contain.contains("paint")),
         "expected contain: layout style paint (or shorthand content), got {left_contain}"
     );
+
+    // 3. Negative control: HydrationGate suppresses explicit `[aria-live="polite"]`
+    // AND implicit `[role="status"]` (including OP_INSERT_CHILD child creation)
+    // before `confirmReplay` resolves and permanently when `confirmReplay` returns `false`,
+    // firing ONLY once `HydrationGate === Live`!
+    browser.navigate(&format!("{}/ssr-only", server.base_url));
+    let gate_check = browser
+        .cdp
+        .eval_promise(
+            r#"
+            (async () => {
+              const sleep = ms => new Promise(r => setTimeout(r, ms));
+              const { mount } = await import('/dom-shell.mjs');
+              const ssrRootHtml = document.querySelector('[data-wodget-ssr="true"]').outerHTML;
+              const host = document.createElement('div');
+              document.body.appendChild(host);
+
+              const isAnnouncingMutation = (records) => {
+                let count = 0;
+                for (const rec of records) {
+                  if (rec.type === 'characterData' || rec.type === 'attributes') {
+                    count += 1;
+                    continue;
+                  }
+                  const nodes = [...rec.addedNodes, ...rec.removedNodes];
+                  for (const n of nodes) {
+                    const isEmptyWteSwap =
+                      (n.nodeType === 8 && n.nodeValue === 'wte')
+                      || (n.nodeType === 3 && n.nodeValue === '');
+                    if (!isEmptyWteSwap) count += 1;
+                  }
+                }
+                return count;
+              };
+
+              // Phase A: confirmReplay returns false -> polite, assertive, AND implicit status
+              // record ZERO announcing MutationObserver events during and after blocked hydration!
+              host.innerHTML = ssrRootHtml;
+              const rootReject = host.querySelector('[data-wodget-ssr="true"]');
+              let rejectLiveMutations = 0;
+              const obsReject = new MutationObserver((recs) => { rejectLiveMutations += isAnnouncingMutation(recs); });
+              for (const sel of ['.live-region', '.live-assertive', '.implicit-status']) {
+                const el = rootReject.querySelector(sel);
+                if (el) obsReject.observe(el, { childList: true, characterData: true, attributes: true, attributeFilter: ['aria-live', 'role'], subtree: true });
+              }
+              let rejectClickInside = null;
+              let rejectAssertiveInside = null;
+              let rejectImplicitInside = null;
+              let rejectThrew = false;
+              try {
+                await mount(rootReject, {
+                  config: '/manifest.json',
+                  confirmReplay: () => {
+                    const btn = rootReject.querySelector('.announce-btn');
+                    // Repeated clicks during blocked HydrationGate!
+                    if (btn) { btn.click(); btn.click(); }
+                    rejectClickInside = (rootReject.querySelector('.live-region')?.textContent || '').trim();
+                    rejectAssertiveInside = (rootReject.querySelector('.live-assertive')?.textContent || '').trim();
+                    rejectImplicitInside = (rootReject.querySelector('.implicit-status')?.textContent || '').trim();
+                    return false;
+                  },
+                });
+              } catch (e) {
+                rejectThrew = true;
+              }
+              await sleep(60);
+              const btnAfterReject = rootReject.querySelector('.announce-btn');
+              if (btnAfterReject) btnAfterReject.click();
+              await sleep(60);
+              obsReject.disconnect();
+              const rejectLiveAfter = (rootReject.querySelector('.live-region')?.textContent || '').trim();
+              const rejectAssertiveAfter = (rootReject.querySelector('.live-assertive')?.textContent || '').trim();
+              const rejectImplicitAfter = (rootReject.querySelector('.implicit-status')?.textContent || '').trim();
+
+              // Phase B: confirmReplay returns true -> ZERO premature announcing mutations inside
+              // confirmReplay, then polite + assertive + implicit status deliver cleanly once Live,
+              // and unmount/disposal prevents any post-disposal announcements!
+              host.innerHTML = ssrRootHtml;
+              const rootAccept = host.querySelector('[data-wodget-ssr="true"]');
+              let preLiveMutations = 0;
+              const obsPre = new MutationObserver((recs) => { preLiveMutations += isAnnouncingMutation(recs); });
+              for (const sel of ['.live-region', '.live-assertive', '.implicit-status']) {
+                const el = rootAccept.querySelector(sel);
+                if (el) obsPre.observe(el, { childList: true, characterData: true, attributes: true, attributeFilter: ['aria-live', 'role'], subtree: true });
+              }
+              let acceptLiveInside = null;
+              let acceptAssertiveInside = null;
+              let acceptImplicitInside = null;
+              const handle = await mount(rootAccept, {
+                config: '/manifest.json',
+                confirmReplay: () => {
+                  const btn = rootAccept.querySelector('.announce-btn');
+                  if (btn) { btn.click(); btn.click(); }
+                  acceptLiveInside = (rootAccept.querySelector('.live-region')?.textContent || '').trim();
+                  acceptAssertiveInside = (rootAccept.querySelector('.live-assertive')?.textContent || '').trim();
+                  acceptImplicitInside = (rootAccept.querySelector('.implicit-status')?.textContent || '').trim();
+                  return true;
+                },
+              });
+              await sleep(60);
+              obsPre.disconnect();
+              const liveRightAfterConfirm = (rootAccept.querySelector('.live-region')?.textContent || '').trim();
+              const assertiveRightAfterConfirm = (rootAccept.querySelector('.live-assertive')?.textContent || '').trim();
+              const implicitRightAfterConfirm = (rootAccept.querySelector('.implicit-status')?.textContent || '').trim();
+
+              // Now HydrationGate === Live -> click twice and verify repeated updates deliver in order!
+              rootAccept.querySelector('.announce-btn').click();
+              await sleep(60);
+              rootAccept.querySelector('.announce-btn').click();
+              await sleep(80);
+              const liveAfterLiveClick = (rootAccept.querySelector('.live-region')?.textContent || '').trim();
+              const assertiveAfterLiveClick = (rootAccept.querySelector('.live-assertive')?.textContent || '').trim();
+              const implicitAfterLiveClick = (rootAccept.querySelector('.implicit-status')?.textContent || '').trim();
+
+              // Dispose and verify post-disposal click does not mutate live regions
+              if (handle && typeof handle.unmount === 'function') handle.unmount();
+              await sleep(40);
+              const btnAfterDispose = rootAccept.querySelector('.announce-btn');
+              if (btnAfterDispose) btnAfterDispose.click();
+              await sleep(40);
+              const liveAfterDispose = (rootAccept.querySelector('.live-region')?.textContent || '').trim();
+
+              return {
+                rejectThrew,
+                rejectLiveMutations,
+                rejectClickInside,
+                rejectAssertiveInside,
+                rejectImplicitInside,
+                rejectLiveAfter,
+                rejectAssertiveAfter,
+                rejectImplicitAfter,
+                preLiveMutations,
+                acceptLiveInside,
+                acceptAssertiveInside,
+                acceptImplicitInside,
+                liveRightAfterConfirm,
+                assertiveRightAfterConfirm,
+                implicitRightAfterConfirm,
+                liveAfterLiveClick,
+                assertiveAfterLiveClick,
+                implicitAfterLiveClick,
+                liveAfterDispose,
+              };
+            })()
+            "#,
+        )
+        .expect("run HydrationGate live-region negative control");
+
+    assert_eq!(
+        gate_check["rejectThrew"], true,
+        "confirmReplay returning false must reject mount: {gate_check}"
+    );
+    assert_eq!(
+        gate_check["rejectLiveMutations"], 0,
+        "rejected hydration must produce zero live-region DOM mutations: {gate_check}"
+    );
+    assert_eq!(gate_check["rejectClickInside"], "");
+    assert_eq!(gate_check["rejectAssertiveInside"], "");
+    assert_eq!(gate_check["rejectImplicitInside"], "");
+    assert_eq!(gate_check["rejectLiveAfter"], "");
+    assert_eq!(gate_check["rejectAssertiveAfter"], "");
+    assert_eq!(gate_check["rejectImplicitAfter"], "");
+    assert_eq!(
+        gate_check["preLiveMutations"], 0,
+        "zero premature live-region mutations before HydrationGate === Live: {gate_check}"
+    );
+    assert_eq!(gate_check["acceptLiveInside"], "");
+    assert_eq!(gate_check["acceptAssertiveInside"], "");
+    assert_eq!(gate_check["acceptImplicitInside"], "");
+    assert_eq!(gate_check["liveRightAfterConfirm"], "");
+    assert_eq!(gate_check["assertiveRightAfterConfirm"], "");
+    assert_eq!(gate_check["implicitRightAfterConfirm"], "");
+    assert_eq!(gate_check["liveAfterLiveClick"], "Saved item 2");
+    assert_eq!(gate_check["assertiveAfterLiveClick"], "Alert #2");
+    assert_eq!(gate_check["implicitAfterLiveClick"], "Saved item 2");
+    // After disposal, clicking the button must NOT advance to "Saved item 3"
+    assert_ne!(gate_check["liveAfterDispose"], "Saved item 3");
 }

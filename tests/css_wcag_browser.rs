@@ -119,10 +119,19 @@ function effectiveBg(el){{
     fs::create_dir_all(&profile).unwrap();
     let mut chrome = Command::new(browser())
         .args([
+            &format!("--window-size={},{}", viewport.0, viewport.1),
             "--headless=new",
             "--disable-gpu",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--disk-cache-size=1048576",
+            "--media-cache-size=1048576",
             "--remote-debugging-port=0",
             &format!("--user-data-dir={}", profile.display()),
             "about:blank",
@@ -133,8 +142,24 @@ function effectiveBg(el){{
         .unwrap();
     let url = format!("http://127.0.0.1:{port}/");
     let dom = browser_driver::collect(&root, false, &url, dark, viewport);
-    let _ = chrome.kill();
-    let _ = chrome.wait();
+    let cleanup_started = std::time::Instant::now();
+    loop {
+        match chrome.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if dom.is_err() || cleanup_started.elapsed() >= std::time::Duration::from_secs(5) {
+                    let _ = chrome.kill();
+                    let (send, receive) = std::sync::mpsc::channel();
+                    thread::spawn(move || {
+                        let _ = send.send(chrome.wait());
+                    });
+                    let _ = receive.recv_timeout(std::time::Duration::from_secs(10));
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
     let dom = dom.unwrap_or_else(|e| panic!("browser driver failed: {e}"));
     let _ = fs::remove_dir_all(&root);
     if !dom.contains("data-test-result=\"pass\"") {
@@ -183,11 +208,17 @@ app "Isolation & Tokens Browser Test" {
   }
   component ScopedTag {
     prop text_val: text;
+    slot inner;
     scoped style {
       .badge { color: rgb(255, 255, 255); background: rgb(15, 95, 84); border-radius: 6px; padding: 6px 10px; }
     }
     view {
-      <span class="badge">{text_val}</span>
+      <div class="tag-wrap">
+        <span class="badge">{text_val}</span>
+        <slot name="inner">
+          <span class="badge fallback-badge">Fallback Slot</span>
+        </slot>
+      </div>
     }
   }
   actor left isolated_style {
@@ -199,11 +230,16 @@ app "Isolation & Tokens Browser Test" {
         <h1>Left Actor</h1>
         <span class="badge left-own">Left Own</span>
         <ScopedTag text_val="Left Scoped"></ScopedTag>
+        <ScopedTag text_val="With Fill">
+          <fill name="inner">
+            <span class="badge caller-fill-badge">Caller Fill</span>
+          </fill>
+        </ScopedTag>
       </section>
     }
   }
-  actor right isolated_style {
-    scoped style {
+  actor right {
+    style {
       .badge { color: rgb(255, 255, 255); background: rgb(112, 16, 32); padding: 8px 12px; }
     }
     view in right_pane {
@@ -237,22 +273,26 @@ const leftSlot=document.querySelector('[data-wodget-slot="left_pane"]');
 const rightSlot=document.querySelector('[data-wodget-slot="right_pane"]');
 expect(leftSlot&&rightSlot,'both actor slots mounted');
 const leftContain=getComputedStyle(leftSlot).contain;
-const rightContain=getComputedStyle(rightSlot).contain;
 const hasLayoutStylePaint=c=>c==='content'||(c.includes('layout')&&c.includes('style')&&c.includes('paint'));
 expect(hasLayoutStylePaint(leftContain),'left slot has contain: layout style paint (or canonical shorthand content), got '+leftContain);
-expect(hasLayoutStylePaint(rightContain),'right slot has contain: layout style paint (or canonical shorthand content), got '+rightContain);
 
 const leftOwn=document.querySelector('.left-own');
 const rightOwn=document.querySelector('.right-own');
 const scopedTag=leftSlot.querySelector('[data-w-s].badge');
+const fallbackBadge=leftSlot.querySelector('.fallback-badge');
+const callerFillBadge=leftSlot.querySelector('.caller-fill-badge');
 expect(scopedTag&&scopedTag.textContent==='Left Scoped','ScopedTag stamped with data-w-s');
-expect(rightOwn.hasAttribute('data-w-s'),'right actor element stamped with data-w-s');
+expect(rightOwn.hasAttribute('data-w-s'),'non-isolated right actor style stamps data-w-s (P2-1)');
 expect(scopedTag.getAttribute('data-w-s')!==rightOwn.getAttribute('data-w-s'),'distinct scope tokens');
+expect(fallbackBadge&&fallbackBadge.getAttribute('data-w-s')===scopedTag.getAttribute('data-w-s'),'slot fallback receives component scope token (P2-2)');
+expect(callerFillBadge&&callerFillBadge.getAttribute('data-w-s')!==scopedTag.getAttribute('data-w-s'),'caller fill does not receive component scope token (P2-2)');
 
-// Zero cross-actor style bleed!
+// Zero cross-actor style bleed & exact slot fallback vs caller fill computed styles!
 expect(getComputedStyle(leftOwn).backgroundColor==='rgb(16, 48, 96)','left actor isolated style applied: '+getComputedStyle(leftOwn).backgroundColor);
-expect(getComputedStyle(rightOwn).backgroundColor==='rgb(112, 16, 32)','right actor isolated+scoped style applied: '+getComputedStyle(rightOwn).backgroundColor);
+expect(getComputedStyle(rightOwn).backgroundColor==='rgb(112, 16, 32)','non-isolated right actor style matches rendered element (P2-1): '+getComputedStyle(rightOwn).backgroundColor);
 expect(getComputedStyle(scopedTag).backgroundColor==='rgb(15, 95, 84)','ScopedTag scoped style wins without leaking: '+getComputedStyle(scopedTag).backgroundColor);
+expect(getComputedStyle(fallbackBadge).backgroundColor==='rgb(15, 95, 84)','slot fallback gets component scoped style (P2-2): '+getComputedStyle(fallbackBadge).backgroundColor);
+expect(getComputedStyle(callerFillBadge).backgroundColor==='rgb(16, 48, 96)','caller slot fill gets caller actor style (P2-2): '+getComputedStyle(callerFillBadge).backgroundColor);
 
 // Light theme computed contrast >= 4.5:1
 const bodyBg=parseRgb(getComputedStyle(document.body).backgroundColor);
@@ -564,7 +604,7 @@ app "Accessible Primitives Browser Suite" {
     state menu_chosen: text = "";
     state combo_query: text = "";
     state combo_selected: option<text> = null;
-    state tree_expanded: list<text> = ["src"];
+    state tree_expanded: list<text> = ["src", "components"];
     state tree_selected: option<text> = "src";
 
     state tab_items: list<SelectionItem<text>> = [
@@ -588,8 +628,12 @@ app "Accessible Primitives Browser Suite" {
     ];
     state tree_nodes: list<TreeNode<text>> = [
       { key: "src", label: "src", parent: null, level: 1, expandable: true, disabled: false },
-      { key: "main", label: "main.rs", parent: "src", level: 2, expandable: false, disabled: false },
-      { key: "docs", label: "docs", parent: null, level: 1, expandable: false, disabled: false }
+      { key: "components", label: "components", parent: "src", level: 2, expandable: true, disabled: false },
+      { key: "button", label: "button.wodget", parent: "components", level: 3, expandable: false, disabled: false },
+      { key: "docs", label: "docs", parent: null, level: 1, expandable: false, disabled: false },
+      { key: "orphan", label: "orphan.wodget", parent: "no_such_parent", level: 2, expandable: false, disabled: false },
+      { key: "cyc_a", label: "cycle-a", parent: "cyc_b", level: 2, expandable: true, disabled: false },
+      { key: "cyc_b", label: "cycle-b", parent: "cyc_a", level: 2, expandable: true, disabled: false }
     ];
 
     action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
@@ -755,17 +799,27 @@ await pause(50);
 expect(accBtns[1].getAttribute('aria-expanded')==='true','Accordion Enter expands second panel');
 expect(accBtns[0].getAttribute('aria-expanded')==='false','Accordion collapses first panel');
 
-// 5. <Menu>: opens, ArrowDown navigates, Escape restores focus to trigger
+// 5. <Menu>: initially hidden (display:none, height===0), opens with ArrowDown (display:grid, height>0), navigates, Escape hides & restores focus
 const menuTrigger=q('.ui-menu-trigger');
+const menuList=q('.ui-menu-list');
+expect(menuTrigger.getAttribute('aria-expanded')==='false','Menu starts collapsed');
+expect(menuList.hidden===true,'Menu list has hidden attribute when closed');
+expect(getComputedStyle(menuList).display==='none','Closed menu list has computed display: none');
+expect(menuList.getBoundingClientRect().height===0,'Closed menu list has 0 rendered height');
 menuTrigger.focus();
 await key('ArrowDown');
 await wait(()=>menuTrigger.getAttribute('aria-expanded')==='true');
+expect(menuList.hidden===false,'Open menu list removes hidden attribute');
+expect(getComputedStyle(menuList).display==='grid','Open menu list has computed display: grid');
+expect(menuList.getBoundingClientRect().height>0,'Open menu list has non-zero geometry');
 const menuItems=all('[role="menuitem"]');
 expect(document.activeElement===menuItems[0],'Menu ArrowDown focuses first menuitem');
 await key('ArrowDown');
 expect(document.activeElement===menuItems[1],'Menu ArrowDown moves to Duplicate');
 await key('Escape');
 await wait(()=>menuTrigger.getAttribute('aria-expanded')==='false');
+expect(getComputedStyle(menuList).display==='none','Dismissed menu returns to display: none');
+expect(menuList.getBoundingClientRect().height===0,'Dismissed menu returns to 0 height');
 expect(document.activeElement===menuTrigger,'Menu Escape restores focus to trigger');
 
 // 6. <Combobox>: ArrowDown opens listbox, sets aria-activedescendant, Enter picks
@@ -777,16 +831,23 @@ expect(!!combo.getAttribute('aria-activedescendant'),'Combobox sets aria-actived
 await key('Enter');
 await wait(()=>combo.getAttribute('aria-expanded')==='false');
 
-// 7. <TreeView>: ArrowLeft collapses expanded 'src', ArrowRight re-expands it, ArrowDown moves to child
+// 7. <TreeView>: 3-level hierarchy, ancestor collapse hides grandchildren while preserving expansion,
+// leaf omits aria-expanded, and missing-parent/cyclic nodes stay deterministically hidden!
 const treeRoot=()=>all('[role="treeitem"]');
-expect(treeRoot().length===3,'TreeView starts with src, main.rs, docs visible');
+expect(treeRoot().length===4,'TreeView renders 3-level src/components/button.wodget + docs (hiding orphan and cyclic nodes), got '+treeRoot().length);
+expect(treeRoot()[0].getAttribute('aria-expanded')==='true','Expandable branch src has aria-expanded=true');
+expect(treeRoot()[2].textContent==='button.wodget'&&!treeRoot()[2].hasAttribute('aria-expanded'),'Leaf node omits aria-expanded');
 treeRoot()[0].focus();
 await key('ArrowLeft');
 await wait(()=>treeRoot().length===2&&treeRoot()[0].getAttribute('aria-expanded')==='false');
+expect(treeRoot().map(n=>n.textContent).join(',')==='src,docs','Collapsing root hides both level-2 and level-3 descendants');
 await key('ArrowRight');
-await wait(()=>treeRoot().length===3&&treeRoot()[0].getAttribute('aria-expanded')==='true');
+await wait(()=>treeRoot().length===4&&treeRoot()[0].getAttribute('aria-expanded')==='true');
+expect(treeRoot()[2].textContent==='button.wodget','Re-expanding root restores level-3 descendant visibility');
 await key('ArrowDown');
-expect(document.activeElement===treeRoot()[1],'TreeView ArrowDown moves to main.rs');
+expect(document.activeElement===treeRoot()[1],'TreeView ArrowDown moves to components');
+await key('ArrowDown');
+expect(document.activeElement===treeRoot()[2],'TreeView ArrowDown moves to level-3 button.wodget');
 
 // 8. <LiveAnnouncer> assertive alert
 q('.trigger-alert').click();

@@ -2735,6 +2735,18 @@ pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
     return false;
   }
 
+  function isLiveRegionEl(el) {
+    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return false;
+    const region = el.closest('[aria-live],[role="status"],[role="alert"],[role="log"]');
+    if (!region) return false;
+    const live = region.getAttribute('aria-live');
+    if (live !== null) {
+      const mode = String(live).trim().toLowerCase();
+      return mode === 'polite' || mode === 'assertive';
+    }
+    return true;
+  }
+
   function callBrokerWfrm(fn, actorIdx, payload) {
     if (!brokerEx || typeof brokerEx.broker_wfrm_input_ptr !== 'function' || typeof brokerEx[fn] !== 'function') {
       const err = new Error(`BROKER_MISSING: ${fn} export unavailable`);
@@ -5149,20 +5161,16 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
           nodes.set(id, tn);
         }
       } else if (op === 3) {
-        const n = nodes.get(r.u32()), t = r.str();
+        const id = r.u32(), n = nodes.get(id), t = r.str();
         if (n) {
           if (!canMutatePatchNode(n, expectedActorIdx)) {
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor SetText denied');
           } else {
-            const liveParent = n.parentElement && typeof n.parentElement.closest === 'function'
-              ? n.parentElement.closest('[aria-live]')
-              : null;
-            const liveMode = liveParent ? String(liveParent.getAttribute('aria-live') || '').toLowerCase() : '';
-            const isLiveRegion = liveMode === 'polite' || liveMode === 'assertive';
+            const isLiveRegion = isLiveRegionEl(n.parentElement);
             if (isLiveRegion && (strictHydrationHold || isHydrationGateBlocked())) {
               const applyLiveText = () => {
-                if (canMutatePatchNode(n, expectedActorIdx)) {
+                if (!stats.disposed && nodes.get(id) === n && canMutatePatchNode(n, expectedActorIdx)) {
                   n.nodeValue = t;
                 }
               };
@@ -5199,6 +5207,17 @@ pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"      stats.blockedAttacks +=
             el.multiple = (v === '' || v === 'true' || v === 'multiple');
             if (el.multiple) el.setAttribute('multiple', '');
             else el.removeAttribute('multiple');
+          } else if ((k === 'aria-live' || k === 'role') && el.isConnected && (strictHydrationHold || isHydrationGateBlocked())) {
+            const applyLiveAttr = () => {
+              if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
+                el.setAttribute(k, v);
+              }
+            };
+            if (strictHydrationHold) {
+              queueStrictEvent({ kind: 'dom_activation', run: applyLiveAttr });
+            } else {
+              pendingDomActivations.push({ actorIdx: expectedActorIdx, run: applyLiveAttr });
+            }
 "#;
 
 pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
@@ -5335,19 +5354,34 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               nodeChildren.set(pid, childSet);
             }
             childSet.add(cid);
-            p.insertBefore(c, beforeNode);
-            if (pActor >= 0) {
-              if (!skipStamp) {
-                stampSubtreeActor(c, pActor);
-                if (isPureFreshChild && !p.isConnected) c._pureActor = pActor;
+            const insertIntoLive = p.isConnected && isLiveRegionEl(p) && (strictHydrationHold || isHydrationGateBlocked());
+            const commitInsert = () => {
+              if (stats.disposed || nodes.get(pid) !== p || nodes.get(cid) !== c || nodeParent.get(cid) !== pid) return;
+              if (!canMutatePatchNode(p, expectedActorIdx)) return;
+              const curBefore = beforeNode && beforeNode.parentNode === p ? beforeNode : null;
+              p.insertBefore(c, curBefore);
+              if (pActor >= 0) {
+                if (!skipStamp) {
+                  stampSubtreeActor(c, pActor);
+                  if (isPureFreshChild && !p.isConnected) c._pureActor = pActor;
+                }
               }
+              if (!isPureFreshChild) {
+                clearPureAncestors(p);
+              } else if (p.isConnected || p._pureActor === undefined || p._pureActor !== c._pureActor) {
+                delete c._pureActor;
+              }
+              if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+            };
+            if (insertIntoLive) {
+              if (strictHydrationHold) {
+                queueStrictEvent({ kind: 'dom_activation', run: commitInsert });
+              } else {
+                pendingDomActivations.push({ actorIdx: expectedActorIdx, run: commitInsert });
+              }
+            } else {
+              commitInsert();
             }
-            if (!isPureFreshChild) {
-              clearPureAncestors(p);
-            } else if (p.isConnected || p._pureActor === undefined || p._pureActor !== c._pureActor) {
-              delete c._pureActor;
-            }
-            if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
           }
         }
       } else if (op === 9) {
