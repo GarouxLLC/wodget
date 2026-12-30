@@ -285,16 +285,25 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
     let shell = dom_shell::emit_all_unminified();
     assert!(
         shell.contains("function isLiveRegionEl(el)")
+            && shell.contains("function subtreeHasLiveRegion(root)")
             && shell.contains(
                 "el.closest('[aria-live],[role=\"status\"],[role=\"alert\"],[role=\"log\"]')"
             )
             && shell.contains("gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)")
-            && shell.contains(
-                "const insertIntoLive = gateBlocked && p.isConnected && isLiveRegionEl(p);"
-            )
+            && shell.contains("subtreeHasLiveRegion(c)")
             && shell.contains("const pendingDeferredInserts = new Map();")
-            && shell.contains("pendingDomActivations.push"),
-        "dom_shell must gate explicit aria-live and implicit live-role (status/alert/log) text and child insertions behind HydrationGate === Live with zero-overhead hot path and pendingDeferredInserts"
+            && shell.contains("const pendingChildrenByParent = new Map();")
+            && shell.contains("const pendingLogicalOrder = new Map();")
+            && shell.contains("function flushPendingDeferredDomOps()"),
+        "dom_shell must gate explicit aria-live, implicit live roles, RemoveAttr, and newly introduced live-region subtrees behind HydrationGate === Live using logical pending child order"
+    );
+    // R3-01: Deferred structural DOM mutations must flush BEFORE dependent listeners/aux bindings/host views/activations
+    // in BOTH per-actor and legacy shared-VM hydration paths.
+    let expected_order = "flushPendingDeferredDomOps();\n    flushPendingListeners();\n    flushDeferredHostViews();\n    flushDeferredImgNotifies();\n    flushPendingDomActivations();";
+    let expected_legacy_order = "flushPendingDeferredDomOps();\n      flushPendingListeners();\n      flushDeferredHostViews();\n      flushDeferredImgNotifies();\n      flushPendingDomActivations();";
+    assert!(
+        shell.contains(expected_order) && shell.contains(expected_legacy_order),
+        "dom_shell must commit deferred structural DOM ops before listeners, aux bindings, host views, and native activations in both per-actor and legacy paths"
     );
     assert!(
         shell.contains("function canMutatePatchNode(el, expectedActor = null) {\n    if (!el || el._isActorRoot) return false;")
