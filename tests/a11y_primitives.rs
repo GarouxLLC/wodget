@@ -317,3 +317,242 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
         "dom_shell must restore dialog focus cleanly while enforcing AI-03 actor ownership"
     );
 }
+
+#[test]
+fn p2_1_formatter_roundtrips_scoped_style_isolated_style_overlay_slots_and_tokens() {
+    use std::process::Command;
+
+    let messy = r#"
+app "FormatAllCssFeatures" {
+layout workspace {
+<main><actor-slot name="content" /><actor-slot name="modal" overlay="true" /></main>
+}
+tokens {
+light { --bg: #ffffff; --surface: rgb(244, 246, 244); --text: #1a1f1a; }
+dark { --bg: #111614; --surface: #1b221f; --text: #eef3ef; }
+}
+tokens { --gap: 12px; }
+style {
+/* global keyframes & container */
+@keyframes pulse { from { opacity: 0.5; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .btn { animation: none; } }
+@container (inline-size >= 320px) { .card { padding-inline: var(--gap); } }
+.note::before { content: "note: ok"; color: var(--text); }
+}
+component Badge {
+scoped style { .badge:hover { background: var(--surface); color: var(--text); } }
+view { <span class="badge">OK</span> }
+}
+actor main isolated_style {
+scoped style { .panel { margin-inline: var(--gap); } }
+view in content { <section><h1>Main</h1><Badge></Badge><div class="panel">Body</div></section> }
+}
+actor modal isolated_style {
+style { .sheet { position: fixed; z-index: 40; } }
+view in modal { <div class="sheet">Overlay</div> }
+}
+}
+"#;
+    let formatted = wodget::language::formatter::format(messy)
+        .expect("format must succeed on all Part A/C syntax");
+    assert_eq!(
+        formatted,
+        wodget::language::formatter::format(&formatted).expect("second format pass must succeed"),
+        "formatter must be idempotent"
+    );
+    for expected in [
+        r#"<actor-slot name="modal" overlay="true" />"#,
+        "tokens {",
+        "light {",
+        "dark {",
+        "--bg: #ffffff;",
+        "--surface: rgb(244, 246, 244);",
+        "--gap: 12px;",
+        "scoped style {",
+        "actor main isolated_style {",
+        "@keyframes pulse {",
+        "@media (prefers-reduced-motion: reduce) {",
+        "@container (inline-size >= 320px) {",
+        r#"content: "note: ok";"#,
+        "/* global keyframes & container */",
+    ] {
+        assert!(
+            formatted.contains(expected),
+            "formatted output missing `{expected}`:\n{formatted}"
+        );
+    }
+
+    // Verify all accessible primitive library files format cleanly & idempotently!
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "libraries/ui/a11y.wodget",
+        "libraries/ui/dialog.wodget",
+        "libraries/ui/tabs.wodget",
+        "libraries/ui/accordion.wodget",
+        "libraries/ui/menu.wodget",
+        "libraries/ui/combobox.wodget",
+        "libraries/ui/tree-view.wodget",
+        "libraries/ui/live-announcer.wodget",
+    ] {
+        let src = std::fs::read_to_string(repo_root.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let once = wodget::language::formatter::format(&src)
+            .unwrap_or_else(|e| panic!("format {rel} failed: {e:?}"));
+        let twice = wodget::language::formatter::format(&once)
+            .unwrap_or_else(|e| panic!("re-format {rel} failed: {e:?}"));
+        assert_eq!(once, twice, "{rel}: formatter must be idempotent");
+    }
+
+    // Verify CLI `wodget fmt --check` and `wodget fmt --write` round-trip!
+    let bin = env!("CARGO_BIN_EXE_wodget");
+    let tmp = std::env::temp_dir().join(format!("wodget-fmt-p2-1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let app_path = tmp.join("app.wodget");
+    std::fs::write(&app_path, messy).unwrap();
+
+    let check_before = Command::new(bin)
+        .args(["fmt", "--check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !check_before.status.success(),
+        "wodget fmt --check must exit non-zero on unformatted file"
+    );
+
+    let write_res = Command::new(bin)
+        .args(["fmt", "--write", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        write_res.status.success(),
+        "wodget fmt --write failed: {}",
+        String::from_utf8_lossy(&write_res.stderr)
+    );
+
+    let check_after = Command::new(bin)
+        .args(["fmt", "--check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        check_after.status.success(),
+        "wodget fmt --check must exit zero after --write: {}",
+        String::from_utf8_lossy(&check_after.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&app_path).unwrap(), formatted);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn p2_2_deep_tree_view_16_levels_compiles_without_hardcoded_depth_cap() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tree_src =
+        std::fs::read_to_string(repo_root.join("libraries/ui/tree-view.wodget")).unwrap();
+    assert!(
+        !tree_src.contains("[1, 2, 3, 4, 5, 6, 7, 8]"),
+        "TreeView must not use a hardcoded 8-step depth array"
+    );
+    assert!(
+        tree_src.contains("open_expandable_nodes") && tree_src.contains("visible_rows"),
+        "TreeView must use input-driven fixpoint and hoisted visible_rows"
+    );
+
+    // Build a 16-level deep tree + missing parent + cycle + disabled branch + leaf node.
+    let mut node_entries = Vec::new();
+    let mut exp_entries = Vec::new();
+    for depth in 1..=16usize {
+        let key = format!("n{depth}");
+        let parent = if depth == 1 {
+            "null".to_owned()
+        } else {
+            format!("\"n{}\"", depth - 1)
+        };
+        let expandable = depth < 16;
+        if expandable {
+            exp_entries.push(format!("\"{key}\""));
+        }
+        node_entries.push(format!(
+            r#"{{ key: "{key}", label: "Level {depth}", parent: {parent}, level: {depth}, expandable: {expandable}, disabled: false }}"#
+        ));
+    }
+    // Missing parent & cyclic pair & non-expandable parent child
+    node_entries.push(r#"{ key: "orphan", label: "Orphan", parent: "missing", level: 2, expandable: false, disabled: false }"#.into());
+    node_entries.push(r#"{ key: "cyc_a", label: "Cycle A", parent: "cyc_b", level: 2, expandable: true, disabled: false }"#.into());
+    node_entries.push(r#"{ key: "cyc_b", label: "Cycle B", parent: "cyc_a", level: 2, expandable: true, disabled: false }"#.into());
+    node_entries.push(r#"{ key: "leaf_child", label: "Under Leaf", parent: "n16", level: 17, expandable: false, disabled: false }"#.into());
+    exp_entries.push("\"cyc_a\"".into());
+    exp_entries.push("\"cyc_b\"".into());
+    exp_entries.push("\"n16\"".into());
+
+    let app_src = format!(
+        r#"
+app "DeepTree16" {{
+  import {{ TreeView, TreeNode }} from "./libraries/ui/a11y.wodget";
+  layout workspace {{
+    <main><actor-slot name="stage" /></main>
+  }}
+  actor stage isolated_style {{
+    state expanded: list<text> = [{exp}];
+    state selected: option<text> = "n1";
+    state nodes: list<TreeNode<text>> = [{nodes}];
+    action pick(k: text) {{ set selected = k; }}
+    action toggle(k: text) {{
+      if (any(expanded, item => item == k)) {{
+        set expanded = filter(expanded, item => item != k);
+      }} else {{
+        set expanded = append(expanded, k);
+      }}
+    }}
+    view in stage {{
+      <section>
+        <h1>Deep Tree</h1>
+        <TreeView types={{text}} nodes={{nodes}} expanded={{expanded}} selected={{selected}} label="Deep hierarchy" on:selected_changed={{pick(event)}} on:toggled={{toggle(event)}}></TreeView>
+      </section>
+    }}
+  }}
+}}
+"#,
+        exp = exp_entries.join(", "),
+        nodes = node_entries.join(", ")
+    );
+
+    let tmp_app = repo_root.join(".tmp_deep_tree16_test.wodget");
+    std::fs::write(&tmp_app, app_src).unwrap();
+    let linked = source_files::load(&tmp_app, Some(repo_root));
+    let _ = std::fs::remove_file(&tmp_app);
+    let linked = linked.expect("link 16-level TreeView app");
+
+    let policy = Policy::from_value(serde_json::json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": { "stage": { "reads": [], "uses": [] } }
+    }))
+    .unwrap();
+    let checked = linked
+        .check_profile_with_options(
+            &policy,
+            Profile::Uix1,
+            CheckOptions {
+                strict_css: true,
+                require_wcag_aa: true,
+            },
+        )
+        .expect("16-level TreeView app must pass strict CSS and WCAG AA");
+    assert!(checked.a11y_ledger().tier1_static.passed);
+
+    let wasm_bundle = compile_wasm_linked(
+        &linked,
+        &policy,
+        Profile::Uix1,
+        None,
+        &WasmEmitOptions {
+            strict_css: true,
+            require_wcag_aa: true,
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("16-level TreeView must compile to WASM bundle");
+    assert!(wasm_bundle.binary_files.contains_key("actor-0.wir"));
+}

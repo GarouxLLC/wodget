@@ -15,8 +15,18 @@ module {
     expandable: bool;
     disabled: bool;
   }
+  record TreeWalk<K: Key> {
+    vis: list<K>;
+    done: bool;
+  }
+  record TreeRow<K: Key> {
+    node: TreeNode<K>;
+    is_tab_stop: bool;
+  }
   fn is_expanded<K: Key>(expanded: list<K>, key: K) -> bool = has_key::<K>(expanded, key);
   fn find_node<K: Key>(nodes: list<TreeNode<K>>, key: K) -> option<TreeNode<K>> = find(nodes, n => compare(n.key, key) == 0);
+  fn root_keys<K: Key>(nodes: list<TreeNode<K>>) -> list<K> = map(filter(nodes, n => !has_value(n.parent)), n => n.key);
+  fn open_expandable_nodes<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>) -> list<TreeNode<K>> = filter(nodes, n => n.expandable && has_key::<K>(expanded, n.key));
   fn expanded_visible_parents<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, vis: list<K>) -> list<K> = map(filter(nodes, n => n.expandable && has_key::<K>(vis, n.key) && has_key::<K>(expanded, n.key)), n => n.key);
   fn node_is_in_layer<K: Key>(node: TreeNode<K>, open_parents: list<K>) -> bool = match (node.parent) {
     None => true;
@@ -24,24 +34,42 @@ module {
   };
   fn nodes_in_layer<K: Key>(nodes: list<TreeNode<K>>, open_parents: list<K>) -> list<K> = map(filter(nodes, n => node_is_in_layer::<K>(n, open_parents)), n => n.key);
   fn grow_visible<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, vis: list<K>) -> list<K> = nodes_in_layer::<K>(nodes, expanded_visible_parents::<K>(nodes, expanded, vis));
-  // Bounded 9-level top-down fixpoint visibility check starting from root nodes:
-  // hides any node with a collapsed ancestor at any depth, a missing parent,
-  // a non-expandable parent, or a cyclic parent chain, while keeping descendant
-  // keys in `expanded` intact across collapse/reopen.
-  fn visible_keys<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>) -> list<K> = fold([1, 2, 3, 4, 5, 6, 7, 8], map(filter(nodes, n => !has_value(n.parent)), n => n.key), (vis, _step) => grow_visible::<K>(nodes, expanded, vis));
+  fn step_visible_next<K: Key>(prev: list<K>, next: list<K>) -> TreeWalk<K> = if length(next) == length(prev) then TreeWalk<K> {
+    vis: prev,
+    done: true
+  } else TreeWalk<K> {
+    vis: next,
+    done: false
+  };
+  fn step_visible<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, acc: TreeWalk<K>) -> TreeWalk<K> = if acc.done then acc else step_visible_next::<K>(acc.vis, grow_visible::<K>(nodes, expanded, acc.vis));
+  // Input-driven bounded top-down fixpoint starting from root nodes:
+  // runs at most once per expanded expandable node (stopping immediately at
+  // fixpoint), so arbitrarily deep valid trees work without a hardcoded depth
+  // cap while deterministically hiding collapsed subtrees, missing parents,
+  // non-expandable parents, and cycles without discarding descendant keys in
+  // `expanded`.
+  fn visible_keys<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>) -> list<K> = fold(open_expandable_nodes::<K>(nodes, expanded), TreeWalk<K> {
+    vis: root_keys::<K>(nodes),
+    done: false
+  }, (acc, _open_node) => step_visible::<K>(nodes, expanded, acc)).vis;
   fn filter_visible<K: Key>(nodes: list<TreeNode<K>>, vis: list<K>) -> list<TreeNode<K>> = filter(nodes, n => has_key::<K>(vis, n.key));
   fn visible_nodes<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>) -> list<TreeNode<K>> = filter_visible::<K>(nodes, visible_keys::<K>(nodes, expanded));
   fn enabled_keys_from<K: Key>(vis_nodes: list<TreeNode<K>>) -> list<K> = map(filter(vis_nodes, n => !n.disabled), n => n.key);
-  fn enabled_visible_keys<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>) -> list<K> = enabled_keys_from::<K>(visible_nodes::<K>(nodes, expanded));
   fn pick_active<K: Key>(keys: list<K>, active: option<K>, selected: option<K>) -> option<K> = if any(keys, k => key_is::<K>(k, active)) then active else if any(keys, k => key_is::<K>(k, selected)) then selected else first_key::<K>(keys);
-  fn active_key<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, active: option<K>, selected: option<K>) -> option<K> = pick_active::<K>(enabled_visible_keys::<K>(nodes, expanded), active, selected);
+  fn active_key_from<K: Key>(vis_nodes: list<TreeNode<K>>, active: option<K>, selected: option<K>) -> option<K> = pick_active::<K>(enabled_keys_from::<K>(vis_nodes), active, selected);
+  fn make_rows_with_tab<K: Key>(vis_nodes: list<TreeNode<K>>, tab_target: option<K>, disabled: bool) -> list<TreeRow<K>> = map(vis_nodes, n => TreeRow<K> {
+    node: n,
+    is_tab_stop: !disabled && !n.disabled && key_is::<K>(n.key, tab_target)
+  });
+  fn make_tree_rows<K: Key>(vis_nodes: list<TreeNode<K>>, active: option<K>, selected: option<K>, disabled: bool) -> list<TreeRow<K>> = make_rows_with_tab::<K>(vis_nodes, active_key_from::<K>(vis_nodes, active, selected), disabled);
+  fn visible_rows<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, active: option<K>, selected: option<K>, disabled: bool) -> list<TreeRow<K>> = make_tree_rows::<K>(visible_nodes::<K>(nodes, expanded), active, selected, disabled);
   fn move_in_keys<K: Key>(keys: list<K>, current: option<K>, kname: text) -> option<K> = if kname == "Home" then first_key::<K>(keys) else if kname == "End" then last_key::<K>(keys) else if kname == "ArrowUp" then previous_key::<K>(keys, current, false) else next_key::<K>(keys, current, false);
   fn plain(key: KeyEvent) -> bool = !key.composing && !key.alt && !key.ctrl && !key.meta;
   fn is_typeahead(key: KeyEvent) -> bool = plain(key) && length(key.key) == 1 && key.key != " ";
   fn handles(key: KeyEvent) -> bool = plain(key) && (key.key == "ArrowDown" || key.key == "ArrowUp" || key.key == "ArrowRight" || key.key == "ArrowLeft" || key.key == "Home" || key.key == "End" || key.key == "Enter" || key.key == " ");
-  fn first_child_key<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, parent_key: K) -> option<K> = first_key::<K>(map(filter(visible_nodes::<K>(nodes, expanded), n => !n.disabled && key_is::<K>(parent_key, n.parent)), n => n.key));
-  fn visible_parent_key<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, parent: option<K>) -> option<K> = if any(enabled_visible_keys::<K>(nodes, expanded), k => key_is::<K>(k, parent)) then parent else null;
-  fn typeahead_node<K: Key>(nodes: list<TreeNode<K>>, expanded: list<K>, ch: text) -> option<K> = first_key::<K>(map(filter(visible_nodes::<K>(nodes, expanded), n => !n.disabled && length(n.label) > 0 && lower_ascii(substring(n.label, 0, 1)) == lower_ascii(ch)), n => n.key));
+  fn first_child_in<K: Key>(vis_nodes: list<TreeNode<K>>, parent_key: K) -> option<K> = first_key::<K>(map(filter(vis_nodes, n => !n.disabled && key_is::<K>(parent_key, n.parent)), n => n.key));
+  fn visible_parent_in<K: Key>(enabled_keys: list<K>, parent: option<K>) -> option<K> = if any(enabled_keys, k => key_is::<K>(k, parent)) then parent else null;
+  fn typeahead_in<K: Key>(vis_nodes: list<TreeNode<K>>, ch: text) -> option<K> = first_key::<K>(map(filter(vis_nodes, n => !n.disabled && length(n.label) > 0 && lower_ascii(substring(n.label, 0, 1)) == lower_ascii(ch)), n => n.key));
   export component TreeView<K: Key> {
     prop nodes: list<TreeNode<K>>;
     prop expanded: list<K>;
@@ -86,9 +114,9 @@ module {
         outline-offset: 2px;
       }
     }
-    action reconcile(next_nodes: list<TreeNode<K>>, next_expanded: list<K>) {
+    action reconcile(vis: list<TreeNode<K>>, next_selected: option<K>) {
       if ( !disabled) {
-        set active = active_key::<K>(next_nodes, next_expanded, active, selected);
+        set active = active_key_from::<K>(vis, active, next_selected);
       }
     }
     action activate(key: K) {
@@ -110,12 +138,12 @@ module {
         set active = key;
       }
     }
-    action keyboard(key: KeyEvent) {
+    action keyboard(key: KeyEvent, vis: list<TreeNode<K>>, enabled_keys: list<K>) {
       if ( !disabled) {
         if (handles(key)) {
-          set active = active_key::<K>(nodes, expanded, active, selected);
+          set active = pick_active::<K>(enabled_keys, active, selected);
           if (key.key == "ArrowDown" || key.key == "ArrowUp" || key.key == "Home" || key.key == "End") {
-            set active = move_in_keys::<K>(enabled_visible_keys::<K>(nodes, expanded), active, key.key);
+            set active = move_in_keys::<K>(enabled_keys, active, key.key);
             match (active) {
               Some(target) => {
                 emit focus_requested(items[target]);
@@ -131,7 +159,7 @@ module {
                       if (node.expandable && !is_expanded::<K>(expanded, k)) {
                         emit toggled(k);
                       } else {
-                        match (first_child_key::<K>(nodes, expanded, k)) {
+                        match (first_child_in::<K>(vis, k)) {
                           Some(child) => {
                             set active = child;
                             emit focus_requested(items[child]);
@@ -154,7 +182,7 @@ module {
                         if (node.expandable && is_expanded::<K>(expanded, k)) {
                           emit toggled(k);
                         } else {
-                          match (visible_parent_key::<K>(nodes, expanded, node.parent)) {
+                          match (visible_parent_in::<K>(enabled_keys, node.parent)) {
                             Some(parent_key) => {
                               set active = parent_key;
                               emit focus_requested(items[parent_key]);
@@ -182,7 +210,7 @@ module {
           }
         } else {
           if (is_typeahead(key)) {
-            match (typeahead_node::<K>(nodes, expanded, key.key)) {
+            match (typeahead_in::<K>(vis, key.key)) {
               Some(target) => {
                 set active = target;
                 emit focus_requested(items[target]);
@@ -199,38 +227,38 @@ module {
         role="tree"
         aria-label={label}
         aria-orientation="vertical"
-        on:keydown={keyboard(event)}
-        on:observe={reconcile(nodes, expanded)}
+        on:keydown={keyboard(event, visible_nodes::<K>(nodes, expanded), enabled_keys_from::<K>(visible_nodes::<K>(nodes, expanded)))}
+        on:observe={reconcile(visible_nodes::<K>(nodes, expanded), selected)}
         event:keydown={prevent: !disabled && (handles(event) || is_typeahead(event)), stop: false}
       >
-        {#each visible_nodes::<K>(nodes, expanded) as node key node.key}
-          {#if node.expandable}
+        {#each visible_rows::<K>(nodes, expanded, active, selected, disabled) as row key row.node.key}
+          {#if row.node.expandable}
             <button
               type="button"
-              class={"ui-tree-item" + (if node.level >= 3 then " ui-tree-item-deep" else if node.level == 2 then " ui-tree-item-nested" else "") + (if key_is::<K>(node.key, selected) then " ui-tree-item-selected" else "")}
-              ref={items[node.key]}
+              class={"ui-tree-item" + (if row.node.level >= 3 then " ui-tree-item-deep" else if row.node.level == 2 then " ui-tree-item-nested" else "") + (if key_is::<K>(row.node.key, selected) then " ui-tree-item-selected" else "")}
+              ref={items[row.node.key]}
               role="treeitem"
-              disabled={disabled || node.disabled}
-              aria-level={node.level}
-              aria-selected={key_is::<K>(node.key, selected)}
-              aria-expanded={is_expanded::<K>(expanded, node.key)}
-              tabindex={if !disabled && !node.disabled && key_is::<K>(node.key, active_key::<K>(nodes, expanded, active, selected)) then 0 else -1}
-              on:click={activate(node.key)}
-              on:focuswithin={focused(node.key, event.within)}
-            >{node.label}</button>
+              disabled={disabled || row.node.disabled}
+              aria-level={row.node.level}
+              aria-selected={key_is::<K>(row.node.key, selected)}
+              aria-expanded={is_expanded::<K>(expanded, row.node.key)}
+              tabindex={if row.is_tab_stop then 0 else -1}
+              on:click={activate(row.node.key)}
+              on:focuswithin={focused(row.node.key, event.within)}
+            >{row.node.label}</button>
           {:else}
             <button
               type="button"
-              class={"ui-tree-item" + (if node.level >= 3 then " ui-tree-item-deep" else if node.level == 2 then " ui-tree-item-nested" else "") + (if key_is::<K>(node.key, selected) then " ui-tree-item-selected" else "")}
-              ref={items[node.key]}
+              class={"ui-tree-item" + (if row.node.level >= 3 then " ui-tree-item-deep" else if row.node.level == 2 then " ui-tree-item-nested" else "") + (if key_is::<K>(row.node.key, selected) then " ui-tree-item-selected" else "")}
+              ref={items[row.node.key]}
               role="treeitem"
-              disabled={disabled || node.disabled}
-              aria-level={node.level}
-              aria-selected={key_is::<K>(node.key, selected)}
-              tabindex={if !disabled && !node.disabled && key_is::<K>(node.key, active_key::<K>(nodes, expanded, active, selected)) then 0 else -1}
-              on:click={activate(node.key)}
-              on:focuswithin={focused(node.key, event.within)}
-            >{node.label}</button>
+              disabled={disabled || row.node.disabled}
+              aria-level={row.node.level}
+              aria-selected={key_is::<K>(row.node.key, selected)}
+              tabindex={if row.is_tab_stop then 0 else -1}
+              on:click={activate(row.node.key)}
+              on:focuswithin={focused(row.node.key, event.within)}
+            >{row.node.label}</button>
           {/if}
         {/each}
       </div>
