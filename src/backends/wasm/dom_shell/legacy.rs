@@ -1023,6 +1023,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     if has_network_caps {
         out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
         out.push_str(caps::IMMEDIATE_STREAM);
+        out.push_str(caps::MOUNT_NETWORK_UTILS);
+        out.push_str(caps::IMMEDIATE_EVALUATOR);
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
     }
     if features.has_wasm_caps {

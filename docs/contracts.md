@@ -344,8 +344,12 @@ admission, including denying `print_page`):
   repeated deliveries and deferred work. This charge bounds payloads,
   separately from allocator overhead and the router's pass limit.
   Overflow stops the mount. A stale cursor cannot consume another item.
-  Profile 4 registers the operation, slot, kind, driver and streaming
-  limits. Existing broker grant and call admissions still apply. Acquire
+  Profile 4 registers the operation, slot, kind, driver, streaming
+  limits and neutral response rules. Each response references a slot.
+  The table rejects duplicate slots, unrecognized kinds, more than
+  65,536 rules per table and trailing bytes. Individual observations
+  may not supply replacement rules. Existing broker grant and call
+  admissions still apply. Acquire
   credentials before Issue, materialize outbound headers only on success
   and recheck the handle immediately before calling the transport. Host
   credential values stay in the browser. The broker assigns a serial per

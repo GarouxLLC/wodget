@@ -2269,7 +2269,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
+pub(super) const MOUNT_NETWORK_UTILS: &str = r#"
   function withRouteDeadline(route, parentCtrl) {
     const ms = route && typeof route.deadline_ms === 'number' && Number.isFinite(route.deadline_ms) && route.deadline_ms > 0
       ? route.deadline_ms
@@ -2364,7 +2364,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return out;
   }
 
-  const MAX_NEUTRAL_BATCH_BYTES = 512 * 1024;
+"#;
+
+pub(super) const IMMEDIATE_EVALUATOR: &str = r#"  const MAX_NEUTRAL_BATCH_BYTES = 512 * 1024;
   const MAX_NEUTRAL_BATCH_RULES = 4096;
 
   function evaluateNeutralResponseViaBroker(route, rules, resp, bodyHash, completionKind, completionPayload) {
@@ -2785,7 +2787,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     };
   }
 
-  async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
+"#;
+
+pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
     const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
     const uncertainSettled = opKind === 1 ? 2 : 1;
     if (

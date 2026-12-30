@@ -16998,7 +16998,14 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .expect("end of runDirectBrokerFetch");
     let direct_body = &shell[direct_start..direct_start + direct_end];
     assert!(direct_body.contains("rawText = decFatal.decode(rawBytes);"));
-    assert!(direct_body.contains("new TextDecoder('utf-8', { fatal: true })"));
+    assert!(direct_body.contains("await readDirectStream("));
+    let stream = shell
+        .split_once("async function readDirectStream(")
+        .expect("direct stream reader")
+        .1;
+    let stream = stream.split_once("\n  }").expect("end of stream reader").0;
+    assert!(stream.contains("new TextDecoder('utf-8', { fatal: true })"));
+    assert!(stream.contains("streamDec.decode()"));
     assert!(direct_body.contains("decodeUtf8Strict(rawBytes, 'response body')"));
 
     // 6. P3 polish: strict validateContext === true & rootEl.replaceChildren() on stale abort,
@@ -17388,8 +17395,11 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         .find("const priorFailure = brokerDenied")
         .expect("sticky priorFailure check at start of mediatedFetch");
     let broker_issue_pos = mf_body
-        .find("const issued = brokerIssue(opened, canonical.wireReq);")
-        .expect("brokerIssue");
+        .find("if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok)")
+        .expect("immediate brokerIssue");
+    let staged_issue_pos = mf_body
+        .find("if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok)")
+        .expect("staged brokerIssue");
     let cred_inject_pos = mf_body
         .find("const credInjected = await resolveAndInjectCredentialHeaders(")
         .expect("resolveAndInjectCredentialHeaders");
@@ -17399,7 +17409,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     assert!(
         prior_check_pos < broker_issue_pos
             && broker_issue_pos < cred_inject_pos
-            && cred_inject_pos < base_fetch_pos,
+            && cred_inject_pos < staged_issue_pos
+            && staged_issue_pos < base_fetch_pos,
         "sticky denial guard must execute at start of mediatedFetch before brokerIssue, credential injection, and baseFetch"
     );
     for flag in [

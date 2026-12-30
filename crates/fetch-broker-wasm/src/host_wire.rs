@@ -85,6 +85,7 @@ fn status(out: &mut Vec<u8>, code: i32, index: u32) {
 #[derive(Default)]
 pub(crate) struct Channel {
     drain: Option<Drain>,
+    evaluators: std::collections::BTreeMap<u32, crate::unified::RuleTable>,
     session: Option<HostSession>,
     disposed: bool,
     fixture: bool,
@@ -95,6 +96,7 @@ impl Channel {
         Self {
             session: None,
             drain: None,
+            evaluators: std::collections::BTreeMap::new(),
             disposed: false,
             fixture: false,
         }
@@ -163,9 +165,23 @@ impl Channel {
                 }
                 _ => return Err(ERR_INVALID_TAG),
             };
+            let mut evaluators = std::collections::BTreeMap::new();
             let routes = if profile == 4 {
                 let n = r.u32()? as usize;
-                Some(r.take(n)?)
+                let mut net = Reader(r.take(n)?);
+                let count = net.u32()? as usize;
+                if count > MAX_EFFECT_ROWS {
+                    return Err(ERR_LIMIT_EXCEEDED);
+                }
+                for _ in 0..count {
+                    let slot = net.u32()?;
+                    let size = net.u32()? as usize;
+                    let table = crate::unified::RuleTable::decode(net.take(size)?)?;
+                    if evaluators.insert(slot, table).is_some() {
+                        return Err(ERR_PROTOCOL);
+                    }
+                }
+                Some(net.0)
             } else {
                 None
             };
@@ -189,6 +205,7 @@ impl Channel {
                 return Err(ERR_PROTOCOL);
             }
             session.relay_enabled = drain.is_some();
+            self.evaluators = evaluators;
             self.drain = drain;
             self.session = Some(session);
             return Ok(BOUND);
@@ -227,6 +244,12 @@ impl Channel {
                 }
                 Ok(WORK)
             }
+            OBSERVE if r.0.first() == Some(&HOST_EVALUATE) && !session.pending() => {
+                r.byte()?;
+                let table = self.evaluators.get(&r.u32()?).ok_or(ERR_PROTOCOL)?;
+                table.evaluate(r.0, out)?;
+                Ok(WORK)
+            }
             OBSERVE if !self.fixture => Self::observe(session, r, out),
             DISPOSE => {
                 let scope = match r.byte()? {
@@ -245,6 +268,7 @@ impl Channel {
                 } else {
                     self.session = None;
                     self.drain = None;
+                    self.evaluators.clear();
                     self.disposed = true;
                     out.push(0);
                 }

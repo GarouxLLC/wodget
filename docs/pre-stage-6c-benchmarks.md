@@ -128,8 +128,12 @@ a minimal stream actor the item counts were 2 for split UTF-8, 0 for
 truncated UTF-8 and 1 for cancellation. All completed cases reported
 zero active or terminal mappings. The full chat example failed to
 compile at its dynamic attribute on line 41 and is outside that evidence.
-The capability drivers and neutral evaluator still assemble response
-metadata in JS. Their size and remaining decisions need review.
+The follow-up to `23a6bf9` registered neutral evaluator tables once
+per route at bind. Native C1 evidence compares an HTTP 403 refusal
+with the original evaluator and rejects kind changes and replacement
+rules. Both transport browser fixtures passed again, as did the
+non-ignored WASM target suite and all 12 emitter checks. The two
+browser fixtures do not exercise a provider-neutral rule table.
 
 The nine staged Chromium cases passed together. For the two-actor
 mask the staged raw / minified shell measured 226,714 / 122,876 bytes.
@@ -153,5 +157,5 @@ the run. Repeat the short-mount comparison under quiet conditions.
 | 6C.1 | Native handoff and error parity cases passed. |
 | 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
 | 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
-| 6C.4 | Timers, relay drain and transport tested in the candidate. Static evaluator registration, capability streaming and click tails remain open. |
+| 6C.4 | Timers, relay drain and transport tested in the candidate. Neutral browser parity, capability streaming and click tails remain open. |
 | 6C.5–6 | Pending. Retain the previous default until the gates in the specification are met. |

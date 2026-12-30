@@ -39,7 +39,7 @@ pub(super) fn codec() -> String {
     writeln!(out, "const NEXT_RELAY={NEXT_RELAY};").unwrap();
     writeln!(
         out,
-        "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY};"
+        "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE};"
     )
     .unwrap();
     out.push_str(BRIDGE);
@@ -137,6 +137,11 @@ function channel(ex,metrics){
       return call(OBSERVE,event===HOST_REFUSED?9:5,(v,a,p)=>{
         a[p]=event;v.setUint32(p+1,id,true);
         if(event===HOST_REFUSED)v.setUint32(p+5,attempt,true);
+      });
+    },
+    evaluate(slot,bytes){
+      return call(OBSERVE,5+bytes.length,(v,a,p)=>{
+        a[p]=HOST_EVALUATE;v.setUint32(p+1,slot,true);a.set(bytes,p+5);
       });
     },
     body(id,eof,bytes){

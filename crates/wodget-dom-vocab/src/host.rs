@@ -28,6 +28,7 @@ pub const HOST_SEND: u8 = 7;
 pub const HOST_REFUSED: u8 = 8;
 pub const HOST_COMPLETE: u8 = 9;
 pub const HOST_BODY: u8 = 10;
+pub const HOST_EVALUATE:u8=11;
 pub const MAX_EFFECT_ROWS: usize = 65_536;
 pub const NEXT_RELAY: u8 = 6;
 pub const MAX_DRAIN_ITEMS: usize = 65_536;

@@ -102,8 +102,76 @@ pub(super) const SESSION: &str = r#"
 "#;
 
 pub(super) const NETWORK: &str = r#"
+  const ruleHeaders=new Map();
+  const completionTags=['ok','failed','end'];
+  const verdicts=['applied','not_applied','indeterminate'];
+  function registerEvaluators(w){
+    const declared=routes.filter(hasNeutralEvaluator);
+    w.u32(declared.length);
+    for(const route of declared){
+      const table=new BW(256),headers=new Map();
+      const kind=['query','mutation','stream'].indexOf(route.kind);
+      guard(kind>=0 && !ruleHeaders.has(route.slot));
+      table.u8(kind);
+      table.u32(route.neutral_responses.length);
+      for(const rule of route.neutral_responses){
+        const verdict=verdicts.indexOf(rule.verdict);
+        const c=rule.completion,tag=completionTags.indexOf(c?.tag);
+        guard(verdict>=0 && tag>=0 && Number.isInteger(rule.status) && rule.status>=0 && rule.status<65536);
+        const hash=rule.body_sha256;
+        guard(hash==null || typeof hash==='string');
+        table.u32(rule.status);table.u8(hash==null?0:1);table.str((hash??'').toLowerCase());
+        const pairs=Object.entries(rule.headers||{});
+        table.u32(pairs.length);
+        for(const [name,value] of pairs){
+          const key=name.toLowerCase();
+          guard(key!=='set-cookie' && typeof value==='string');
+          headers.set(key,name);
+          table.str(key);table.str(value);
+        }
+        guard((c.variant==null || typeof c.variant==='string') && (c.code==null || typeof c.code==='string'));
+        table.u8(verdict);table.u8(tag);table.u8(c.variant?1:0);
+        table.str(c.variant??'');table.str(c.code??'');
+      }
+      ruleHeaders.set(route.slot,{headers,kind});
+      w.u32(route.slot);w.bytes(table.out());
+    }
+  }
+
+  function evaluateNeutralResponseViaBroker(route,rules,resp,bodyHash,completionKind,payload){
+    const {headers,kind}=ruleHeaders.get(route.slot);
+    const status=Number(resp.status),present=completionKind!=null;
+    const tag=present?completionTags.indexOf(completionKind):0;
+    guard(Number.isInteger(status) && status>=0 && status<=65535 && tag>=0);
+    const observed=collectObservedNeutralHeaders(resp.headers,headers);
+    let value='';
+    if(completionKind==='ok'){
+      let v=payload;
+      if(typeof v==='string')try{v=JSON.parse(v);}catch{v=null;}
+      if(typeof v?.tag==='string')value=v.tag;
+    }else if(completionKind==='failed' && typeof payload==='string')value=payload;
+    const w=new BW(128);
+    w.u32(0); // no per-response rules
+    w.u32(status);w.u8(bodyHash==null?0:1);w.str((bodyHash??'').toLowerCase());
+    w.u32(observed.length);
+    for(const [key,v] of observed){w.str(key);w.str(v);}
+    w.u8(present?1:0);w.u8(tag);w.str(value);
+    w.u8(kind);w.u8(1);w.u8(0);
+    w.u8((completionKind==='failed' && value) || httpRefusalCode(status)!==null?1:0);
+    const [reply,r]=hostStep.evaluate(route.slot,w.out());
+    guard(reply===WORK);
+    const evalTag=r.y(),index=r.u(),verdictCode=r.y(),settledOutcome=r.y();
+    r.end();
+    if(evalTag===2)return {matched:false,count:index,evalTag,verdictCode,settledOutcome,
+      reason:'neutral response (HTTP '+status+') matched '+index+' rules or violated completion'};
+    const rule=rules[index],verdict=verdicts[verdictCode];
+    guard(evalTag<=1 && rule && verdict && rule.verdict===verdict);
+    return {matched:true,rule,verdict,evalTag,verdictCode,settledOutcome};
+  }
+
   function routeTable(){
     const w=new BW(256);
+    registerEvaluators(w);
     const entries=Object.entries(config.op_to_slot||{});
     w.u32(entries.length);
     for(const [op,slot] of entries){

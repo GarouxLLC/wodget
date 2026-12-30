@@ -635,17 +635,14 @@ fn push_relay_edges(out: &mut Vec<u8>, edges: &[RelayEdge]) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 // 1. Neutral Response Evaluation & Mutation Settlement (FM-06)
 
-pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralResponseInput, i32> {
-    check_neutral_input_budget(bytes)?;
-    let mut dec = Decoder::new(bytes);
-
-    let rules_len = dec.read_count(MAX_VEC_LEN)?;
+fn read_rules(dec: &mut Decoder<'_>, limit: usize) -> Result<Vec<NeutralRule>, i32> {
+    let rules_len = dec.read_count(limit)?;
     let mut rules = Vec::with_capacity(rules_len.min(dec.remaining() / 24));
     for _ in 0..rules_len {
-        let status = read_u16_status(&mut dec)?;
+        let status = read_u16_status(dec)?;
         let has_body_hash = dec.read_bool()?;
         let body_hash = dec.read_bytes()?;
-        let headers = read_header_matches(&mut dec)?;
+        let headers = read_header_matches(dec)?;
         let verdict = decode_verdict(dec.read_u8()?)?;
         let comp_tag = decode_completion_tag(dec.read_u8()?)?;
         let has_variant = dec.read_bool()?;
@@ -666,6 +663,45 @@ pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralR
         });
     }
 
+    Ok(rules)
+}
+
+pub(crate) struct RuleTable {
+    kind: OpKind,
+    rules: Vec<NeutralRule>,
+}
+
+impl RuleTable {
+    pub fn decode(bytes: &[u8]) -> Result<Self, i32> {
+        check_neutral_input_budget(bytes)?;
+        let mut dec = Decoder::new(bytes);
+        let kind = decode_op_kind(dec.read_u8()?)?;
+        let rules = read_rules(&mut dec, wodget_dom_vocab::host::MAX_EFFECT_ROWS)?;
+        dec.finish()?;
+        if rules.is_empty() {
+            return Err(ERR_INVALID_TAG);
+        }
+        Ok(Self { kind, rules })
+    }
+
+    pub fn evaluate(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
+        let observation = decode_evaluate_neutral_response(bytes)?;
+        if !observation.rules.is_empty()
+            || observation.op_kind != self.kind
+            || !observation.dispatched
+        {
+            return Err(ERR_INVALID_TAG);
+        }
+        let code = write_evaluation(&self.rules, &observation, true, out);
+        if code < 0 { Err(code) } else { Ok(()) }
+    }
+}
+
+pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralResponseInput, i32> {
+    check_neutral_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let rules = read_rules(&mut dec, MAX_VEC_LEN)?;
     let resp = ObservedResponse {
         status: read_u16_status(&mut dec)?,
         has_body_hash: dec.read_bool()?,
@@ -947,13 +983,31 @@ pub fn dispatch_evaluate_neutral_response(bytes: &[u8], out: &mut Vec<u8>) -> i3
         Ok(v) => v,
         Err(code) => return code,
     };
-    let eval = neutral_response::evaluate_response(&input.rules, &input.resp, &input.completion);
+    write_evaluation(&input.rules, &input, false, out)
+}
+
+fn write_evaluation(
+    rules: &Vec<NeutralRule>,
+    input: &EvaluateNeutralResponseInput,
+    registered: bool,
+    out: &mut Vec<u8>,
+) -> i32 {
+    let eval = neutral_response::evaluate_response(rules, &input.resp, &input.completion);
+    let rule_code = registered
+        && match &eval {
+            EvalResult::Matched { rule_index, .. } | EvalResult::Indeterminate { rule_index } => {
+                rules
+                    .get(*rule_index)
+                    .is_some_and(|r| !r.completion.code.is_empty())
+            }
+            _ => false,
+        };
     let settled = neutral_response::settle_outcome(
         input.op_kind,
         input.dispatched,
         &eval,
         input.transport_err,
-        input.has_failure_code,
+        input.has_failure_code || rule_code,
     );
     let (eval_tag, idx_or_count_usize, verdict) = match eval {
         EvalResult::Matched {
@@ -2012,4 +2066,62 @@ pub fn try_encode_init_host_grants(input: &InitHostGrantsInput) -> Result<Vec<u8
 
 pub fn encode_init_host_grants(input: &InitHostGrantsInput) -> Vec<u8> {
     try_encode_init_host_grants(input).expect("unified wire encode overflow")
+}
+#[cfg(test)]
+mod registered_rules {
+    use super::*;
+    #[test]
+    fn static_rules_and_observations_have_same_result_as_immediate() {
+        let mut input = EvaluateNeutralResponseInput {
+            rules: vec![NeutralRule {
+                status: 403,
+                has_body_hash: false,
+                body_hash: vec![],
+                headers: vec![],
+                verdict: decode_verdict(1).unwrap(),
+                completion: CompletionSpec {
+                    tag: decode_completion_tag(1).unwrap(),
+                    has_variant: false,
+                    variant: vec![],
+                    code: b"denied".to_vec(),
+                },
+            }],
+            resp: ObservedResponse {
+                status: 403,
+                has_body_hash: false,
+                body_hash: vec![],
+                headers: vec![],
+            },
+            completion: ObservedCompletion {
+                present: true,
+                tag: decode_completion_tag(1).unwrap(),
+                variant_or_code: b"denied".to_vec(),
+            },
+            op_kind: decode_op_kind(1).unwrap(),
+            dispatched: true,
+            transport_err: decode_transport_err(0).unwrap(),
+            has_failure_code: true,
+        };
+        let mut expected = vec![];
+        let full = encode_evaluate_neutral_response(&input);
+        assert_eq!(dispatch_evaluate_neutral_response(&full, &mut expected), 0);
+        input.rules.clear();
+        input.has_failure_code = false;
+        let dynamics = encode_evaluate_neutral_response(&input);
+        let mut table = vec![1];
+        table.extend(&full[..full.len() - dynamics.len() + 4]);
+        let registered = RuleTable::decode(&table).unwrap();
+        let mut actual = vec![];
+        registered.evaluate(&dynamics, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+        assert!(registered.evaluate(&full, &mut vec![]).is_err());
+        input.op_kind = decode_op_kind(0).unwrap();
+        assert!(
+            registered
+                .evaluate(&encode_evaluate_neutral_response(&input), &mut vec![])
+                .is_err()
+        );
+        table.push(0);
+        assert!(RuleTable::decode(&table).is_err());
+    }
 }

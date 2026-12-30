@@ -767,6 +767,10 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         if !staged {
             out.push_str(caps::IMMEDIATE_STREAM);
         }
+        out.push_str(caps::MOUNT_NETWORK_UTILS);
+        if !staged {
+            out.push_str(caps::IMMEDIATE_EVALUATOR);
+        }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
     }
     if features.has_wasm_caps {
