@@ -1612,6 +1612,76 @@ Across 100,000 sustained clicks p95 stayed at 35 µs and p99 went
 from 120 to 115 µs. Both peaked at 655,360 bytes of WASM memory.
 No isolated timing result attributes the difference to the new fields.
 
+## Staged host operation registration after `f561898`
+
+The [registration contract](pre-stage-6c-dom-shell-spec.md#441-host-operation-registration)
+moves the name-to-ID assignment, grant indexing and replay classification
+into the broker. JavaScript sends each scoped grant once. Both live calls
+and replay use the installed table. The new staged pair rejects missing
+actor rows, duplicate grants and unknown adapters at startup. The immediate
+and legacy profiles retain their original behavior. The browser remains
+responsible for using the captured manifest and executing the selected
+adapter faithfully.
+
+| Mask | Raw JS bytes | Minified | Gzip | Handwritten nonblank lines |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 | 171,944 | 90,183 | 30,650 | 4,001 |
+| 1800 | 257,124 | 132,175 | 42,309 | 6,049 |
+| 17e0 | 345,271 | 171,435 | 53,257 | 8,131 |
+| 1fe0 | 430,471 | 213,471 | 65,445 | 10,179 |
+
+The minimal union is 6,054 handwritten lines and 73 generated lines.
+The WASI binary shrank by 986 bytes and grew by 336 bytes after gzip.
+The 12 raw and minified reference digests were unchanged. Both emitter
+diagnostics passed, including all 8,192 masks. The 45 focused compiler
+checks include agreement with the compiler's complete adapter list and
+the refreshed 449-file source inventory.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Staged 1000 | `6b28968b0031eaf4470f4c5b299a100b71be79c20e07861acc41f42a0afb7fbb` |
+| Staged 1800 | `12651282cf918f0f5e25098d6809b54d4ce9ed6ce10ff8b419519a4d8beb89d1` |
+| Staged 17e0 | `f2893e394ff37541d52632219f8ca2ddabf3554d3f77f25cd6e77d67ad9b9f74` |
+| Staged 1fe0 | `e6e61f0aee7e5c810ae7d6d4478cfbaf92cec1e2ff7b1fcd1bd467a97b0870e2` |
+| Staged WASI, 349,104 bytes, 126,701 gzip | `8f38824006c1e0ed624dc28456b7aba74d30eb829ba96729945b77985790ea58` |
+| Staged import-free, 330,313 bytes | `cfcd81852bcda175901da2796b73091bd563e4eac5fc52c3364d5086fcd1d179` |
+
+The native candidate run passed 17 library, 35 broker, 24 DOM, 23 wire
+and 11 other cases with one ignored benchmark. The new tests exercise
+canonical IDs, per-actor membership, immutable installation, DOM actor
+count mismatch, all truncated prefixes and rejection without partial
+state. Each actor, grant, operation, name and byte limit has exact
+and over-limit cases.
+
+In the staged CDP run eight of ten cases passed initially. The click and
+registration fixtures timed out before mounting. Both passed with fresh
+browsers. For both readable and minified builds six malformed manifests
+failed before any frame or DOM node became visible. Mutating the caller's
+tables during startup still gave the two expected commits. Five of seven
+staged parity cases passed initially. The plan review and standalone
+editor cases hit CDP navigation timeouts. Both passed separately, as did
+both staged WASM target browser cases.
+
+The enforced seven-application comparison passed in 137.83 s. Each row
+uses 100 alternating pairs. Four blank wrappers required a fresh browser
+before measurement. Both profiles agreed on rendered counts, attempts,
+frames, patches and loaded adapters. There were no actor faults, retained
+terminal mappings or leftover mounted children. Peak WASM memory grew by
+one 65,536-byte page on CRM and stayed equal elsewhere.
+
+| Application | Cold gzip bytes, immediate → staged | Change | Mount p95 ms, immediate → staged | Change |
+| --- | ---: | ---: | ---: | ---: |
+| CRM | 499,848 → 519,524 | +3.94% | 90.8 → 94.1 | +3.63% |
+| CRM Board | 415,480 → 435,282 | +4.77% | 42.9 → 40.5 | -5.59% |
+| Interactive map | 416,870 → 436,670 | +4.75% | 47.6 → 48.3 | +1.47% |
+| Plan review | 418,481 → 436,012 | +4.19% | 45.9 → 46.8 | +1.96% |
+| UI controls | 391,873 → 409,608 | +4.53% | 37.7 → 39.4 | +4.51% |
+| Canvas Board | 403,050 → 422,895 | +4.92% | 41.9 → 38.9 | -7.16% |
+| Force graph | 422,019 → 441,822 | +4.69% | 38.5 → 39.0 | +1.30% |
+
+The earlier interaction and site timing failures remain open. This
+comparison measures startup and loaded resources.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

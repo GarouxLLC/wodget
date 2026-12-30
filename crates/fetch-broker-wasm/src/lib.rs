@@ -328,13 +328,23 @@ pub extern "C" fn broker_admit_host_op(len: u32) -> i32 {
 /// `broker_admit_host_op_cached` and `REPLAY_KIND_HISTORY`/`REPLAY_KIND_SESSION`.
 /// Writes `[1]` and returns `1` on success, `[0]` and returns `0` on invalid
 /// metadata (fail-closed), or `< 0` on wire error.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_init_host_grants(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return wire::ERR_BAD_INPUT_LEN;
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.init_host_grants_from_input(len)
+    })
+}
+
+/// Register a staged manifest's operation names, adapters and scoped uses.
+/// Success returns one little-endian u32 ID per operation in input order.
+#[cfg(feature = "candidate-host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_register_host_operations(len: u32) -> i32 {
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.register_host_operations_from_input(len as usize)
     })
 }
 

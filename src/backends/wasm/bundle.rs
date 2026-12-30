@@ -620,7 +620,6 @@ pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
     ("broker_step", 1),
     ("broker_check_data", 1),
     ("broker_validate_credentials", 1),
-    ("broker_init_host_grants", 1),
     ("broker_admit_host_op_cached", 3),
     ("broker_init_replay_ops", 1),
     ("broker_validate_slot_table", 1),
@@ -638,6 +637,7 @@ pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
     ("broker_measure_response_headers", 1),
 ];
 
+pub(super) const STAGED_HOST_REGISTRATION: &str = "broker_register_host_operations";
 pub(super) const ISOLATED_BROKER_FUNCTIONS: &[&str] =
     &["broker_init_relays", "broker_retire_actor"];
 
@@ -806,6 +806,7 @@ fn validate_parsed_wasm_role(
                     ));
                 }
                 validate_host_exports(parsed, version, label)?;
+                require_wasm_func_export(parsed, STAGED_HOST_REGISTRATION, P1, R1, label)?;
             }
             for &(name, arity) in BROKER_FUNCTIONS {
                 let params = &[ValType::I32; 3][..arity];
@@ -814,6 +815,7 @@ fn validate_parsed_wasm_role(
             if host_abi_version.is_none() {
                 for (name, params, results) in [
                     ("broker_neutral_input_ptr", P1, R1),
+                    ("broker_init_host_grants", P1, R1),
                     ("broker_frame_count", P0, R1),
                     ("broker_reset", P0, R1),
                     ("broker_admit_dispatch", P1, R1),

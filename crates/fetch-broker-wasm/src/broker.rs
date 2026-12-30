@@ -39,12 +39,15 @@ pub(crate) struct RelaySession {
     pub(crate) router: CheckedRelayRouter,
 }
 
+pub(crate) type HostOps = BTreeMap<usize, (u8, String)>;
+type HostGrantIndex = BTreeMap<(usize, usize, usize), (usize, usize)>;
+
 struct HostOpSession {
     actor_count: usize,
     live_actors: Vec<bool>,
     policy: HostOpPolicy,
-    grant_index: BTreeMap<(usize, usize, usize), (usize, usize)>,
-    op_meta: BTreeMap<usize, (u8, String)>,
+    grant_index: HostGrantIndex,
+    op_meta: HostOps,
 }
 
 impl HostOpSession {
@@ -58,7 +61,7 @@ impl HostOpSession {
                 .entry((g.actor_id, g.op_kind, g.target_id))
                 .or_insert(slot);
         }
-        let mut grant_index: BTreeMap<(usize, usize, usize), (usize, usize)> = BTreeMap::new();
+        let mut grant_index = HostGrantIndex::new();
         for (approved_slot, g) in input.approved.iter().enumerate() {
             let key = (g.actor_id, g.op_kind, g.target_id);
             if let Some(&declared_slot) = declared_slots.get(&key) {
@@ -67,7 +70,29 @@ impl HostOpSession {
                     .or_insert((declared_slot, approved_slot));
             }
         }
-        let mut op_meta: BTreeMap<usize, (u8, String)> = BTreeMap::new();
+        Self::indexed(input, grant_index)
+    }
+
+    fn from_scoped(input: unified::ScopedHostOperations) -> Option<Self> {
+        // The checked admission kernel takes two vectors. Every scoped
+        // grant occupies the same slot on both sides by construction.
+        let mut index = HostGrantIndex::new();
+        for (slot, g) in input.grants.iter().enumerate() {
+            index.insert((g.actor_id, g.op_kind, g.target_id), (slot, slot));
+        }
+        Self::indexed(
+            unified::InitHostGrantsInput {
+                actor_count: input.actor_count,
+                declared: input.grants.clone(),
+                approved: input.grants,
+                op_meta: input.op_meta,
+            },
+            index,
+        )
+    }
+
+    fn indexed(input: unified::InitHostGrantsInput, grant_index: HostGrantIndex) -> Option<Self> {
+        let mut op_meta = HostOps::new();
         for meta in input.op_meta {
             let bytes = meta.op_name.as_bytes();
             if meta.op_kind == 0
@@ -161,8 +186,8 @@ pub(crate) struct ReplayAccess<'a> {
 }
 
 impl<'a> ReplayAccess<'a> {
-    pub(crate) fn operations(&self) -> Option<&'a BTreeMap<usize, (u8, String)>> {
-        self.hosts.map(|h| &h.op_meta)
+    pub(crate) fn operations(&self) -> Option<(usize, &'a HostOps)> {
+        self.hosts.map(|h| (h.actor_count, &h.op_meta))
     }
 
     pub(crate) fn context(&self, actor: usize, live: bool) -> ReplayAdmissionContext<'a> {
@@ -634,6 +659,40 @@ impl Broker {
             return ERR_BAD_INPUT_LEN;
         }
         unified::dispatch_admit_host_op(&self.input[..len], &mut self.output)
+    }
+
+    pub fn register_host_operations_from_input(&mut self, len: usize) -> i32 {
+        let decoded = self
+            .input_slice(len)
+            .and_then(unified::decode_host_registration);
+        self.install_host_operations(decoded)
+    }
+
+    pub fn register_host_operations_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.install_host_operations(unified::decode_host_registration(bytes))
+    }
+
+    fn install_host_operations(
+        &mut self,
+        decoded: Result<unified::ScopedHostOperations, i32>,
+    ) -> i32 {
+        self.output.clear();
+        if self.host.is_bound() || self.host_op_session.is_some() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
+        let input = match decoded {
+            Ok(input) => input,
+            Err(code) => return code,
+        };
+        for meta in &input.op_meta {
+            self.output.extend((meta.op_kind as u32).to_le_bytes());
+        }
+        let Some(session) = HostOpSession::from_scoped(input) else {
+            self.output.clear();
+            return crate::host_wire::ERR_PROTOCOL;
+        };
+        self.host_op_session = Some(session);
+        1
     }
 
     pub fn init_host_grants_bytes(&mut self, bytes: &[u8]) -> i32 {

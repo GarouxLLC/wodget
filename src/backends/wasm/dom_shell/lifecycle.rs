@@ -1,7 +1,7 @@
 //! One mount scope per emitted ES module. Keep the order of initialization,
 //! publication, failed startup and final disposal visible in one place.
 //! Each input section consists only of complete declarations or statements.
-use super::{DomShellFeatures, loader};
+use super::DomShellFeatures;
 use std::fmt::Write;
 
 pub(super) fn mount(
@@ -18,13 +18,11 @@ pub(super) fn mount(
     } else {
         include_str!("assets/lifecycle/require_csr.mjs")
     };
-    let config = loader::CONFIG;
     let optional = optional_cleanup(features);
     write!(
         module,
         include_str!("assets/lifecycle/mount.mjs"),
         confirmation = confirmation,
-        config = config,
         setup = setup,
         handlers = handlers,
         boot = boot,

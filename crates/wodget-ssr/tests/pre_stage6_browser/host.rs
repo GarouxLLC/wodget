@@ -787,6 +787,19 @@ fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
 
 #[test]
 #[ignore = "requires real Chromium and both pinned broker profiles"]
+fn cdp_staged_host_registration() {
+    for minify in [false, true] {
+        let (_server, mut browser, _) = paired_shells(counter_source(minify), minify);
+        let result = browser
+            .cdp
+            .eval_promise(include_str!("host_registration.mjs"))
+            .unwrap();
+        assert_eq!(result, json!({"rejected":6,"frames":2}));
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium and both pinned broker profiles"]
 fn cdp_staged_publication_counters() {
     for minify in [false, true] {
         let (_server, mut browser, _) = paired_shells(counter_source(minify), minify);

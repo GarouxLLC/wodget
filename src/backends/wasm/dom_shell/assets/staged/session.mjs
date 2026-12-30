@@ -44,10 +44,6 @@
 
   function newFrameState(){ return { binding:null, turn:1n, resources:new Set() }; }
 
-  function classifyReplayHostAdapter(adapter){
-    return adapter==='history_watch'?1:adapter==='session_info'?2:0;
-  }
-
   function registerFrameSlots(bytes){
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
     const step=new HostChannel(brokerEx,hostMetrics);

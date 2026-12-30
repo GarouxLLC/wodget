@@ -20,7 +20,7 @@ export async function mount(rootEl, hostEnv = {{}}) {{
     throw new TypeError('SSR confirmReplay must be a function');
   }}
   const confirmReplay = rawConfirmReplay ?? null;
-{confirmation}{config}{setup}{handlers}{boot}  await waitForPendingAdapters();
+{confirmation}{setup}{handlers}{boot}  await waitForPendingAdapters();
   stats.ready = true;
 {cleanup}{optional}{stats}{RELEASE}  preserveDomOnUnmount = false;
   mountCommitted = true;

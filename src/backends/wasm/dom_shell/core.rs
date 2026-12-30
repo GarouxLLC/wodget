@@ -12,13 +12,16 @@ pub(super) const MODULE_VALIDATION: &str = concat!(
 );
 
 pub(super) fn staged_validation() -> &'static str {
-    use super::super::bundle::{BROKER_FUNCTIONS, ISOLATED_BROKER_FUNCTIONS};
+    use super::super::bundle::{
+        BROKER_FUNCTIONS, ISOLATED_BROKER_FUNCTIONS, STAGED_HOST_REGISTRATION,
+    };
     static VALIDATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         let names: Vec<_> = [
             "broker_abi_version",
             "broker_dom_vocab_abi_version",
             "broker_wfrm_abi_version",
             "broker_transport_abi_version",
+            STAGED_HOST_REGISTRATION,
         ]
         .into_iter()
         .chain(BROKER_FUNCTIONS.iter().map(|&(name, _)| name))
@@ -84,7 +87,15 @@ pub(super) const MOUNT_BROKER_NETWORK: &str = include_str!("assets/core/mount_br
 // driver before attempting any actor mount.
 pub(super) const LOCAL_ONLY: &str = include_str!("assets/core/local_only.mjs");
 
-pub(super) const MOUNT_BROKER_HELPERS: &str = include_str!("assets/core/mount_broker_helpers.mjs");
+pub(super) const MOUNT_BROKER_HELPERS: &str = concat!(
+    include_str!("assets/core/mount_broker_helpers.mjs"),
+    include_str!("assets/registration/immediate_policy.mjs"),
+    include_str!("assets/core/admit_host.mjs"),
+);
+pub(super) const STAGED_BROKER_HELPERS: &str = concat!(
+    include_str!("assets/core/mount_broker_helpers.mjs"),
+    include_str!("assets/core/admit_host.mjs"),
+);
 
 pub(super) const MOUNT_BROKER_INIT_RELAYS: &str =
     include_str!("assets/core/mount_broker_init_relays.mjs");

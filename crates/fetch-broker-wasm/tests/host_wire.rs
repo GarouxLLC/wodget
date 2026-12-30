@@ -701,30 +701,152 @@ fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirm
     }
 }
 
+fn host_registration(ops: &[(&str, &str)], uses: &[&[&str]]) -> Vec<u8> {
+    let mut bytes = (uses.len() as u32).to_le_bytes().to_vec();
+    bytes.extend((ops.len() as u32).to_le_bytes());
+    for &(name, adapter) in ops {
+        bytes.extend(counted(name.as_bytes()));
+        bytes.extend(counted(adapter.as_bytes()));
+    }
+    for actor in uses {
+        bytes.extend((actor.len() as u32).to_le_bytes());
+        for name in *actor {
+            bytes.extend(counted(name.as_bytes()));
+        }
+    }
+    bytes
+}
+
+#[test]
+fn registered_host_ids_are_canonical_scoped_and_immutable() {
+    let ops = [
+        ("watch", "history_watch"),
+        ("copy", "clipboard_write"),
+        ("load", "session_info"),
+    ];
+    let bytes = host_registration(&ops, &[&["load", "watch"], &["copy", "watch"]]);
+    let decoded = fetch_broker_wasm::unified::decode_host_registration(&bytes).unwrap();
+    let rows = decoded
+        .op_meta
+        .iter()
+        .map(|op| (op.op_kind, op.replay_class))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [(3, 1), (1, 0), (2, 2)]);
+    let mut b = Broker::new();
+    assert_eq!(b.register_host_operations_bytes(&bytes), 1);
+    assert_eq!(b.output(), &[3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(
+        b.register_host_operations_bytes(&host_registration(&ops, &[&["copy"], &[]])),
+        ERR_PROTOCOL
+    );
+    assert!(b.output().is_empty());
+    for (actor, row) in [[0, 1, 1], [1, 0, 1]].into_iter().enumerate() {
+        for (i, allowed) in row.into_iter().enumerate() {
+            assert_eq!(
+                b.admit_host_op_cached(actor as u32, i as u32 + 1, 0),
+                allowed
+            );
+        }
+    }
+    assert_eq!(b.admit_host_op_cached(0, 2, 1), 0);
+    assert_eq!(
+        b.host_step_bytes(&bind()),
+        ERR_PROTOCOL,
+        "actor count mismatch"
+    );
+    let mut single = Broker::new();
+    let mut request = bind();
+    request[20] = 2;
+    assert_eq!(single.host_step_bytes(&request), 1);
+    assert_eq!(single.register_host_operations_bytes(&bytes), ERR_PROTOCOL);
+    assert!(single.output().is_empty());
+}
+
+#[test]
+fn host_registration_bounds_are_inclusive_and_grants_are_counted_across_rows() {
+    use fetch_broker_wasm::unified::{
+        MAX_HOST_OP_NAME_BYTES, MAX_INPUT_BYTES, MAX_VEC_LEN, decode_host_registration,
+    };
+    let adapter = "session_info";
+    let longest = "x".repeat(MAX_HOST_OP_NAME_BYTES);
+    let ops = [(longest.as_str(), adapter)];
+    let row = [longest.as_str()];
+    assert!(decode_host_registration(&host_registration(&ops, &[&row])).is_ok());
+
+    let rows = vec![&[][..]; MAX_VEC_LEN];
+    assert!(decode_host_registration(&host_registration(&[], &rows)).is_ok());
+    let mut extra_actor = rows;
+    extra_actor.push(&[]);
+    assert!(decode_host_registration(&host_registration(&[], &extra_actor)).is_err());
+
+    let names: Vec<_> = (0..MAX_VEC_LEN).map(|i| format!("op{i}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut ops: Vec<_> = names.iter().map(|&name| (name, adapter)).collect();
+    let full = host_registration(&ops, &[&names, &[]]);
+    assert_eq!(
+        decode_host_registration(&full).unwrap().grants.len(),
+        MAX_VEC_LEN
+    );
+    assert!(decode_host_registration(&host_registration(&ops, &[&names, &names[..1]])).is_err());
+    ops.push(("extra", adapter));
+    assert!(decode_host_registration(&host_registration(&ops, &[&[]])).is_err());
+
+    // One empty actor row and two counts take 12 bytes. Fill the rest
+    // with valid distinct names so the overrun has no other error.
+    let payload = MAX_INPUT_BYTES - 12;
+    let mut names: Vec<_> = (0..MAX_VEC_LEN)
+        .map(|i| {
+            let record = payload / MAX_VEC_LEN + usize::from(i < payload % MAX_VEC_LEN);
+            format!("{i:0width$}", width = record - 8 - adapter.len())
+        })
+        .collect();
+    for extra in 0..=1 {
+        let ops: Vec<_> = names.iter().map(|name| (name.as_str(), adapter)).collect();
+        let bytes = host_registration(&ops, &[&[]]);
+        assert_eq!(bytes.len(), MAX_INPUT_BYTES + extra);
+        assert_eq!(decode_host_registration(&bytes).is_ok(), extra == 0);
+        names[0].push('x');
+    }
+}
+
+#[test]
+fn malformed_host_registrations_do_not_install_partial_policy() {
+    let ops = [("load", "session_info")];
+    let valid = host_registration(&ops, &[&["load"]]);
+    let mut invalid = vec![
+        host_registration(&ops, &[]),
+        host_registration(&ops, &[&["absent"]]),
+        host_registration(&ops, &[&["load", "load"]]),
+        host_registration(&[ops[0], ops[0]], &[&["load"]]),
+        host_registration(&[("load", "invented")], &[&["load"]]),
+        host_registration(&[(" load", "session_info")], &[&[]]),
+        host_registration(&[(&"a".repeat(257), "session_info")], &[&[]]),
+        [valid.clone(), vec![0]].concat(),
+        [1, 0, 0, 0, 1, 16, 0, 0].to_vec(),
+    ];
+    let mut malformed = valid.clone();
+    malformed[12] = 0xff;
+    invalid.push(malformed);
+    let mut b = Broker::new();
+    for input in invalid
+        .iter()
+        .map(Vec::as_slice)
+        .chain((0..valid.len()).map(|end| &valid[..end]))
+    {
+        assert!(b.register_host_operations_bytes(input) < 0);
+        assert!(b.output().is_empty());
+        assert!(b.admit_host_op_cached(0, 1, 0) < 0);
+    }
+    assert_eq!(b.register_host_operations_bytes(&valid), 1);
+    assert_eq!(b.output(), &[1, 0, 0, 0]);
+}
+
 #[test]
 fn replay_identity_and_replacement_are_scoped_to_one_generation() {
     for strict in [false, true] {
-        use actor_broker_checked::host_ops::HostOpGrant;
-        use fetch_broker_wasm::unified::{
-            HOST_OP_REPLAY_SESSION, HostOpMeta, InitHostGrantsInput, encode_init_host_grants,
-        };
         let mut b = Broker::new();
-        let grant = HostOpGrant {
-            actor_id: 0,
-            op_kind: 1,
-            target_id: 0,
-        };
-        let init = encode_init_host_grants(&InitHostGrantsInput {
-            actor_count: 1,
-            declared: vec![grant],
-            approved: vec![grant],
-            op_meta: vec![HostOpMeta {
-                op_kind: 1,
-                replay_class: HOST_OP_REPLAY_SESSION,
-                op_name: "load".into(),
-            }],
-        });
-        assert_eq!(b.init_host_grants_bytes(&init), 1);
+        let init = host_registration(&[("load", "session_info")], &[&["load"]]);
+        assert_eq!(b.register_host_operations_bytes(&init), 1);
         let mut request = bind();
         request[20] = if strict { 130 } else { 2 };
         assert_eq!(b.host_step_bytes(&request), 1);

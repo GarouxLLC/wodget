@@ -660,7 +660,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
-        out.push_str(hydrate::TOP_LEVEL_HYDRATE);
+        out.push_str(if staged {
+            hydrate::STAGED_HYDRATE
+        } else {
+            hydrate::TOP_LEVEL_HYDRATE
+        });
     }
     if features.has_clipboard_print {
         out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
@@ -677,7 +681,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     }
 
     let module = out;
-    let mut setup = String::new();
+    let mut setup = String::from(if staged {
+        loader::STAGED_CONFIG
+    } else {
+        loader::CONFIG
+    });
     if !lazy {
         setup.push_str(core::NO_LAZY_CONFIG);
     }
@@ -740,13 +748,21 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         core::LOCAL_ONLY
     });
-    out.push_str(core::MOUNT_BROKER_HELPERS);
+    out.push_str(if staged {
+        core::STAGED_BROKER_HELPERS
+    } else {
+        core::MOUNT_BROKER_HELPERS
+    });
     out.push_str(if network {
         registration::NETWORK
     } else {
         registration::LOCAL
     });
-    out.push_str(registration::COMMON);
+    out.push_str(if staged {
+        registration::STAGED
+    } else {
+        registration::COMMON
+    });
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
     if features.has_hydration || !staged {
         out.push_str(events::HYDRATION_EVENTS);
@@ -1027,6 +1043,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn compiler_adapters_require_explicit_broker_replay_classification() {
+        use crate::providers::host::HostAdapter;
+        use wodget_dom_vocab::host::{HostReplay, host_replay};
+        for adapter in HostAdapter::ALL {
+            let expected = match adapter {
+                HostAdapter::HistoryWatch => HostReplay::History,
+                HostAdapter::SessionInfo => HostReplay::Session,
+                _ => HostReplay::Never,
+            };
+            assert_eq!(host_replay(adapter.name()), Some(expected), "{adapter:?}");
+        }
+        assert_eq!(host_replay("unknown"), None);
+    }
+
     // Verify each individual selectable section, so a branch cannot be
     // opened in one feature and accidentally closed inside another.
     #[cfg(feature = "minify-js")]
@@ -1047,6 +1078,10 @@ mod tests {
         }
         check!(
             loader::CONFIG,
+            loader::STAGED_CONFIG,
+            hydrate::STAGED_HYDRATE,
+            core::STAGED_BROKER_HELPERS,
+            registration::STAGED,
             core::TOP_LEVEL_CORE,
             core::TOP_LEVEL_PER_ACTOR_HELPERS,
             stream_swap::SHARED_PREHYDRATE_JOURNAL_JS,

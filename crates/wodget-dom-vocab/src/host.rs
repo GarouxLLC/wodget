@@ -3,6 +3,28 @@
 //! r = counted vector of release IDs. Order matches the validated patch operands.
 
 pub const VERSION: u16 = 1;
+
+/// Replay permission is derived from an admitted adapter identity. A new
+/// compiler adapter needs an explicit decision here before registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostReplay {
+    Never,
+    History,
+    Session,
+}
+
+pub fn host_replay(adapter: &str) -> Option<HostReplay> {
+    Some(match adapter {
+        "history_watch" => HostReplay::History,
+        "session_info" => HostReplay::Session,
+        "document_editor" | "clipboard_write" | "print_page" | "focus" | "scroll_to"
+        | "shortcut" | "visibility" | "session_end" | "relative_clock" | "navigation_guard"
+        | "external_open" | "preference_read" | "preference_write" | "timer_once"
+        | "timer_countdown" | "history_push" | "history_replace" | "canvas_points"
+        | "canvas_board" | "force_graph" | "tile_map" => HostReplay::Never,
+        _ => return None,
+    })
+}
 pub const MAGIC: [u8; 4] = *b"WHST";
 pub const BIND: u16 = 1;
 pub const PREPARE: u16 = 2;

@@ -346,6 +346,14 @@ admission, including denying `print_page`):
   against the owned actor snapshot and decodes it before the first
   mutation. No deferred action keeps the byte view. Earlier experimental
   builds require their matching pinned shell and broker together.
+  Before binding, the staged loader snapshots the manifest's host operations
+  and per-actor grants together. It submits names and adapters once. The
+  broker assigns canonical operation IDs, checks each scoped grant and
+  derives replay eligibility. Duplicate grants, unknown names or adapters,
+  mismatched actor counts and a second installation fail closed. The same
+  cached admission check governs live operations. The effective manifest's
+  authority, accurate encoding and faithful adapter dispatch remain host
+  premises. This C1 check cannot authenticate a substituted manifest.
   The staged loader takes its common and isolated broker functions from
   the Rust packaging tables. The immediate replay buffer and admission
   exports are absent from the staged WASM. During staged SSR, the broker

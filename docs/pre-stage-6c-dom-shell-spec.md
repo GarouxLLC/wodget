@@ -133,7 +133,7 @@ actions, faithful delivery and physical execution. The Rust model can
 constrain a command without establishing that the browser executed it.
 
 Remaining review areas include replay envelope checks, activation and early
-edit scheduling, JS capability error classification, registration consistency
+edit scheduling, JS capability error classification, manifest provenance
 and nested input policy. Mark each as moved, mechanically enforced or retained
 with an explicit host dependency and a browser fixture before promotion.
 Removing lines, compressing syntax or extracting files alone cannot close
@@ -210,7 +210,42 @@ In 6C.0 record existing limits and fixtures. In 6C.2 publish concrete candidate 
 
 Factor the bootstrap into a minimal trusted loader and a Rust configuration admission step. The loader still resolves host overrides, captures browser APIs, checks artifact identities and required exports, instantiates the broker and enforces isolation selection. It cannot ask an unvalidated broker to vouch for its own identity.
 
-Afterwards register normalized actor, slot, grant, route, relay and adapter metadata once. Reuse `init_host_grants`, relay initialization, DOM slots and replay bindings. Derive the registration from the **effective** manifest, retaining explicit empty grant lists. If the compiler emits compact tables, bind them to the same configuration and check consistency with host-supplied inputs. Avoid two independently authoritative manifests. Return stable indices for hot calls. Preserve lazy loading, early SSR admission and current bounded parallel loading. Measure setup bytes, instantiation time and pages before adding another artifact.
+Afterwards register normalized actor, slot, grant, route, relay and adapter metadata once. Reuse cached grant admission, relay initialization, DOM slots and replay bindings. Derive the registration from the **effective** manifest, retaining explicit empty grant lists. If the compiler emits compact tables, bind them to the same configuration and check consistency with host-supplied inputs. Avoid two independently authoritative manifests. Return stable indices for hot calls. Preserve lazy loading, early SSR admission and current bounded parallel loading. Measure setup bytes, instantiation time and pages before adding another artifact.
+
+#### 4.4.1 Host operation registration
+
+The staged v1 pair requires `broker_register_host_operations` in place of
+`broker_init_host_grants`. Pin the matching experimental broker and shell.
+Only the immediate profile continues to send numeric grants. The compiler
+intersects declared uses with approved names in `manifest.rs`. The staged
+loader snapshots `host_ops` and `actor_host_ops` together with
+`structuredClone` before yielding control to a caller with a direct
+manifest. The same snapshot supplies later adapter lookups.
+
+The input uses little-endian u32 counts and UTF-8 strings prefixed by their
+byte count. Read the actor count, operation count, then a name and adapter
+for each operation. For each actor in slot order read a count followed by
+that many names. Include empty rows. The broker accepts 1 through 4,096
+actors, at most 4,096 operations and 4,096 total grants, 256 bytes per
+string and 1 MiB for the entire input. Check the actor count against the
+instances at startup and again against the DOM table at bind.
+
+Rust rejects duplicate operation names, duplicate names within a row,
+unknown grants or adapters, malformed encoding and trailing bytes. A name
+may occur in different actors' rows. Rank distinct operation names in
+ascending UTF-8 order starting at one. Success returns status 1 and one
+u32 ID per operation in **input** order. The shell checks the output size
+and caches these IDs. A failure exposes no partial IDs or new grants.
+Only one installation may succeed and it must precede binding.
+
+Rust maps `history_watch` and `session_info` to their respective replay
+classes. Every other supported adapter requires an explicit no-replay
+classification. The scoped grant index supplies both slots to the existing
+cached checker. This checks consistency within the supplied manifest.
+The origin of the authority, fidelity of the snapshot and execution of
+the selected adapter are still premises. Exercise these boundaries with
+the native host wire cases and `cdp_staged_host_registration` in readable
+and minified builds.
 
 ## 5. The frame protocol in detail
 

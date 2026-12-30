@@ -1,0 +1,3 @@
+  registerFetchPlan();
+  registerHostOperations();
+  registerReplayOperations();

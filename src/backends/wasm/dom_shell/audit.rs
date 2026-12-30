@@ -32,7 +32,7 @@ fn module_globals(source: &str) -> std::collections::BTreeSet<String> {
         Set String Symbol TextDecoder TextEncoder TypeError URL URLSearchParams Uint32Array Uint8Array
         WeakMap WeakSet WebAssembly clearInterval clearTimeout crypto decodeURIComponent document
         encodeURIComponent globalThis history location navigator parseInt performance queueMicrotask
-        sessionStorage setInterval setTimeout undefined window";
+        sessionStorage setInterval setTimeout structuredClone undefined window";
     let unexpected: Vec<_> = globals
         .iter()
         .filter(|s| !allowed.split_whitespace().any(|a| a == s.as_str()))
@@ -51,6 +51,16 @@ fn staged_module_globals() {
         assert!(!source.contains("broker_admit_replay_entry"));
         assert!(!source.contains("broker_replay_input_ptr"));
         assert!(!source.contains("actorTelemetryByIdx"));
+        assert!(source.contains("broker_register_host_operations"));
+        for removed in [
+            "hostOpDeclaredGrants",
+            "hostOpApprovedGrants",
+            "hostOpGrantSlotMap",
+            "classifyReplayHostAdapter",
+            "broker_init_host_grants",
+        ] {
+            assert!(!source.contains(removed), "{removed} in staged shell");
+        }
         if mask & 0x800 != 0 {
             assert!(source.contains("hostStep.match("));
             assert!(!source.contains("brokerAdmitReplayEffect"));
@@ -222,7 +232,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("event writers", &writers),
         ("WHST bridge", &bridge),
         ("loader", &disabled),
-        ("loader", loader::CONFIG),
+        ("loader", loader::STAGED_CONFIG),
         ("loader", loader::STAGED_ISOLATION),
         ("loader", loader::OVERRIDES),
         ("loader", loader::STATE),
@@ -239,9 +249,9 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("events", events::CAPTURE),
         ("events", core::MOUNT_LISTENERS),
         ("events", core::MOUNT_JSON_EVENTS),
-        ("broker and grants", core::MOUNT_BROKER_HELPERS),
+        ("broker and grants", core::STAGED_BROKER_HELPERS),
         ("broker and grants", registration::LOCAL),
-        ("broker and grants", registration::COMMON),
+        ("broker and grants", registration::STAGED),
         ("broker and grants", core::MOUNT_BROKER_INIT_RELAYS),
         ("wire and probes", core::LOCAL_ONLY),
         ("wire and probes", core::AMBIENT_PROBE),

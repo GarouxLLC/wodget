@@ -2022,6 +2022,77 @@ pub fn decode_route_invalidation_output(bytes: &[u8]) -> Result<RouteInvalidatio
 // ---------------------------------------------------------------------------
 // 9. Cached Per-Actor Host-Operation Grant Table (Finding 8 + Finding 5d)
 
+/// Only one grant list crosses the staged registration boundary.
+#[derive(Debug)]
+pub struct ScopedHostOperations {
+    pub actor_count: usize,
+    pub grants: Vec<HostOpGrant>,
+    pub op_meta: Vec<HostOpMeta>,
+}
+
+/// Staged manifests contain only the compiler's intersection of declared
+/// and approved host uses. The browser supplies names, never grant slots,
+/// numeric IDs or replay permissions. Keep metadata in input order so the
+/// result can return one broker ID for each supplied operation.
+pub fn decode_host_registration(bytes: &[u8]) -> Result<ScopedHostOperations, i32> {
+    use wodget_dom_vocab::host::{HostReplay, host_replay};
+    check_input_budget(bytes)?;
+    let mut dec = crate::dom_broker::RawDecoder::new(bytes);
+    let actor_count = dec.read_count(MAX_VEC_LEN)?;
+    if actor_count == 0 {
+        return Err(ERR_INVALID_TAG);
+    }
+    let count = dec.read_count(MAX_VEC_LEN)?;
+    let mut names = std::collections::BTreeMap::new();
+    let mut op_meta = Vec::with_capacity(count.min(dec.remaining() / 8));
+    for index in 0..count {
+        let name = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+        let adapter = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+        if name.is_empty() || names.insert(name.to_owned(), index).is_some() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let replay_class = match host_replay(adapter).ok_or(ERR_INVALID_TAG)? {
+            HostReplay::History => HOST_OP_REPLAY_HISTORY,
+            HostReplay::Session => HOST_OP_REPLAY_SESSION,
+            HostReplay::Never => HOST_OP_REPLAY_NONE,
+        };
+        op_meta.push(HostOpMeta {
+            op_kind: 0,
+            replay_class,
+            op_name: name.to_owned(),
+        });
+    }
+    // BTreeMap order agrees with compiler-side identifiers, regardless
+    // of JSON object enumeration order. Zero is never a valid ID.
+    for (offset, &index) in names.values().enumerate() {
+        op_meta[index].op_kind = offset + 1;
+    }
+    let mut declared = Vec::new();
+    let mut seen = vec![usize::MAX; count];
+    for actor_id in 0..actor_count {
+        let n = dec.read_count(MAX_VEC_LEN - declared.len())?;
+        for _ in 0..n {
+            let name = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+            let &index = names.get(name).ok_or(ERR_INVALID_TAG)?;
+            if seen[index] == actor_id {
+                return Err(ERR_INVALID_TAG);
+            }
+            seen[index] = actor_id;
+            declared.push(HostOpGrant {
+                actor_id,
+                op_kind: op_meta[index].op_kind,
+                target_id: 0,
+            });
+        }
+    }
+    dec.finish()?;
+    Ok(ScopedHostOperations {
+        actor_count,
+        grants: declared,
+        op_meta,
+    })
+}
+
 pub fn decode_init_host_grants(bytes: &[u8]) -> Result<InitHostGrantsInput, i32> {
     check_input_budget(bytes)?;
     let mut dec = Decoder::new(bytes);

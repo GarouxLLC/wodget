@@ -6,12 +6,11 @@ use crate::wire::{
     ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
 };
 use crate::{
-    broker::{RelaySession, ReplayAccess},
+    broker::{HostOps, RelaySession, ReplayAccess},
     host_effects::Command,
     host_relay::{Delivery, Drain},
 };
 use wodget_dom_vocab::host::*;
-type HostOps = std::collections::BTreeMap<usize, (u8, String)>;
 
 pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
@@ -270,7 +269,7 @@ impl Channel {
         &mut self,
         mut r: Reader<'_>,
         out: &mut Vec<u8>,
-        ops: Option<&HostOps>,
+        ops: Option<(usize, &HostOps)>,
         router: Option<&mut RelaySession>,
     ) -> Result<u16, i32> {
         if self.is_bound() {
@@ -314,7 +313,9 @@ impl Channel {
         if let Some(routes) = routes {
             session.register_routes(routes, evaluators)?;
         }
-        if ops.is_some_and(|ops| !session.register_hosts(ops)) {
+        if ops.is_some_and(|(actors, ops)| {
+            actors != session.dom().actor_count() || !session.register_hosts(ops)
+        }) {
             return Err(ERR_PROTOCOL);
         }
         let count = session.dom().actor_count() as u32;

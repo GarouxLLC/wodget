@@ -3,7 +3,15 @@
 //! keyed by deterministic `effect_id` in server completion order, shared
 //! pre-hydration edit journal replay, and mismatch fallback (`has_hydration`).
 
-pub(super) const TOP_LEVEL_HYDRATE: &str = include_str!("assets/hydrate/top_level_hydrate.mjs");
+pub(super) const TOP_LEVEL_HYDRATE: &str = concat!(
+    include_str!("assets/hydrate/top_level_hydrate.mjs"),
+    include_str!("assets/hydrate/immediate_class.mjs"),
+    include_str!("assets/hydrate/early_adoption.mjs"),
+);
+pub(super) const STAGED_HYDRATE: &str = concat!(
+    include_str!("assets/hydrate/top_level_hydrate.mjs"),
+    include_str!("assets/hydrate/early_adoption.mjs"),
+);
 
 pub(super) const APPLY_BIND_OPS: &str = include_str!("assets/hydrate/apply_bind_ops.mjs");
 

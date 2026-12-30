@@ -81,7 +81,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     }
 
     let module = out;
-    let mut setup = String::new();
+    let mut setup = String::from(super::loader::CONFIG);
     setup.push_str(MOUNT_OPEN_ACTORS_LEGACY);
     setup.push_str(MOUNT_OPEN_STATS_LEGACY_FIELDS);
     setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
