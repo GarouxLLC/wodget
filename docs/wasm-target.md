@@ -111,15 +111,16 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
      listeners/host-views/focus/dialog/popover/effects until every actor adopts
      and `confirmReplay === true`, and mediating every SSR replay row).
 3. **Modular, Broker-Gated DOM Shell (`dom-shell.mjs`)**:
-   - Emitted per-app from focused Rust submodules
-     (`src/backends/wasm/dom_shell/{core,caps,history,services,timers,hydrate,stream_swap}.rs`
-     for the audited isolated per-actor kernel, `legacy.rs` for explicit
-     `--no-per-actor-isolation` / `not_applicable` opt-out bundles, and
-     standalone lazy ES adapter modules in
-     `{documents,canvas,canvas_board,force_graph,tile_map,drag}.rs`)
-     guided by `DomShellFeatures::from_checked` (`dom_shell::emit_for` +
-     `dom_shell::emit_adapter_modules`),
-     acting strictly as a mechanical browser DOM/fetch adapter that fails
+   - The [shell audit guide](../src/backends/wasm/dom_shell/ASSETS.md)
+     maps JS, HTML and CSS inputs to their Rust selectors. The compiler
+     embeds the sources with `include_str!`. Streaming page templates live
+     under `crates/wodget-ssr/src/shell/`. `DomShellFeatures::from_checked`
+     selects per-app fragments and lazy adapters through
+     `dom_shell::emit_for` and `dom_shell::emit_adapter_modules`.
+     `legacy.rs` assembles explicit `--no-per-actor-isolation` bundles.
+     The [experimental staged protocol](pre-stage-6c-dom-shell-spec.md)
+     requires its own pinned broker, with replay routed through WHST.
+   - The default shell fails
      closed whenever `fetch_broker_wasm.wasm` or any required broker export
      (including `broker_transport_abi_version`, `broker_lower_transport_request`,
      `broker_check_request_budget`, `broker_measure_response_headers`, and

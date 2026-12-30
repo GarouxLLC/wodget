@@ -160,7 +160,7 @@ pub extern "C" fn broker_wfrm_input_ptr(len: u32) -> usize {
 /// Ensures the broker's linear-memory input buffer holds at least `len` bytes
 /// for `broker_admit_replay_entry` (capped at `MAX_REPLAY_INPUT_BYTES` = 4 MiB + 64 KiB)
 /// and returns its pointer, or `0` on failure.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_replay_input_ptr(len: u32) -> usize {
     let Ok(len) = usize::try_from(len) else {
         return 0;
@@ -620,7 +620,7 @@ pub extern "C" fn broker_hydration_state() -> u32 {
 /// (`ok`/`tagged`/`error` query responses and `store_update` entries) in `input[..len]`.
 /// Enforces `Hydrating` state, `FM-08` query-only rules, actor grants, `check_data`,
 /// and `AI-05`/`AI-06` store-read grants. Returns `1` if admitted, or `< 0` on violation.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_admit_replay_entry(actor_idx: u32, len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return wire::ERR_BAD_INPUT_LEN;

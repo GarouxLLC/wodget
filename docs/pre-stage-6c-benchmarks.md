@@ -1471,6 +1471,84 @@ fixture confirms the two-row replay only after delivery. A duplicate
 row never reaches confirmation. Source inventory coverage is now 432
 files. Results are local C1 evidence.
 
+### Replay checks and smaller staged export surface
+
+At `4d08e76`, 21 packaging tests, 83 default freeze, serve, target
+and parity tests, nine staged compatibility cases and eight focused
+Chromium cases passed. The 31-case enforced run passed 24 cases in
+500.71 seconds. The application wrapper timed out twice at
+`about:blank` after CRM and Plan Review missed mount p95. A separate
+complete seven-app run missed CRM Board and Plan Review mount p95
+(+12.80% and +10.26%) and Canvas Board cold gzip (+5.12%,
+403,050 to 423,698 bytes). Neither run passed.
+
+The six other failures in the 31-case run were timing gates.
+
+| Workload | Observed misses |
+| --- | --- |
+| List | 100 rows p95 +8.76%, p99 +30.09%. 500 and 2,000 rows p99 +13.83% and +16.53% |
+| Two actors, fresh | p95 100 to 110 µs, p99 175 to 220 µs |
+| Fresh scale | 1, 8, 32 and 64 actors all exceeded p95 and p99 limits |
+| 100,000 sustained | p95 20 to 25 µs, p99 40 to 45 µs |
+| First paint | p99 684 to 920 µs |
+| Site navigation | Mount p95 107.4 to 133.5 ms |
+
+Counter startup and compiler memory passed. Cold gzip grew 4.74%
+for CSR, 3.78% for SSR and 2.43% for the site. Paired performance
+runs use the frozen 313,752-byte WASI broker
+`577f25691c8145cf871467e20c64f99715073d01f7d7a94b5380f577967d1a9f`.
+The rebuilt immediate broker above is a separate compatibility check.
+
+After that run, removing the two immediate replay exports exposed a
+stale list in the browser validator. Seven of eight focused cases
+rejected the new broker before mount. The compiler now emits required
+staged function names from the packaging tables. The corrected loader
+passed all eight cases, the module globals check and the exhaustive
+8,192-mask cache comparison. All twelve reference digests still match.
+The inventory now pins 435 inputs. See the [source guide](../src/backends/wasm/dom_shell/ASSETS.md).
+
+| Mask | Raw JS bytes | Minified | Gzip | Handwritten nonblank lines |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 | 173,183 | 90,363 | 30,738 | 4,034 |
+| 1800 | 258,457 | 132,428 | 42,411 | 6,084 |
+| 17e0 | 346,510 | 171,611 | 53,379 | 8,164 |
+| 1fe0 | 431,804 | 213,727 | 65,566 | 10,214 |
+
+The union has 6,089 nonblank lines plus 73 generated writer and
+codec lines. The count includes the declaration containing the Rust
+export list. Its change from 18 lines to one explains 17 lines of
+the decrease. The actual decision removed is which ordinary broker
+functions must exist at startup. JavaScript still checks the instance
+and ABI results. The staged WASI broker saves 2,915 raw and 1,261
+compressed bytes relative to `4d08e76`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Staged 1000 | `070d48580c8ef18edbfb88b6e8bfd17b8a1687a27b356b3fc6750e5ae5269d7c` |
+| Staged 1800 | `e729413b4b49e8ef02fce31f8f8091a9f9852fc848c7f0ad0af65d3ed18639fe` |
+| Staged 17e0 | `62ea7774a8c3e90151d077bec6e1e4466aeae69a73235f77ab1501d15f69821f` |
+| Staged 1fe0 | `f206ca79f0974be4f8317ac2c31a1b2d861ef46047c0460a92ab89cfd1a6cfc1` |
+| Staged WASI, 349,155 bytes, 126,109 gzip | `d5a910d72e51fa45407432ef75cfb4055ce950370ecac958f936912bfd8bf0da` |
+| Staged import-free, 330,358 bytes | `43d414bd6a62467f26ab6244232b87d52483463a902414e6dac1955624c2198e` |
+
+The corrected pair passed the seven-application group with enforcement
+enabled (136.01 s). The UI Controls wrapper needed one retry after
+opening at `about:blank`. Both profiles ran before comparison. All peak
+WASM checks passed. The nine staged Chromium compatibility cases also
+passed on this pair. These are local results. Variation between runs
+and the open interaction, paint and site gates still preclude promotion.
+The full 31-case result above predates the export change.
+
+| Application | Cold gzip bytes, immediate to staged | Change | Mount p95 ms, immediate to staged |
+| --- | ---: | ---: | ---: |
+| CRM | 499,848 to 519,096 | +3.85% | 87.5 to 85.5 |
+| CRM Board | 415,480 to 434,862 | +4.66% | 43.1 to 43.8 |
+| Interactive Map | 416,870 to 436,250 | +4.65% | 49.8 to 48.3 |
+| Plan Review | 418,481 to 435,543 | +4.08% | 37.6 to 38.5 |
+| UI Controls | 391,873 to 409,141 | +4.41% | 39.4 to 37.8 |
+| Canvas Board | 403,050 to 422,429 | +4.81% | 46.5 to 42.3 |
+| Force Graph | 422,019 to 441,400 | +4.59% | 46.9 to 47.0 |
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

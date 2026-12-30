@@ -607,6 +607,40 @@ fn require_wasm_func_export(
     Ok(index)
 }
 
+// The staged loader also consumes these names. All parameters and the
+// single result are i32. Version functions have separate value checks.
+pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
+    ("broker_input_ptr", 1),
+    ("broker_wfrm_input_ptr", 1),
+    ("broker_transport_input_ptr", 1),
+    ("broker_output_ptr", 0),
+    ("broker_output_len", 0),
+    ("broker_init", 1),
+    ("broker_check_plan", 1),
+    ("broker_step", 1),
+    ("broker_check_data", 1),
+    ("broker_validate_credentials", 1),
+    ("broker_init_host_grants", 1),
+    ("broker_admit_host_op_cached", 3),
+    ("broker_init_replay_ops", 1),
+    ("broker_validate_slot_table", 1),
+    ("broker_admit_capability_pin", 1),
+    ("broker_init_dom_slots", 1),
+    ("broker_reset_actor_dom", 1),
+    ("broker_adopt_subtree", 2),
+    ("broker_hydration_begin", 1),
+    ("broker_hydration_mark_actor_bound", 1),
+    ("broker_hydration_confirm", 1),
+    ("broker_hydration_is_live", 0),
+    ("broker_hydration_state", 0),
+    ("broker_lower_transport_request", 1),
+    ("broker_check_request_budget", 1),
+    ("broker_measure_response_headers", 1),
+];
+
+pub(super) const ISOLATED_BROKER_FUNCTIONS: &[&str] =
+    &["broker_init_relays", "broker_retire_actor"];
+
 #[cfg(feature = "wasm-validate")]
 fn validate_parsed_wasm_role(
     parsed: &ParsedWasmModule,
@@ -617,7 +651,6 @@ fn validate_parsed_wasm_role(
     const P0: &[ValType] = &[];
     const P1: &[ValType] = &[ValType::I32];
     const P2: &[ValType] = &[ValType::I32, ValType::I32];
-    const P3: &[ValType] = &[ValType::I32, ValType::I32, ValType::I32];
     const R1: &[ValType] = &[ValType::I32];
 
     require_wasm_memory_export(parsed, label)?;
@@ -774,37 +807,9 @@ fn validate_parsed_wasm_role(
                 }
                 validate_host_exports(parsed, version, label)?;
             }
-            for (name, params, results) in [
-                ("broker_input_ptr", P1, R1),
-                ("broker_wfrm_input_ptr", P1, R1),
-                ("broker_replay_input_ptr", P1, R1),
-                ("broker_transport_input_ptr", P1, R1),
-                ("broker_output_ptr", P0, R1),
-                ("broker_output_len", P0, R1),
-                ("broker_init", P1, R1),
-                ("broker_check_plan", P1, R1),
-                ("broker_step", P1, R1),
-                ("broker_check_data", P1, R1),
-                ("broker_validate_credentials", P1, R1),
-                ("broker_init_host_grants", P1, R1),
-                ("broker_admit_host_op_cached", P3, R1),
-                ("broker_init_replay_ops", P1, R1),
-                ("broker_validate_slot_table", P1, R1),
-                ("broker_admit_capability_pin", P1, R1),
-                ("broker_init_dom_slots", P1, R1),
-                ("broker_reset_actor_dom", P1, R1),
-                ("broker_adopt_subtree", P2, R1),
-                ("broker_hydration_begin", P1, R1),
-                ("broker_hydration_mark_actor_bound", P1, R1),
-                ("broker_hydration_confirm", P1, R1),
-                ("broker_hydration_is_live", P0, R1),
-                ("broker_hydration_state", P0, R1),
-                ("broker_admit_replay_entry", P2, R1),
-                ("broker_lower_transport_request", P1, R1),
-                ("broker_check_request_budget", P1, R1),
-                ("broker_measure_response_headers", P1, R1),
-            ] {
-                require_wasm_func_export(parsed, name, params, results, label)?;
+            for &(name, arity) in BROKER_FUNCTIONS {
+                let params = &[ValType::I32; 3][..arity];
+                require_wasm_func_export(parsed, name, params, R1, label)?;
             }
             if host_abi_version.is_none() {
                 for (name, params, results) in [
@@ -817,6 +822,8 @@ fn validate_parsed_wasm_role(
                     ("broker_admit_host_op", P1, R1),
                     ("broker_admit_dom_op", P1, R1),
                     ("broker_validate_frame", P2, R1),
+                    ("broker_replay_input_ptr", P1, R1),
+                    ("broker_admit_replay_entry", P2, R1),
                     ("broker_match_stream_start", P1, R1),
                 ] {
                     require_wasm_func_export(parsed, name, params, results, label)?;
@@ -831,7 +838,7 @@ fn validate_parsed_wasm_role(
                 }
             }
             if per_actor_isolation {
-                for name in ["broker_init_relays", "broker_retire_actor"] {
+                for &name in ISOLATED_BROKER_FUNCTIONS {
                     require_wasm_func_export(parsed, name, P1, R1, label)?;
                 }
             }

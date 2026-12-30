@@ -308,7 +308,7 @@ admission, including denying `print_page`):
   `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
   listeners, `SyncHost`, focus/dialog/popover, `syncImgSrc`, and effect
   dispatches until every actor adopts and `confirmReplay(receipt) === true`
-  (including across `await resetActorSlot`), SSR replay rows route through
+  (including across `await resetActorSlot`), immediate SSR replay rows route through
   `broker_admit_replay_entry`, and `dom-shell.mjs` delegates neutral response
   evaluation (`broker_evaluate_neutral_response`, zero JS fallback),
   value-oblivious credential policy/injection checks
@@ -346,7 +346,10 @@ admission, including denying `print_page`):
   against the owned actor snapshot and decodes it before the first
   mutation. No deferred action keeps the byte view. Earlier experimental
   builds require their matching pinned shell and broker together.
-  During staged SSR, the broker records the ordered replay plan per actor.
+  The staged loader takes its common and isolated broker functions from
+  the Rust packaging tables. The immediate replay buffer and admission
+  exports are absent from the staged WASM. During staged SSR, the broker
+  records the ordered replay plan per actor.
   A zero width requires a pending effect match on binding, turn, operation,
   body and optional local ID. Rust resolves host class or registered
   query grants, admits the observed payload and returns actor delivery

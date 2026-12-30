@@ -637,7 +637,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     if !staged {
         out.push_str(core::UNPINNED_WASM);
     }
-    out.push_str(core::MODULE_VALIDATION);
+    out.push_str(if staged {
+        core::staged_validation()
+    } else {
+        core::MODULE_VALIDATION
+    });
     if lazy {
         out.push_str(core::LAZY_GLOBALS);
     }

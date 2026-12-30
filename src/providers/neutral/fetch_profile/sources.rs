@@ -1258,6 +1258,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/immediate_exports.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_exports.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/immediate_frame_calls.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1295,6 +1303,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/module_validation.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/module_validation_end.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/module_validation_end.mjs"
         )),
     ),
     (
@@ -1591,6 +1607,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/slice_validation.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/staged_exports.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/staged_exports.mjs"
         )),
     ),
     (

@@ -5,7 +5,38 @@ pub(super) const TOP_LEVEL_CORE: &str = include_str!("assets/core/top_level_core
 
 pub(super) const UNPINNED_WASM: &str = include_str!("assets/core/unpinned_wasm.mjs");
 
-pub(super) const MODULE_VALIDATION: &str = include_str!("assets/core/module_validation.mjs");
+pub(super) const MODULE_VALIDATION: &str = concat!(
+    include_str!("assets/core/module_validation.mjs"),
+    include_str!("assets/core/immediate_exports.mjs"),
+    include_str!("assets/core/module_validation_end.mjs"),
+);
+
+pub(super) fn staged_validation() -> &'static str {
+    use super::super::bundle::{BROKER_FUNCTIONS, ISOLATED_BROKER_FUNCTIONS};
+    static VALIDATION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let names: Vec<_> = [
+            "broker_abi_version",
+            "broker_dom_vocab_abi_version",
+            "broker_wfrm_abi_version",
+            "broker_transport_abi_version",
+        ]
+        .into_iter()
+        .chain(BROKER_FUNCTIONS.iter().map(|&(name, _)| name))
+        .chain(ISOLATED_BROKER_FUNCTIONS.iter().copied())
+        .collect();
+        let exports = serde_json::to_string(&names).expect("static broker export names");
+        [
+            include_str!("assets/core/module_validation.mjs"),
+            &format!(
+                include_str!("assets/core/staged_exports.mjs"),
+                exports = exports
+            ),
+            include_str!("assets/core/module_validation_end.mjs"),
+        ]
+        .concat()
+    });
+    &VALIDATION
+}
 
 pub(super) const TOP_LEVEL_PER_ACTOR_HELPERS: &str =
     include_str!("assets/core/top_level_per_actor_helpers.mjs");

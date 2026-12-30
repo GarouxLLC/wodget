@@ -279,7 +279,10 @@ that frame. Reject premature inspection and repeat admission.
   layout. Rust checks the scheduled width, resolves names from the relay
   registry and admits every row before publishing any duplicate keys.
   The browser sends the same bytes to the actor only on success.
-- An active staged session rejects the immediate replay entry point.
+- Only immediate brokers export `broker_replay_input_ptr` and
+  `broker_admit_replay_entry`. The staged loader derives its required
+  functions from the Rust packaging tables. Native calls to the old
+  admission function still reject an active staged session.
   Earlier experimental pairs are incompatible. Keep both artifacts
   pinned together. JavaScript still identifies the relevant DOM scripts,
   parses JSON, checks strict envelope structure, supplies the observations

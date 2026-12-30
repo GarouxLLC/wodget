@@ -9,6 +9,7 @@ and CSS. Count the assembled output when assessing browser responsibilities.
 | Review area | Sources under `assets/` | Rust assembly |
 | --- | --- | --- |
 | Page, CSP, preloads and base CSS | `page/` | [bundle](../bundle.rs) |
+| Broker functions required at startup | `core/module_validation*.mjs`, `core/*_exports.mjs` | [validator](core.rs) and [packaging tables](../bundle.rs) |
 | Mount, disposal and excluded features | `loader/`, `lifecycle/`, `absent/` | [lifecycle](lifecycle.rs) and selector |
 | Isolated host wire, commands and acknowledgements | `host/`, `staged/` | [codec](host.rs), [staged](staged.rs) |
 | DOM, native event sampling and writers | `core/`, `attributes/`, `events/` | [core](core.rs), [events](events.rs) |
