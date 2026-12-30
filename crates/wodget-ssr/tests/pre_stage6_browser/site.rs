@@ -1,0 +1,163 @@
+//! Exercise the prerendered site built by CI with both complete runtime pairs.
+//! Repackage only the local executable artifacts in memory. Leave the site
+//! output and the provider, compiler, host script and initial document intact.
+use super::*;
+
+type Routes = BTreeMap<String, (String, Vec<u8>)>;
+
+fn assets(site: &Path, dir: &str, routes: &mut Routes) {
+    for entry in fs::read_dir(site.join(dir)).unwrap() {
+        let entry = entry.unwrap();
+        let name = format!("{dir}/{}", entry.file_name().to_str().unwrap());
+        let ty = entry.file_type().unwrap();
+        if ty.is_dir() {
+            assets(site, &name, routes);
+            continue;
+        }
+        if !ty.is_file() {
+            continue;
+        }
+        let mime = match name.rsplit('.').next().unwrap() {
+            "css" => "text/css",
+            "mjs" | "js" => "application/javascript",
+            "wasm" => "application/wasm",
+            "svg" => "image/svg+xml",
+            "ttf" => "font/ttf",
+            "woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        routes.insert(
+            format!("/{name}"),
+            (mime.into(), fs::read(entry.path()).unwrap()),
+        );
+    }
+}
+
+fn open(profile: usize, dir: &Path) -> (StaticServer, BrowserSession) {
+    let site = repo_root().join("target/ci-site");
+    let app = site.join("app");
+    let read = |name: &str| fs::read_to_string(app.join(name)).unwrap();
+    let manifest_json = read("manifest.json");
+    let mut bundle = wodget::wasm::WasmBundle {
+        manifest: serde_json::from_str(&manifest_json).unwrap(),
+        manifest_json,
+        app_css: read("app.css"),
+        dom_shell_mjs: read("dom-shell.mjs"),
+        index_html: None,
+        app_wir: None,
+        binary_files: BTreeMap::from([(
+            "actor-0.wir".into(),
+            fs::read(app.join("actor-0.wir")).unwrap(),
+        )]),
+        extra_text_files: BTreeMap::from([("stream-swap.mjs".into(), read("stream-swap.mjs"))]),
+        // No compilation or provider admission is performed by runtime
+        // attachment. Use no extra policy grants or plans for the fixture.
+        broker_policy: fetch_boundary_checked::effect_plan::Policy {
+            declared: vec![],
+            approved: vec![],
+        },
+        broker_plans: vec![],
+        warnings: vec![],
+    };
+    if profile == 0 {
+        bundle.attach_runtime_dir(dir)
+    } else {
+        bundle.attach_staged_ssr(dir, true)
+    }
+    .unwrap();
+    let mut routes = Routes::new();
+    add_bundle_routes(&mut routes, &bundle);
+    let mut all = Routes::new();
+    for (path, entry) in routes {
+        let base = if path.ends_with(".wasm") {
+            "runtime"
+        } else {
+            "app"
+        };
+        all.insert(format!("/{base}{path}"), entry);
+    }
+    for dir in ["assets", "app/assets", "host"] {
+        assets(&site, dir, &mut all);
+    }
+    for (file, mime) in [
+        ("index.html", "text/html"),
+        ("host.js", "application/javascript"),
+        ("search-index.json", "application/json"),
+    ] {
+        all.insert(
+            format!("/{file}"),
+            (mime.into(), fs::read(site.join(file)).unwrap()),
+        );
+    }
+    let server = StaticServer::start(all);
+    let browser = BrowserSession::launch();
+    (server, browser)
+}
+
+// Page setup observes the existing host completion signal. Do not replace
+// its setter, inject a framework or bypass the page's CSP.
+const READY: &str = r#"(async()=>{
+    for(let i=0;i<1000 && !globalThis.__WODGET_SITE__;i++){
+      if(document.getElementById('app')?.textContent.startsWith('This page could not start'))break;
+      await new Promise(resolve=>setTimeout(resolve,5));
+    }
+    const ms=performance.now(), app=globalThis.__WODGET_SITE__;
+    const root=document.getElementById('app');
+    if(!app)throw Error(root?.textContent.slice(0,200)||'site missing');
+    const s=app.getStats();
+    const loads=[...performance.getEntriesByType('navigation'),...performance.getEntriesByType('resource')]
+      .filter(e=>e.encodedBodySize>0)
+      .map(e=>[new URL(e.name).pathname,e.encodedBodySize,e.transferSize]);
+    for(const path of ['/index.html','/host.js','/app/dom-shell.mjs','/app/manifest.json',
+        '/app/actor-0.wir','/runtime/actor_wasm_runtime.wasm','/runtime/fetch_broker_wasm.wasm']){
+        if(!loads.some(e=>e[0]===path))throw Error('missing transfer '+path);
+    }
+    globalThis.startupResources=[loads];
+    const ok=root.textContent.includes('Playground');
+    app.unmount();
+    return {ok,ms,frames:s.frameApplyCount,patches:s.patchTotal,hydrated:s.hydrated,
+      fallback:s.hydrationFallback,faults:s.isolatedActorFaults,terminal:app.getStats().terminalEffectMappings,
+      memory:s.actorMemoryBytes+s.brokerMemoryBytes};
+})()"#;
+
+#[test]
+#[ignore = "requires target/ci-site, local release runtimes and Chromium"]
+fn paired_site() {
+    let mut mounts = [open(0, &stage_runtime_dir()), open(1, &candidate_runtime())];
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut peaks = [0, 0];
+    for i in 0..100 {
+        let mut pair = [Value::Null, Value::Null];
+        for k in [i % 2, 1 - i % 2] {
+            let (server, browser) = &mut mounts[k];
+            browser.navigate(&format!("{}/index.html", server.base_url));
+            let v = browser
+                .cdp
+                .eval_promise(READY)
+                .unwrap_or_else(|err| panic!("site profile={k}: {err:?}"));
+            if i == 0 {
+                let gzip = browser.cdp.eval_promise(super::measure::GZIP).unwrap();
+                println!("site profile={k} first={v} gzip={gzip}");
+            }
+            assert_eq!(v["ok"], true, "{v}");
+            assert_eq!(v["hydrated"], true, "{v}");
+            assert_eq!(v["fallback"], false, "{v}");
+            for key in ["faults", "terminal"] {
+                assert_eq!(v[key], 0, "{v}");
+            }
+            peaks[k] = peaks[k].max(v["memory"].as_u64().unwrap());
+            samples[k].push(v["ms"].as_f64().unwrap());
+            pair[k] = v;
+        }
+        for key in ["frames", "patches"] {
+            assert_eq!(pair[0][key], pair[1][key], "{pair:?}");
+        }
+    }
+    for (k, mut times) in samples.into_iter().enumerate() {
+        times.sort_by(f64::total_cmp);
+        println!(
+            "site profile={k} navigation to observed host ready ms={:.3}/{:.3} peak={}",
+            times[49], times[94], peaks[k]
+        );
+    }
+}

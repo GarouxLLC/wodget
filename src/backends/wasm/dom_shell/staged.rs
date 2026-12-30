@@ -821,7 +821,7 @@ pub(super) const APPLY: &str = r#"
   }
 
   function applyCommand(slot,op,activations){
-    const [tag,id,x,y,z]=op;
+    const tag=op[0],id=op[1],x=op[2],y=op[3],z=op[4];
     if(tag===14||tag===15||tag===17)return bindObserved(slot,op);
     if(tag===0||tag===16)return stagedRoot(slot,op);
     if(tag===1||tag===2)return createPatchNode(slot,op);
@@ -880,7 +880,7 @@ pub(super) const APPLY: &str = r#"
     }
     guard(tag===APPLY);
     const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
-    for(let i=0;i<slot.binding.length;i++)guard(ticket[i]===slot.binding[i]);
+    for(let i=0;i<20;i++)if(ticket[i]!==slot.binding[i])throw Error('binding');
     guard(r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+20,true)===slot.turn);
     const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset-r.bytes.byteOffset+28,true):0n;
     const previous=activePendingDomSync, sync=frameSync, activations=[];
@@ -891,11 +891,11 @@ pub(super) const APPLY: &str = r#"
         guard(!stats.disposed && !slot.faulted && !interrupted);
         applyCommand(slot,ops[applied],activations);
       }
-      for(const [el,fn] of sync)if(nodeActorIdx(el)>=0)fn(el);
+      if(sync.size)for(const [el,fn] of sync)if(nodeActorIdx(el)>=0)fn(el);
     }catch(err){
       fault=err instanceof Error?err:new Error(String(err));
     }finally{
-      sync.clear();
+      if(sync.size)sync.clear();
       activePendingDomSync=previous;
     }
     if(interrupted || stats.disposed)throw Error('HOST_FRAME_INTERRUPTED');

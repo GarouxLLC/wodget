@@ -324,7 +324,14 @@ admission, including denying `print_page`):
 - **Pre-Stage 6C candidate host session (C1).** The development-only
   `candidate-host` broker exports the WHST v1 interface described in
   [the implementation spec](pre-stage-6c-dom-shell-spec.md). One session owns
-  an isolated DOM namespace table. A valid prepare stages a complete WFRM,
+  an isolated DOM namespace table. The immediate and staged paths read
+  opacity from the node record and child counts from the direct edges.
+  During preparation a restored edge cancels a removal. Clearing a parent
+  hides all its previous children, including when the ID is reused.
+  A new attachment after that clear is visible to the opaque host check.
+  Ordered namespace queries use actor keys even after retiring a row.
+  The diagnostic opaque host count scans the published nodes on demand.
+  A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
   full applied count publish ownership. Failed or inconsistent acknowledgements
   retire that binding. A stale ticket cannot consume a pending batch. Actor

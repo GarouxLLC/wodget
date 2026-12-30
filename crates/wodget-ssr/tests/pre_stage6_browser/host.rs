@@ -22,10 +22,19 @@ pub(super) fn adapter_fixture(mut bundle: wodget::wasm::WasmBundle) -> wodget::w
 
 pub(super) fn candidate_runtime() -> PathBuf {
     let dir = unique_temp_dir("staged-runtime");
+    // Keep the actor fixed while comparing the two broker targets.
+    let target = if env::var_os("WODGET_TEST_IMPORT_FREE_HOST").is_some() {
+        "wasm32-unknown-unknown"
+    } else {
+        "wasm32-wasip1"
+    };
     for (src, name) in [
         (stage_runtime_dir(), "actor_wasm_runtime.wasm"),
         (
-            repo_root().join("crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release"),
+            repo_root()
+                .join("crates/fetch-broker-wasm/target/candidate")
+                .join(target)
+                .join("release"),
             "fetch_broker_wasm.wasm",
         ),
     ] {
@@ -717,8 +726,14 @@ fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
     paired_bundle(counter_bundle())
 }
 
+#[path = "applications.rs"]
+mod applications;
+
 #[path = "measure.rs"]
 mod measure;
+
+#[path = "site.rs"]
+mod site;
 
 #[path = "workloads.rs"]
 mod workloads;
@@ -1041,6 +1056,21 @@ fn cdp_staged_measure_mounted() {
         }
     }
     for k in 0..2 {
+        let mut first = Vec::new();
+        let mut rest = Vec::new();
+        let (batches, trailing) = clicks[k].as_chunks::<10>();
+        assert!(trailing.is_empty());
+        for batch in batches {
+            first.push(batch[0]);
+            rest.extend_from_slice(&batch[1..]);
+        }
+        assert_eq!((first.len(), rest.len()), (100, 900));
+        first.sort_by(f64::total_cmp);
+        rest.sort_by(f64::total_cmp);
+        println!(
+            "profile {k} first click us p50={} p95={} later p50={} p95={}",
+            first[49], first[94], rest[449], rest[854]
+        );
         rows[k].sort_by(f64::total_cmp);
         clicks[k].sort_by(f64::total_cmp);
         println!(

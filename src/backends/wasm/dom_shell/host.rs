@@ -97,7 +97,7 @@ function channel(ex,metrics){
     buffer=new Uint8Array(memory);
     view=new DataView(memory);
   }
-  function call(tag,bodyLen,write){
+  function begin(tag,bodyLen){
     const len=12+bodyLen;
     const p=ex.broker_host_input_ptr(len)>>>0;
     guard(p!==0);
@@ -106,7 +106,15 @@ function channel(ex,metrics){
     view.setUint16(p+4,ABI,true);
     view.setUint16(p+6,tag,true);
     view.setUint32(p+8,bodyLen,true);
-    write(view,buffer,p+12);
+    return p+12;
+  }
+  function call(tag,bodyLen,write){
+    const p=begin(tag,bodyLen);
+    write(view,buffer,p);
+    return send(tag,bodyLen);
+  }
+  function send(tag,bodyLen){
+    const len=bodyLen+12;
     const rc=ex.broker_host_step(len);
     if(rc!==1)throw Error('host step '+tag+' rejected ('+rc+')');
     const offset=ex.broker_output_ptr()>>>0, size=ex.broker_output_len()>>>0;
@@ -164,17 +172,18 @@ function channel(ex,metrics){
       });
     },
     prepare(owner,turn,frame,mode=0,cursor=null){
-      return call(PREPARE,34+frame.length+(cursor===null?0:8),(v,a,p)=>{
-        a.set(owner,p);v.setBigUint64(p+20,turn,true);v.setUint16(p+28,mode,true);
-        if(cursor!==null){v.setBigUint64(p+30,cursor,true);p+=8;}
-        v.setUint32(p+30,frame.length,true);a.set(frame,p+34);
-      });
+      const n=34+frame.length+(cursor===null?0:8);
+      let p=begin(PREPARE,n);
+      buffer.set(owner,p);view.setBigUint64(p+20,turn,true);view.setUint16(p+28,mode,true);
+      if(cursor!==null){view.setBigUint64(p+30,cursor,true);p+=8;}
+      view.setUint32(p+30,frame.length,true);buffer.set(frame,p+34);
+      return send(PREPARE,n);
     },
     finish(ticket,i,failed){
-      return call(FINISH,failed?49:41,(v,a,p)=>{
-        a.set(ticket,p);v.setUint32(p+36,i,true);a[p+40]=failed?1:0;
-        if(failed){v.setUint32(p+41,i,true);v.setUint32(p+45,1,true);}
-      });
+      const n=failed?49:41,p=begin(FINISH,n);
+      buffer.set(ticket,p);view.setUint32(p+36,i,true);buffer[p+40]=failed?1:0;
+      if(failed){view.setUint32(p+41,i,true);view.setUint32(p+45,1,true);}
+      return send(FINISH,n);
     },
     reserve(id){guard(!ordinals.has(id));ordinals.set(id,1n);},
     release(id){ordinals.delete(id);},
@@ -210,12 +219,13 @@ function channel(ex,metrics){
 function decodeBatch(r,maxBytes,frame){
   const ticket=r.take(36);
   const count=r.u();
-  guard(count<=262144 && r.bytes.length-r.pos<=maxBytes);
-  const ops=[];
+  const remaining=r.bytes.length-r.pos;
+  guard(count<=262144 && remaining<=maxBytes && count*10<=remaining);
+  const ops=new Array(count);
   for(let i=0;i<count;i++){
     const tag=r.short(),size=r.u(),end=r.pos+size;
     guard(end<=r.bytes.length && r.u()===i);
-    ops.push(command(tag,r,frame));
+    ops[i]=command(tag,r,frame);
     guard(r.pos===end);
   }
   r.end();

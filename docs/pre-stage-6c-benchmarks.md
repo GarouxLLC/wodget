@@ -699,6 +699,98 @@ at p50 and p95, with a lower p99. The 100,000-event comparison was
 zero retained mappings and a 640 KiB WASM peak. The interaction gate
 remains open.
 
+## Application and adjacency review
+
+The follow-up to `0a7754b` splits bind, observation and held work from
+frame prepare and finish. Effect-free preparation skips the effect delta.
+The live node carries its own opacity. Child sets supply their own counts.
+The namespace and adjacency tables share the broker's ordered row index.
+An initial publication moves validated trees into the empty namespace.
+The rollback cases include restoring a removed edge, moving a child twice,
+reusing a cleared parent and reusing an opaque ID before a later failure.
+
+The WASI candidate was 345,374 bytes (124,312 gzip), SHA-256
+`190060cfbe06e1b5b055bcb4bd6737378eb499259dbd1756dfa936d19c2c4f52`.
+The import-free build had SHA-256
+`f55908f3f1bea66e259beeaccb021b7a2f0e093faa10027f5a8ad478884a514b`.
+The fixed immediate comparison used the 313,752-byte WASI broker
+`577f25691c8145cf871467e20c64f99715073d01f7d7a94b5380f577967d1a9f`
+and the same actor as the previous checkpoint. The staged CSR module
+measured 98,328 minified bytes. The immediate module measured 126,325.
+
+### Local Chromium corpus
+
+Use the pre-stage browser command above with the `paired_applications`
+filter. The test runs 100 alternating pairs for each example. The first
+mount charges gzip for actual loaded route bodies, including the shell,
+manifest, WIR, runtime binaries and loaded adapters. The harness page and
+application stylesheet are outside this measurement. The loader checks
+the pins on both profiles. Each origin uses its own browser. Demo POSTs
+receive a local 503. This exercises refusal and initial rendering. The
+separate parity suite exercises successful service and editor paths.
+All pairs matched on request order, node count, rendered text length,
+patch count, frame count and loaded adapter names. These checks do not
+establish pixel equality. Unmount left zero terminal mappings.
+
+| Application | First lazy module | Gzip bytes | Mount p50 / p95 ms | WASM KiB |
+|---|---|---:|---:|---:|
+| CRM | none | 499,248 → 518,320 | 34.4 / 49.9 → 35.1 / 52.1 | 5,696 → 5,760 |
+| CRM Board | drag | 414,856 → 434,152 | 19.1 / 35.7 → 18.1 / 41.0 | 576 → 576 |
+| Interactive Map | canvas | 416,245 → 435,539 | 20.3 / 43.1 → 20.4 / 42.3 | 768 → 768 |
+| Plan Review | none | 417,846 → 434,872 | 18.1 / 40.6 → 18.3 / 39.8 | 768 → 768 |
+| UI Controls | none | 391,778 → 409,490 | 15.4 / 33.2 → 15.6 / 36.1 | 448 → 448 |
+| Canvas Board | canvas-board | 402,955 → 422,786 | 18.7 / 38.5 → 17.5 / 39.8 | 576 → 640 |
+| Force Graph | force-graph | 421,395 → 440,687 | 19.7 / 40.1 → 18.3 / 34.4 | 1,024 → 1,024 |
+
+Cold transfer passed for all seven. Canvas Board uses one extra page
+(+11.1%). CRM Board missed the p95 mount target (+14.8%). The
+1,000 synchronous two-actor clicks measured 30/90/140 → 40/95/165 µs.
+The first click on each mount measured 80 → 90 µs at the median,
+with the following nine at 30 → 35 µs. A separate direct actor event
+call increased shell bytes without a consistent speedup and was removed.
+The earlier import-free broker reduced cold bytes but increased memory
+including UI Controls at 448 → 512 KiB. Keep WASI as the primary
+comparison. Set `WODGET_TEST_IMPORT_FREE_HOST=1` to repeat that target.
+
+The `paired_site` filter requires the CI build under `target/ci-site`.
+It reads the prerendered page and the original site host, reattaches
+the paired runtimes to the compiled manifest in memory and measures
+navigation until the existing host publishes its handle. It includes
+document and stylesheet loads. The page must hydrate without fallback.
+The separate playground parity test exercises the browser compiler.
+
+Over 100 pairs the site p50/p95 was 92.0/147.1 → 95.6/138.2 ms.
+The first staged navigation took 5,601.5 ms. Both sides hydrated 208
+patches, reached 1,984 KiB and ended with zero mappings. Gzip was
+651,973 → 667,158 bytes. On the separate paired counters, click to
+first Paint end measured 447/670/857 → 465/703/870 µs. This passed
+the proposed paint gates narrowly. Synchronous handlers still missed.
+The initial browser run passed 29 of 30 cases. A Windows socket
+timeout interrupted navigation before the sustained click case began.
+That case passed on its own. Both profiles produced exactly 100,002
+frames after 100,000 clicks and retained zero terminal mappings.
+Sustained p50/p95/p99 was 15/35/60 → 15/35/65 µs. Both profiles
+peaked at 640 KiB of WASM memory.
+
+### Adapter inventory
+
+At `d0a3b10` the executable list in `src/providers/host.rs` has 23
+entries. The older 28-entry count predates changes to the registry.
+Commit `05da25a` removed six document operations from a 29-entry list.
+The current editor remains a host adapter. Document parsing and export
+use the document capability. The reader is ordinary application code.
+Drag adds a lazy module independently of the registry. The six module
+pins are drag, canvas, canvas-board, force-graph, tile-map and document
+editor. Do not add lazy modules to the adapter count.
+
+The artifact test compares the compiled adapter set to
+`HostAdapter::ALL`. Browser interaction evidence is separate. The
+staged parity command also accepts `chromium_plan_review` and
+`chromium_uix_presentation`. Both passed alongside the five editor
+and service cases and two target cases on the earlier phase split.
+The development catalog path uses the linked compiler API for those
+two examples. Their ordinary runs continue to exercise the CLI.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -720,9 +812,8 @@ The following checks remain before replacing the immediate profile.
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
 3. Review capability response ownership along with the nested input
-   and actor failure behavior changes. Exercise the full application
-   corpus and rich adapter loads, including their transfer costs.
-   Reconcile the current adapter count with the proposed matrix.
+   and actor failure behavior changes. Repeat the local corpus and
+   site measurements after changing the projection or registration.
 4. Reconcile release build provenance, freeze the version and review
    trace differences, activation and recovery together. Only then
    replace the isolated profile and remove superseded interpreter code.

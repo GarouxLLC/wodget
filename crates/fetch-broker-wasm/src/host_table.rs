@@ -54,7 +54,8 @@ impl<K: Ord, V> Table<K, V> {
 
 /// Dynamic rows share one ordered index per key type in the broker image.
 /// Values stay densely packed. Deletion repairs the moved row's index and
-/// never reuses a public handle. Only range() exposes sorted key order.
+/// never reuses a public handle. Iterate through the index when key order matters.
+#[derive(Clone, Debug)]
 pub(crate) struct Rows<K, V> {
     index: BTreeMap<K, usize>,
     rows: Vec<(K, V)>,
@@ -70,7 +71,6 @@ impl<K, V> Default for Rows<K, V> {
 }
 
 impl<K: Ord + Copy, V> Rows<K, V> {
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -106,6 +106,9 @@ impl<K: Ord + Copy, V> Rows<K, V> {
             self.rows.push((key, init()));
         }
         &mut self.rows[i].1
+    }
+    pub fn ordered_values(&self) -> impl Iterator<Item = &V> {
+        self.index.values().map(|&i| &self.rows[i].1)
     }
     pub fn range(&self, bounds: std::ops::RangeInclusive<K>) -> impl Iterator<Item = (&K, &V)> {
         self.index.range(bounds).map(|(k, i)| (k, &self.rows[*i].1))

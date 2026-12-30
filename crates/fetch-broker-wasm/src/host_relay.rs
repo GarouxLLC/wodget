@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 use wodget_dom_vocab::host::{MAX_DRAIN_BYTES, MAX_DRAIN_ITEMS};
 
 type Key = (usize, usize, usize, usize);
-pub(crate) type Slots = BTreeMap<Key, (usize, usize)>;
+pub(crate) type Slots = Table<Key, (usize, usize)>;
 type Names = BTreeMap<String, usize>;
 pub(crate) fn slots(declared: &[StoreWriteGrant], approved: &[StoreWriteGrant]) -> Slots {
     let key = |g: &StoreWriteGrant| (g.writer_actor, g.cap_id, g.store_id, g.field_id);
@@ -25,8 +25,11 @@ pub(crate) fn slots(declared: &[StoreWriteGrant], approved: &[StoreWriteGrant]) 
     }
     let mut index = Slots::new();
     for (i, g) in approved.iter().enumerate() {
-        if let Some(d) = declared_index.get(&key(g)) {
-            index.entry(key(g)).or_insert((*d, i));
+        let key = key(g);
+        if let Some(&d) = declared_index.get(&key)
+            && index.get(&key).is_none()
+        {
+            index.insert(key, (d, i));
         }
     }
     index
@@ -499,6 +502,22 @@ impl Drain {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slots_require_both_grants_and_use_first_matching_indices() {
+        let grant = |field_id| StoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 2,
+            store_id: 3,
+            field_id,
+        };
+        let index = slots(
+            &[grant(8), grant(4), grant(4)],
+            &[grant(4), grant(7), grant(4)],
+        );
+        assert_eq!(index.len(), 1);
+        assert_eq!(index.get(&(0, 2, 3, 4)), Some(&(1, 0)));
+    }
+
     #[test]
     fn exact_item_and_byte_budgets() {
         let mut drain = Drain::default();

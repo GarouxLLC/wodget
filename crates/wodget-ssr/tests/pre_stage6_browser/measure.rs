@@ -162,7 +162,7 @@ const STARTUP: &str = r#"async ssr=>{
 
 // Compress the exact local route bodies after the timing series. Verify the
 // size and retain multiplicity so a redundant runtime load is charged twice.
-const GZIP: &str = r#"(async()=>{
+pub(super) const GZIP: &str = r#"(async()=>{
     const sizes=new Map(),totals=[];
     for(const loads of globalThis.startupResources){
       let total=0;

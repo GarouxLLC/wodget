@@ -822,18 +822,21 @@ fn validate_parsed_wasm_role(
                     require_wasm_func_export(parsed, name, params, results, label)?;
                 }
             }
-            if per_actor_isolation {
-                for (name, params, results) in [
-                    ("broker_init_relays", P1, R1),
-                    ("broker_retire_actor", P1, R1),
-                ] {
-                    require_wasm_func_export(parsed, name, params, results, label)?;
-                }
-            }
             if per_actor_isolation && host_abi_version.is_none() {
                 for (name, params, results) in [
                     ("broker_check_relay_coverage", P1, R1),
                     ("broker_check_routing_tables_covered", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+            if per_actor_isolation {
+                for name in ["broker_init_relays", "broker_retire_actor"] {
+                    require_wasm_func_export(parsed, name, P1, R1, label)?;
+                }
+            }
+            if per_actor_isolation && host_abi_version.is_none() {
+                for (name, params, results) in [
                     ("broker_begin_relay_drain", P0, R1),
                     ("broker_route_store_write", P1, R1),
                     ("broker_route_store_write_batch", P1, R1),

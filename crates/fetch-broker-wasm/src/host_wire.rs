@@ -209,65 +209,7 @@ impl Channel {
             return Err(ERR_BAD_INPUT_LEN);
         }
         if tag == BIND {
-            if self.is_bound() {
-                return Err(ERR_PROTOCOL);
-            }
-            let epoch = r.u64()?;
-            let flags = r.byte()?;
-            let profile = flags & !STRICT;
-            let fixture = profile == 1;
-            let drain = match profile {
-                1 | 2 => None,
-                3 | 4 if router.is_some() => {
-                    let n = r.u32()? as usize;
-                    Some(Drain::new(r.take(n)?)?)
-                }
-                _ => return Err(ERR_INVALID_TAG),
-            };
-            let mut evaluators = crate::host_table::Table::new();
-            let routes = if profile == 4 {
-                let n = r.u32()? as usize;
-                let mut net = Reader(r.take(n)?);
-                let count = net.u32()? as usize;
-                if count > MAX_EFFECT_ROWS {
-                    return Err(ERR_LIMIT_EXCEEDED);
-                }
-                for _ in 0..count {
-                    let slot = net.u32()?;
-                    let size = net.u32()? as usize;
-                    let table = crate::unified::RuleTable::decode(net.take(size)?)?;
-                    if evaluators.insert(slot, table).is_some() {
-                        return Err(ERR_PROTOCOL);
-                    }
-                }
-                Some(net.0)
-            } else {
-                None
-            };
-            let slots = decode_init_dom_slots(r.payload()?)?;
-            let mut session = HostSession::bind(epoch, slots)?;
-            session.strict = flags & STRICT != 0;
-            if let Some(routes) = routes {
-                session.register_routes(routes, evaluators)?;
-            }
-            if ops.is_some_and(|ops| !session.register_hosts(ops)) {
-                return Err(ERR_PROTOCOL);
-            }
-            let count = session.dom().actor_count() as u32;
-            out.extend(count.to_le_bytes());
-            for actor in 0..count {
-                binding(out, session.binding(actor).ok_or(ERR_PROTOCOL)?);
-            }
-            out.extend((MAX_WFRM_BYTES as u32).to_le_bytes());
-            out.extend((crate::host_session::MAX_COMMAND_BYTES as u32).to_le_bytes());
-            self.fixture = fixture;
-            if drain.is_some() && router.as_ref().map(|r| r.actor_count) != Some(count as usize) {
-                return Err(ERR_PROTOCOL);
-            }
-            session.relay_enabled = drain.is_some();
-            self.drain = drain;
-            self.session = Some(session);
-            return Ok(BOUND);
+            return self.bind(r, out, ops, router);
         }
         let Some(session) = self.session.as_mut() else {
             return if self.disposed {
@@ -299,7 +241,116 @@ impl Channel {
                 self.fixture,
                 self.drain.as_mut().zip(router),
             ),
-            OBSERVE if r.0.first() == Some(&RELEASE_HELD) => {
+            OBSERVE => self.observation(r, out, router),
+            DISPOSE => {
+                let scope = match r.byte()? {
+                    0 => None,
+                    1 => Some(r.binding()?),
+                    _ => return Err(ERR_INVALID_TAG),
+                };
+                let _reason = r.u32()?;
+                r.end()?;
+                if let Some(owner) = scope {
+                    if !session.retire(owner) {
+                        return Ok(STALE);
+                    }
+                    self.issued.take_if(|key| key.recipient == owner);
+                    out.push(1);
+                    binding(out, owner);
+                } else {
+                    self.issued = None;
+                    self.session = None;
+                    self.drain = None;
+                    self.disposed = true;
+                    out.push(0);
+                }
+                Ok(CLEANUP)
+            }
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    // Keep registration and observation decoding off the per-frame WASM
+    // stack. Both phases can allocate tables or prepare a relay response.
+    #[inline(never)]
+    fn bind(
+        &mut self,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+        ops: Option<&HostOps>,
+        router: Option<&mut RelaySession>,
+    ) -> Result<u16, i32> {
+        if self.is_bound() {
+            return Err(ERR_PROTOCOL);
+        }
+        let epoch = r.u64()?;
+        let flags = r.byte()?;
+        let profile = flags & !STRICT;
+        let fixture = profile == 1;
+        let drain = match profile {
+            1 | 2 => None,
+            3 | 4 if router.is_some() => {
+                let n = r.u32()? as usize;
+                Some(Drain::new(r.take(n)?)?)
+            }
+            _ => return Err(ERR_INVALID_TAG),
+        };
+        let mut evaluators = crate::host_table::Table::new();
+        let routes = if profile == 4 {
+            let n = r.u32()? as usize;
+            let mut net = Reader(r.take(n)?);
+            let count = net.u32()? as usize;
+            if count > MAX_EFFECT_ROWS {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            for _ in 0..count {
+                let slot = net.u32()?;
+                let size = net.u32()? as usize;
+                let table = crate::unified::RuleTable::decode(net.take(size)?)?;
+                if evaluators.insert(slot, table).is_some() {
+                    return Err(ERR_PROTOCOL);
+                }
+            }
+            Some(net.0)
+        } else {
+            None
+        };
+        let slots = decode_init_dom_slots(r.payload()?)?;
+        let mut session = HostSession::bind(epoch, slots)?;
+        session.strict = flags & STRICT != 0;
+        if let Some(routes) = routes {
+            session.register_routes(routes, evaluators)?;
+        }
+        if ops.is_some_and(|ops| !session.register_hosts(ops)) {
+            return Err(ERR_PROTOCOL);
+        }
+        let count = session.dom().actor_count() as u32;
+        out.extend(count.to_le_bytes());
+        for actor in 0..count {
+            binding(out, session.binding(actor).ok_or(ERR_PROTOCOL)?);
+        }
+        out.extend((MAX_WFRM_BYTES as u32).to_le_bytes());
+        out.extend((crate::host_session::MAX_COMMAND_BYTES as u32).to_le_bytes());
+        if drain.is_some() && router.as_ref().map(|r| r.actor_count) != Some(count as usize) {
+            return Err(ERR_PROTOCOL);
+        }
+        session.relay_enabled = drain.is_some();
+        self.fixture = fixture;
+        self.drain = drain;
+        self.session = Some(session);
+        Ok(BOUND)
+    }
+
+    #[inline(never)]
+    fn observation(
+        &mut self,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+        router: Option<&mut RelaySession>,
+    ) -> Result<u16, i32> {
+        let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
+        match r.0.first().copied() {
+            Some(RELEASE_HELD) => {
                 r.byte()?;
                 let owner = r.binding()?;
                 r.end()?;
@@ -311,7 +362,7 @@ impl Channel {
             }
             // Registering a swap listener can synchronously flush the stream
             // before the gate begins. Validate in throwaway state in both cases.
-            OBSERVE if !self.fixture && r.0.first() == Some(&CHECK_SWAP) => {
+            Some(CHECK_SWAP) if !self.fixture => {
                 r.byte()?;
                 let owner = r.binding()?;
                 if session.binding(owner.actor) != Some(owner) || session.pending() {
@@ -324,52 +375,10 @@ impl Channel {
                 }
                 Ok(WORK)
             }
-            OBSERVE if session.holding() => match r.byte()? {
-                event @ (SEED_SNAPSHOT | RESTORE_SNAPSHOTS) => {
-                    let owner = r.binding()?;
-                    if session.binding(owner.actor) != Some(owner) || session.pending() {
-                        return Ok(STALE);
-                    }
-                    let (drain, router) = self.drain.as_mut().zip(router).ok_or(ERR_PROTOCOL)?;
-                    if event == SEED_SNAPSHOT {
-                        drain.seed(router, owner.actor as usize, r.payload()?)?;
-                    } else {
-                        r.end()?;
-                        if owner.generation != 2 {
-                            return Ok(STALE);
-                        }
-                        drain.restore(router, owner.actor as usize, out)?;
-                    }
-                    Ok(WORK)
-                }
-                REPLACE_ACTOR => {
-                    let owner = r.binding()?;
-                    let slot = r.u32()?;
-                    r.end()?;
-                    let Some(new) = session.replace(owner, slot) else {
-                        return Ok(STALE);
-                    };
-                    binding(out, new);
-                    Ok(BOUND)
-                }
-                MATCH_REPLAY => {
-                    let owner = r.binding()?;
-                    let turn = r.u64()?;
-                    let Some((id, kind)) = session.match_replay(owner, turn, r.payload()?)? else {
-                        return Ok(REJECT);
-                    };
-                    out.extend(id.to_le_bytes());
-                    out.push(kind);
-                    Ok(WORK)
-                }
-                EFFECT_COUNTS => {
-                    r.end()?;
-                    out.extend((session.effect_count() as u32).to_le_bytes());
-                    Ok(WORK)
-                }
-                _ => Err(ERR_PROTOCOL),
-            },
-            OBSERVE if r.0.first() == Some(&DELIVERY_RESULT) => {
+            _ if session.holding() => {
+                Self::while_held(session, r, out, self.drain.as_mut().zip(router))
+            }
+            Some(DELIVERY_RESULT) => {
                 r.byte()?;
                 let mode = r.byte()?;
                 if !matches!(mode, PREPARE_STORE | PREPARE_INVALIDATION | PREPARE_EFFECT) {
@@ -397,7 +406,7 @@ impl Channel {
                 }
                 Ok(WORK)
             }
-            OBSERVE if r.0.first() == Some(&NEXT_RELAY) => {
+            Some(NEXT_RELAY) => {
                 if self.issued.is_some() {
                     return Err(ERR_PROTOCOL);
                 }
@@ -430,37 +439,67 @@ impl Channel {
                 }
                 Ok(WORK)
             }
-            OBSERVE if !self.fixture => {
+            _ if !self.fixture => {
                 Self::observe(session, r, out, &mut self.issued, &mut self.delivery_serial)
-            }
-            DISPOSE => {
-                let scope = match r.byte()? {
-                    0 => None,
-                    1 => Some(r.binding()?),
-                    _ => return Err(ERR_INVALID_TAG),
-                };
-                let _reason = r.u32()?;
-                r.end()?;
-                if let Some(owner) = scope {
-                    if !session.retire(owner) {
-                        return Ok(STALE);
-                    }
-                    self.issued.take_if(|key| key.recipient == owner);
-                    out.push(1);
-                    binding(out, owner);
-                } else {
-                    self.issued = None;
-                    self.session = None;
-                    self.drain = None;
-                    self.disposed = true;
-                    out.push(0);
-                }
-                Ok(CLEANUP)
             }
             _ => Err(ERR_INVALID_TAG),
         }
     }
 
+    fn while_held(
+        session: &mut HostSession,
+        mut r: Reader<'_>,
+        out: &mut Vec<u8>,
+        relay: Option<(&mut Drain, &mut RelaySession)>,
+    ) -> Result<u16, i32> {
+        match r.byte()? {
+            event @ (SEED_SNAPSHOT | RESTORE_SNAPSHOTS) => {
+                let owner = r.binding()?;
+                if session.binding(owner.actor) != Some(owner) || session.pending() {
+                    return Ok(STALE);
+                }
+                let (drain, router) = relay.ok_or(ERR_PROTOCOL)?;
+                if event == SEED_SNAPSHOT {
+                    drain.seed(router, owner.actor as usize, r.payload()?)?;
+                } else {
+                    r.end()?;
+                    if owner.generation != 2 {
+                        return Ok(STALE);
+                    }
+                    drain.restore(router, owner.actor as usize, out)?;
+                }
+                Ok(WORK)
+            }
+            REPLACE_ACTOR => {
+                let owner = r.binding()?;
+                let slot = r.u32()?;
+                r.end()?;
+                let Some(new) = session.replace(owner, slot) else {
+                    return Ok(STALE);
+                };
+                binding(out, new);
+                Ok(BOUND)
+            }
+            MATCH_REPLAY => {
+                let owner = r.binding()?;
+                let turn = r.u64()?;
+                let Some((id, kind)) = session.match_replay(owner, turn, r.payload()?)? else {
+                    return Ok(REJECT);
+                };
+                out.extend(id.to_le_bytes());
+                out.push(kind);
+                Ok(WORK)
+            }
+            EFFECT_COUNTS => {
+                r.end()?;
+                out.extend((session.effect_count() as u32).to_le_bytes());
+                Ok(WORK)
+            }
+            _ => Err(ERR_PROTOCOL),
+        }
+    }
+
+    #[inline(never)]
     fn prepare(
         session: &mut HostSession,
         mut r: Reader<'_>,
@@ -564,6 +603,7 @@ impl Channel {
         }
     }
 
+    #[inline(never)]
     fn observe(
         session: &mut HostSession,
         mut r: Reader<'_>,
@@ -728,6 +768,7 @@ impl Channel {
         }
     }
 
+    #[inline(never)]
     fn finish(
         session: &mut HostSession,
         mut r: Reader<'_>,

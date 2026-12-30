@@ -202,8 +202,8 @@ broker-gated ES module DOM shell (`dom-shell.mjs`):
      `actor_deliver_response`/`actor_deliver_tagged_response`/`actor_deliver_error`
      return codes, attaches `.catch()` guards to every async effect dispatch,
      and resolves relative bundle/runtime/capability URLs against `assetBase`.
-   - Implements **28/28 `HostAdapter` parity** (`dom_shell::emit_all()`) with
-     the Classic web target: binary `WFRM` DOM patching, controlled-input
+   - Supports the current `HostAdapter::ALL` registry. The parity suite
+     covers binary `WFRM` DOM patching, controlled-input
      caret/IME preservation, synchronous `preventDefault()`/`stopPropagation()`
      policy flags, user-activation-gated `clipboard_write` and `print_page`
      (with `compile-wasm-embed` rejecting `print_page` under shared-document
@@ -506,8 +506,9 @@ memoization cut browser `Event->Patch` latency by **15–67%**:
 
 ### Parity Verification (`LAB-048`, C1 Test Evidence)
 
-`tests/wasm_parity.rs` exercises deterministic 28/28 `HostAdapter` coverage
-(with `tests/viz_showcase.rs` covering confined `force_graph` `B19` and the D3/Plotly/Sankey/Force Graph WASM studios),
+`tests/wasm_parity.rs` compares the union of compiled host operations
+with `HostAdapter::ALL` (23 entries at `d0a3b10`). It checks emitted
+references separately from browser behavior. The suite also covers
 bundled binary image/font asset emission and SHA-256 manifest digests,
 `compile-wasm-embed` shared-document `print_page` rejection, and an ignored
 real headless Chromium CDP suite covering `examples/plan-review`,
@@ -515,6 +516,8 @@ real headless Chromium CDP suite covering `examples/plan-review`,
 `doc_engine` parse/editor/export), `visibility`, activation-gated
 `clipboard_write` and `print_page`, `external_open`, `range` snapping, and
 incremental NDJSON `Kind::Stream` delivery via `gateway_capability_wasm.wasm`.
+See `tests/viz_showcase.rs` for the confined `force_graph` adapter
+and D3, Plotly, Sankey and Force Graph WASM studios.
 
 ---
 

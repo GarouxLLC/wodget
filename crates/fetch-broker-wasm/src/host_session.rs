@@ -56,7 +56,7 @@ struct Pending {
     adoption: Option<Box<DomBrokerState>>,
     ticket: Ticket,
     frame: PreparedFrame,
-    effects: Delta,
+    effects: Option<Delta>,
     relays: Vec<crate::host_relay::Relay>,
 }
 
@@ -210,15 +210,20 @@ impl HostSession {
                 return Err(Fault::InvalidFrame { code, index });
             }
         };
-        let effects = match self.effects.prepare(binding, &projection.intents) {
-            Ok(delta) => delta,
-            Err((code, index)) => {
-                self.retire(binding);
-                return Err(Fault::InvalidFrame { code, index });
+        let effects = if projection.intents.is_empty() {
+            None
+        } else {
+            match self.effects.prepare(binding, &projection.intents) {
+                Ok(delta) => Some(delta),
+                Err((code, index)) => {
+                    self.retire(binding);
+                    return Err(Fault::InvalidFrame { code, index });
+                }
             }
         };
         // Refuse over-budget held work before exposing any browser write.
-        if let Some(h) = self.hydration.as_mut().filter(|h| !h.live)
+        if let Some(effects) = &effects
+            && let Some(h) = self.hydration.as_mut().filter(|h| !h.live)
             && let Err(code) = h.reserve(&effects.commands)
         {
             self.retire(binding);
@@ -352,7 +357,10 @@ impl HostSession {
             self.dom.publish_adoption(actor, *base);
         }
         frame.delta.commit(&mut self.dom);
-        let mut commands = self.effects.commit(current.effects);
+        let mut commands = current
+            .effects
+            .map(|delta| self.effects.commit(delta))
+            .unwrap_or_default();
         let mut relays = current.relays;
         if let Some(h) = self.hydration.as_mut().filter(|h| !h.live) {
             h.held.or_default(actor).append(&mut commands);

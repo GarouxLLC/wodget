@@ -1,6 +1,6 @@
 //! Comprehensive deterministic unit tests and real headless Chromium CDP parity
 //! tests for Wodget's first-class WebAssembly target (`src/backends/wasm/`):
-//! - Exhaustive 26/26 `HostAdapter` coverage
+//! - Exhaustive `HostAdapter::ALL` coverage
 //! - Bundled binary image & `@font-face` assets with SHA-256 digests
 //! - `compile-wasm-embed` shared-document `print_page` rejection
 //! - Live Chromium verification of `examples/plan-review`, `examples/uix-presentation`,
@@ -504,7 +504,7 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_23_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
         23,
@@ -812,7 +812,7 @@ app "Tile Map Parity" {
         covered.insert(host_op.adapter.clone());
     }
 
-    // 3. Exhaustively verify ALL 23 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs` + lazy adapters!
+    // Compare the actual registry with the union of compiled manifests.
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -822,7 +822,7 @@ app "Tile Map Parity" {
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 23);
+    assert_eq!(covered, expected);
 
     // Verify the services bundle contains every inline adapter it declares and emits 0 lazy rich adapters.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -850,14 +850,26 @@ app "Tile Map Parity" {
         "rich host-view feature flags must add 0 bytes to dom-shell.mjs"
     );
 
-    // Verify full `dom_shell::emit_all()` + lazy adapter modules cover all 23 HostAdapter handlers.
+    // These are artifact checks. Real interactions run in the CDP suite.
     let full_shell = wodget::wasm::dom_shell::emit_all();
+    let staged =
+        wodget::wasm::dom_shell::emit_staged_csr(wodget::wasm::dom_shell::DomShellFeatures {
+            has_hydration: false,
+            has_per_actor_isolation: true,
+            ..wodget::wasm::dom_shell::DomShellFeatures::all()
+        })
+        .unwrap();
     let all_lazy = wodget::wasm::dom_shell::emit_adapter_modules(
         wodget::wasm::dom_shell::DomShellFeatures::all(),
         true,
     );
     assert_eq!(all_lazy.len(), 6);
     for adapter in HostAdapter::ALL {
+        assert!(
+            contains_js_string(&staged, adapter.name()),
+            "staged isolated shell missing adapter reference {}",
+            adapter.name()
+        );
         assert!(
             contains_js_string(&full_shell, adapter.name()),
             "dom_shell::emit_all() missing handler reference for HostAdapter `{}`",
@@ -1363,11 +1375,55 @@ fn assert_zero_js_and_zero_errors(cdp: &mut CdpClient) -> Result<(), Box<dyn std
     Ok(())
 }
 
+// Exercise the production CLI by default. A development-only broker needs
+// an explicit catalog so its host ABI is known before packaging validation.
+fn compile_linked_example(name: &str, runtime: &Path, out: &Path) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("examples").join(name);
+    let source = dir.join("app.wodget");
+    let policy = dir.join("policy.json");
+    if let Some(catalog) = wasm_host::catalog(runtime) {
+        let linked = wodget::source_files::load(&source, Some(&root)).unwrap();
+        let policy = WodgetPolicy::from_json(&fs::read_to_string(policy).unwrap()).unwrap();
+        let bundle = wodget::wasm::compile_wasm_linked(
+            &linked,
+            &policy,
+            Profile::Uix1,
+            None,
+            &WasmEmitOptions {
+                runtime_dir: Some(runtime.to_owned()),
+                runtime_catalog: Some(catalog),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bundle.manifest.host_abi_version, Some(1));
+        bundle.write_to(out).unwrap();
+        return;
+    }
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_wodget"))
+        .current_dir(&root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&root)
+        .arg(format!("--runtime-dir={}", runtime.display()))
+        .arg("compile-wasm")
+        .arg(source)
+        .arg(policy)
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compile {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
 fn chromium_plan_review_wasm_parity() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
     let actor_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
@@ -1385,24 +1441,8 @@ fn chromium_plan_review_wasm_parity() {
 
     let rt_dir = stage_runtime_dir("cdp-plan-review-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-plan-review-bundle");
-    let output = ProcessCommand::new(&wodget_bin)
-        .current_dir(&repo_root)
-        .arg("--profile=web-uix-1")
-        .arg("--root")
-        .arg(&repo_root)
-        .arg(format!("--runtime-dir={}", rt_dir.display()))
-        .arg("compile-wasm")
-        .arg(repo_root.join("examples/plan-review/app.wodget"))
-        .arg(repo_root.join("examples/plan-review/policy.json"))
-        .arg(&out_dir)
-        .output()
-        .expect("compile plan-review");
+    compile_linked_example("plan-review", &rt_dir, &out_dir);
     let _ = fs::remove_dir_all(&rt_dir);
-    assert!(
-        output.status.success(),
-        "compile plan-review failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 
     let mut files = BTreeMap::new();
     load_dir_into_static(&out_dir, "", &mut files);
@@ -1505,7 +1545,6 @@ fn chromium_plan_review_wasm_parity() {
 #[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
 fn chromium_uix_presentation_bundled_assets_wasm_parity() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
     let actor_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
@@ -1523,23 +1562,8 @@ fn chromium_uix_presentation_bundled_assets_wasm_parity() {
 
     let rt_dir = stage_runtime_dir("cdp-presentation-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-presentation-bundle");
-    let output = ProcessCommand::new(&wodget_bin)
-        .current_dir(&repo_root)
-        .arg(format!("--runtime-dir={}", rt_dir.display()))
-        .arg("--profile=web-uix-1")
-        .arg("--root")
-        .arg(&repo_root)
-        .arg("compile-wasm")
-        .arg(repo_root.join("examples/uix-presentation/app.wodget"))
-        .arg(repo_root.join("examples/uix-presentation/policy.json"))
-        .arg(&out_dir)
-        .output()
-        .expect("compile uix-presentation");
-    assert!(
-        output.status.success(),
-        "compile uix-presentation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compile_linked_example("uix-presentation", &rt_dir, &out_dir);
+    let _ = fs::remove_dir_all(&rt_dir);
 
     let mut files = BTreeMap::new();
     load_dir_into_static(&out_dir, "", &mut files);

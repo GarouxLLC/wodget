@@ -720,7 +720,23 @@ fn wfrm_broker_enforces_cross_actor_ownership_and_opaque_host_isolation() {
         STATUS_ADMITTED
     );
 
-    // 4. Unmounting opaque host container itself via `OP_REMOVE_NODE` IS allowed and cleans up opaque set!
+    assert_eq!(broker.dom_state().unwrap().opaque_host_count(), 1);
+
+    // Removing a host and reusing its ID in the same frame must also
+    // remove opacity. A subsequent failure rolls the replacement back.
+    let mut reused = FrameBuilder::new();
+    reused
+        .remove_node(1024)
+        .create_element(1024, "div", false)
+        .set_attr(1024, "class", "fresh")
+        .create_element(3001, "script", false);
+    assert_eq!(
+        broker.validate_frame_bytes(0, &reused.build()),
+        ERR_DOM_DISALLOWED_TAG
+    );
+    assert!(broker.dom_state().unwrap().is_opaque_host_in_actor(0, 1024));
+
+    // 4. Removal releases the opaque host itself.
     let mut unmount_host = FrameBuilder::new();
     unmount_host.remove_node(1024);
     assert_eq!(
@@ -728,6 +744,7 @@ fn wfrm_broker_enforces_cross_actor_ownership_and_opaque_host_isolation() {
         STATUS_ADMITTED
     );
     assert!(!broker.dom_state().unwrap().is_opaque_host(1024));
+    assert_eq!(broker.dom_state().unwrap().opaque_host_count(), 0);
     assert!(broker.dom_state().unwrap().get_node(1024).is_none());
 
     // 5. Retiring actor 1 blocks subsequent frames from actor 1.
@@ -1841,7 +1858,36 @@ fn remove_subtree_and_has_any_child_scale_linearly_with_atomic_rollback() {
     );
     assert!(broker.dom_state().unwrap().has_any_child_in_actor(0, 1));
 
-    // O(1) `has_any_child` denies `OP_SYNC_HOST` on non-empty row container (node 10 has 2 children).
+    // An added edge can be cancelled, and a removed base edge restored,
+    // in the same frame. The restored edge must still prohibit SyncHost.
+    let mut restored = FrameBuilder::new();
+    restored
+        .remove_node(11)
+        .insert_child(14, 13, 0)
+        .insert_child(10, 13, 0)
+        .sync_host(10, "tile_map", 1, "{}");
+    assert_eq!(
+        broker.validate_frame_bytes(0, &restored.build()),
+        ERR_DOM_OPAQUE_HOST_VIOLATION
+    );
+    assert_eq!(broker.dom_state().unwrap().child_count_in_actor(0, 10), 2);
+    assert_eq!(broker.dom_state().unwrap().child_count_in_actor(0, 14), 2);
+
+    // Reusing a cleared parent hides all old edges but keeps new ones.
+    let mut replaced = FrameBuilder::new();
+    replaced
+        .remove_node(10)
+        .create_element(10, "div", false)
+        .create_text(13, "fresh")
+        .insert_child(10, 13, 0)
+        .sync_host(10, "tile_map", 1, "{}");
+    assert_eq!(
+        broker.validate_frame_bytes(0, &replaced.build()),
+        ERR_DOM_OPAQUE_HOST_VIOLATION
+    );
+    assert_eq!(broker.dom_state().unwrap().node_count(), 10_001);
+
+    // The adjacency lookup also rejects a non-empty, unchanged container.
     let mut sync_non_empty = FrameBuilder::new();
     sync_non_empty.sync_host(10, "tile_map", 1, "{}");
     assert_eq!(
