@@ -19,6 +19,8 @@ pub const RETIRE: u16 = 105;
 pub const STALE: u16 = 106;
 pub const REJECT: u16 = 107;
 pub const CLEANUP: u16 = 108;
+/// Resource observations start with tag, u32 opaque handle, then a u64
+/// ordinal starting at one on release. The event payload follows this prefix.
 pub const OBSERVE_TIMER: u8 = 1;
 pub const EFFECT_COUNTS: u8 = 2;
 pub const HOST_VALUE: u8 = 3;

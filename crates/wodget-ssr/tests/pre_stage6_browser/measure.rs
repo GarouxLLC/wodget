@@ -114,8 +114,9 @@ fn paired_startup() {
         }
         for (k, mut samples) in times.into_iter().enumerate() {
             samples.sort_by(f64::total_cmp);
+            let gzip = mounts[k].1.cdp.eval_promise(GZIP).unwrap();
             println!(
-                "startup ssr={ssr} profile={k} ms={:.3}/{:.3} peak={}",
+                "startup ssr={ssr} profile={k} ms={:.3}/{:.3} peak={} gzip={gzip}",
                 samples[49], samples[94], peaks[k]
             );
         }
@@ -152,7 +153,32 @@ const STARTUP: &str = r#"async ssr=>{
     const value=root.querySelector(ssr?'.alpha-clicks':'button').textContent;
     app.unmount();
     const loads=performance.getEntriesByType('resource').map(x=>[new URL(x.name).pathname,x.encodedBodySize,x.transferSize]);
+    const samples=globalThis.startupResources??=[];
+    if(samples.length<2)samples.push(loads);
     return {ms,loads,body:loads.reduce((s,e)=>s+e[1],0),transfer:loads.reduce((s,e)=>s+e[2],0),
         memory:stats.actorMemoryBytes+stats.brokerMemoryBytes,unexpected,confirmed,value,
         faults:stats.isolatedActorFaults,terminal:stats.terminalEffectMappings,children:root.childNodes.length};
 }"#;
+
+// Compress the exact local route bodies after the timing series. Verify the
+// size and retain multiplicity so a redundant runtime load is charged twice.
+const GZIP: &str = r#"(async()=>{
+    const sizes=new Map(),totals=[];
+    for(const loads of globalThis.startupResources){
+      let total=0;
+      for(const [path,n] of loads){
+        if(!sizes.has(path)){
+          const resp=await fetch(path,{mode:'same-origin'});
+          if(!resp.ok)throw Error(path);
+          const data=await resp.arrayBuffer();
+          const stream=new Blob([data]).stream().pipeThrough(new CompressionStream('gzip'));
+          sizes.set(path,[data.byteLength,(await new Response(stream).arrayBuffer()).byteLength]);
+        }
+        const [raw,zipped]=sizes.get(path);
+        if(n!==raw)throw Error('resource size mismatch '+path);
+        total+=zipped;
+      }
+      totals.push(total);
+    }
+    return totals;
+})()"#;

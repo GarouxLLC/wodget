@@ -579,10 +579,11 @@ impl Channel {
             event @ (OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_LIVE | HOST_SEND
             | HOST_REFUSED | HOST_COMPLETE) => {
                 let handle = r.u32()?;
+                let seq = r.u64()?;
                 let attempt = if event == HOST_REFUSED { r.u32()? } else { 0 };
                 r.end()?;
-                match session.observe_effect(handle, event, attempt) {
-                    Ok(t) => {
+                match session.observe_effect(handle, seq, event, attempt)? {
+                    Some(t) => {
                         binding(out, t.owner);
                         out.extend(t.local.to_le_bytes());
                         if event != OBSERVE_TIMER {
@@ -608,14 +609,14 @@ impl Channel {
                             }
                         }
                     }
-                    Err(Fault::Stale) => return Ok(STALE),
-                    Err(_) => return Err(ERR_PROTOCOL),
+                    None => return Ok(STALE),
                 }
             }
             HOST_BODY => {
                 let id = r.u32()?;
+                let seq = r.u64()?;
                 let phase = r.byte()?;
-                if !session.body(id, phase, r.payload()?, out) {
+                if !session.body(id, seq, phase, r.payload()?, out)? {
                     return Ok(STALE);
                 }
             }

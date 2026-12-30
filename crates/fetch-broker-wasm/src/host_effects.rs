@@ -12,6 +12,7 @@ pub(crate) struct Target {
     pub owner: Binding,
     pub local: u32,
     pub kind: Kind,
+    next_observation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +175,15 @@ impl Effects {
                     ),
                     Intent::Cancel(_) => unreachable!(),
                 };
-                delta.added.insert(handle, Target { owner, local, kind });
+                delta.added.insert(
+                    handle,
+                    Target {
+                        owner,
+                        local,
+                        kind,
+                        next_observation: 1,
+                    },
+                );
                 delta.commands.push(cmd);
             }
         }
@@ -198,6 +207,27 @@ impl Effects {
             self.live.insert(handle, row);
         }
         delta.commands
+    }
+
+    /// No tombstones. Handles are never reused, so a missing handle or an
+    /// already consumed ordinal cannot advance the current invocation.
+    pub fn accepts(&self, id: u32, seq: u64) -> Result<bool, i32> {
+        let Some(row) = self.live.get(&id) else {
+            return Ok(false);
+        };
+        if seq > row.next_observation {
+            return Err(crate::host_wire::ERR_PROTOCOL);
+        }
+        if seq == u64::MAX {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        Ok(seq == row.next_observation)
+    }
+
+    pub fn advance(&mut self, id: u32) {
+        if let Some(row) = self.live.get_mut(&id) {
+            row.next_observation += 1;
+        }
     }
 
     pub fn body(&mut self, id: u32, phase: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
@@ -320,7 +350,8 @@ mod tests {
             Some(Target {
                 owner: B,
                 local: 42,
-                kind: Kind::Timer
+                kind: Kind::Timer,
+                next_observation: 1,
             })
         );
         assert_eq!(book.consume(2), None);
@@ -349,8 +380,16 @@ mod tests {
         )])));
         book.commit(book.prepare(A, &[watch]).unwrap());
         assert!(book.observe(1, OBSERVE_TIMER, 0).is_none());
-        for _ in 0..2 {
+        for seq in 1..=2 {
+            assert_eq!(book.accepts(1, seq - 1), Ok(false));
+            assert_eq!(
+                book.accepts(1, seq + 1),
+                Err(crate::host_wire::ERR_PROTOCOL)
+            );
+            assert_eq!(book.accepts(1, seq), Ok(true));
             assert_eq!(book.observe(1, HOST_VALUE, 0).unwrap().owner, A);
+            book.advance(1);
+            assert_eq!(book.accepts(1, seq), Ok(false));
         }
         assert_eq!(book.observe(1, HOST_FAILURE, 0).unwrap().local, 1);
         assert!(book.observe(1, HOST_VALUE, 0).is_none());
@@ -372,6 +411,8 @@ mod tests {
             }]
         ));
         assert_eq!(book.observe(2, HOST_VALUE, 0).unwrap().local, 1);
+        book.live.get_mut(&2).unwrap().next_observation = u64::MAX;
+        assert_eq!(book.accepts(2, u64::MAX), Err(ERR_LIMIT_EXCEEDED));
         book.commit(book.prepare(A, &[resumed, Intent::Cancel(1)]).unwrap());
         assert_eq!(book.len(), 0);
     }

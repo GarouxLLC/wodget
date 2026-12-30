@@ -18,47 +18,31 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     && declaredIsolation !== 'shared'
     && declaredIsolation !== 'not_applicable'
   ) {
-    const err = new Error(`ACTOR_ISOLATION_MISMATCH: invalid manifest.actor_isolation "${String(declaredIsolation)}"`);
-    err.code = 'ACTOR_ISOLATION_MISMATCH';
-    throw err;
+    rejectIsolation(`invalid manifest.actor_isolation "${String(declaredIsolation)}"`);
   }
   if (declaredIsolation === 'per_actor') {
-    const err = new Error('ACTOR_ISOLATION_MISMATCH: manifest requires per_actor isolation but dom-shell was built without per-actor isolation');
-    err.code = 'ACTOR_ISOLATION_MISMATCH';
-    throw err;
+    rejectIsolation('manifest requires per_actor isolation but dom-shell was built without per-actor isolation');
   }
   if (declaredIsolation === 'shared') {
     const declaredActorCount = Number(config.actor_count);
     if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
-      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires positive integer manifest.actor_count');
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation('shared mode requires positive integer manifest.actor_count');
     }
     if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
-      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode forbids manifest.runtime.actor_modules');
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation('shared mode forbids manifest.runtime.actor_modules');
     }
     if (typeof runtimeRefs.wir !== 'string' || !runtimeRefs.wir) {
-      const err = new Error('ACTOR_ISOLATION_MISMATCH: shared mode requires manifest.runtime.wir');
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation('shared mode requires manifest.runtime.wir');
     }
   } else if (declaredIsolation === 'not_applicable') {
     if (Number(config.actor_count) !== 0) {
-      const err = new Error(`ACTOR_ISOLATION_MISMATCH: not_applicable mode requires manifest.actor_count === 0 (got ${String(config.actor_count)})`);
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation(`not_applicable mode requires manifest.actor_count === 0 (got ${String(config.actor_count)})`);
     }
     if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
-      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.actor_modules');
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation('not_applicable mode forbids manifest.runtime.actor_modules');
     }
     if (runtimeRefs.wir !== undefined && runtimeRefs.wir !== null) {
-      const err = new Error('ACTOR_ISOLATION_MISMATCH: not_applicable mode forbids manifest.runtime.wir');
-      err.code = 'ACTOR_ISOLATION_MISMATCH';
-      throw err;
+      rejectIsolation('not_applicable mode forbids manifest.runtime.wir');
     }
   }
   const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');
@@ -67,66 +51,44 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   let primaryActorArtifactSha256 = null;
   if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
     if (!Array.isArray(runtimeRefs.actor_modules)) {
-      const err = new Error('INVALID_ACTOR_MODULES: manifest.runtime.actor_modules must be an array');
-      err.code = 'INVALID_ACTOR_MODULES';
-      throw err;
+      invalidActorModule('manifest.runtime.actor_modules must be an array');
     }
     if (runtimeRefs.actor_modules.length > 0) {
       const declaredActorCount = Number(config.actor_count);
       if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
-        const err = new Error('INVALID_ACTOR_MODULES: manifest.actor_count must be a positive integer');
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule('manifest.actor_count must be a positive integer');
       }
       if (runtimeRefs.actor_modules.length > 1) {
-        const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: bundle dom-shell was built without per-actor isolation');
-        err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
-        throw err;
+        shellFailure('MULTI_ACTOR_WASM_UNSUPPORTED', 'bundle dom-shell was built without per-actor isolation');
       }
       const modRef = runtimeRefs.actor_modules[0];
       if (!modRef || typeof modRef !== 'object' || Array.isArray(modRef)) {
-        const err = new Error('INVALID_ACTOR_MODULES: actor_module entry must be an object');
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule('actor_module entry must be an object');
       }
       if (!Number.isInteger(modRef.actor_idx) || modRef.actor_idx < 0 || modRef.actor_idx >= declaredActorCount) {
-        const err = new Error(`INVALID_ACTOR_MODULES: actor_idx out of range (${String(modRef.actor_idx)})`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`actor_idx out of range (${String(modRef.actor_idx)})`);
       }
       if (typeof modRef.actor_name !== 'string' || !modRef.actor_name) {
-        const err = new Error(`INVALID_ACTOR_MODULES: missing actor_name for actor_idx ${modRef.actor_idx}`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`missing actor_name for actor_idx ${modRef.actor_idx}`);
       }
       if (Array.isArray(config.actor_names) && config.actor_names[modRef.actor_idx] !== modRef.actor_name) {
-        const err = new Error(`INVALID_ACTOR_MODULES: actor_name mismatch for actor_idx ${modRef.actor_idx}`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`actor_name mismatch for actor_idx ${modRef.actor_idx}`);
       }
       if (typeof modRef.wasm !== 'string' || !modRef.wasm) {
-        const err = new Error(`INVALID_ACTOR_MODULES: missing wasm path for actor_module ${modRef.actor_name}`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`missing wasm path for actor_module ${modRef.actor_name}`);
       }
       if (typeof modRef.sha256 !== 'string' || !SHA256_HEX_RE.test(modRef.sha256)) {
-        const err = new Error(`INVALID_ACTOR_MODULES: invalid sha256 digest for actor_module ${modRef.actor_name}`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`invalid sha256 digest for actor_module ${modRef.actor_name}`);
       }
       const artEntry = lookupRuntimeArtifactEntry(modRef.wasm);
       if (artEntry && artEntry.sha256 !== undefined && artEntry.sha256 !== null) {
         if (typeof artEntry.sha256 !== 'string' || !SHA256_HEX_RE.test(artEntry.sha256) || artEntry.sha256 !== modRef.sha256) {
-          const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: actor_module ${modRef.actor_name} sha256 disagrees with manifest.artifacts`);
-          err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-          throw err;
+          actorDigestMismatch(`actor_module ${modRef.actor_name} sha256 disagrees with manifest.artifacts`);
         }
         primaryActorArtifactSha256 = artEntry.sha256;
       }
       if (declaredActorCount !== 1) {
-        const err = new Error(`INVALID_ACTOR_MODULES: actor_modules count (1) must match manifest.actor_count (${declaredActorCount})`);
-        err.code = 'INVALID_ACTOR_MODULES';
-        throw err;
+        invalidActorModule(`actor_modules count (1) must match manifest.actor_count (${declaredActorCount})`);
       }
       primaryActorModRef = modRef;
       actorModuleRefs = [modRef];
@@ -164,14 +126,10 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
   const actorWasmRef = snapHostActorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
   const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);
   if (actorExpectedSha && actorSrc instanceof WebAssembly.Module) {
-    const err = new Error('ACTOR_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
-    err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-    throw err;
+    actorDigestMismatch('precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
   }
   if (brokerPin.sha256 && brokerSrc instanceof WebAssembly.Module) {
-    const err = new Error('BROKER_MODULE_DIGEST_MISMATCH: precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
-    err.code = 'BROKER_MODULE_DIGEST_MISMATCH';
-    throw err;
+    shellFailure('BROKER_MODULE_DIGEST_MISMATCH', 'precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified on a pinned manifest; pass URL or Uint8Array bytes');
   }
   if (
     typeof actorSrc === 'string'
@@ -181,9 +139,7 @@ pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  const declaredIsolation =
     && brokerPin.sha256
     && (actorExpectedSha !== brokerPin.sha256 || (actorPin.bytes !== null && brokerPin.bytes !== null && actorPin.bytes !== brokerPin.bytes))
   ) {
-    const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: conflicting sha256/size pins for shared URL ${actorSrc}`);
-    err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-    throw err;
+    actorDigestMismatch(`conflicting sha256/size pins for shared URL ${actorSrc}`);
   }
   let aMem = null;
   let bMem = null;
@@ -449,9 +405,7 @@ pub(super) const MOUNT_BOOT_HELPERS_LEGACY: &str = r#"
   initDeclaredSurfaces();
 "#;
 
-pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  await waitForPendingAdapters();
-  stats.ready = true;
-
+pub(super) const LEGACY_CLEANUP: &str = r#"
   function clearMountReferences() {
     actorEx = null;
     aMem = null;
@@ -505,7 +459,7 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  await waitForP
   }
 "#;
 
-pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"  function actorStats(isDisposedSnapshot) {
+pub(super) const LEGACY_STATS: &str = r#"  function actorStats(isDisposedSnapshot) {
     return {
       actorMemoryBytes: isDisposedSnapshot ? 0 : (aMem ? aMem.buffer.byteLength : 0),
       vdomNodesLive: isDisposedSnapshot ? 0 : stats.telemetry[0],
@@ -944,19 +898,12 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(caps::TOP_LEVEL_JS_CAPS);
     }
 
-    // 2. mount() preamble & broker initialization (legacy shared-VM path)
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
-    if features.has_hydration {
-        out.push_str(
-            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
-        );
-    } else {
-        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
-    }
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
-    out.push_str(MOUNT_OPEN_ACTORS_LEGACY);
-    out.push_str(MOUNT_OPEN_STATS_LEGACY_FIELDS);
-    out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    let module = out;
+    let mut setup = String::new();
+    setup.push_str(MOUNT_OPEN_ACTORS_LEGACY);
+    setup.push_str(MOUNT_OPEN_STATS_LEGACY_FIELDS);
+    setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    let mut out = String::new();
     out.push_str(core::IMMEDIATE_DOM);
     out.push_str(MOUNT_LEGACY_ACTOR_SHIMS);
     out.push_str(core::IMMEDIATE_FRAME_CALLS);
@@ -1076,39 +1023,44 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     super::push_network_effect_dispatch(&mut out, features);
     out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
 
+    let handlers = out;
+    let mut boot = String::new();
     // 9. Broker security probes, initial mount, and unmount
-    out.push_str(core::MOUNT_PROBES);
+    boot.push_str(core::MOUNT_PROBES);
     if features.has_wasm_caps {
         if features.has_hydration {
-            out.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
+            boot.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
         } else {
-            out.push_str("\n  await preloadWasmCapabilities();\n");
+            boot.push_str("\n  await preloadWasmCapabilities();\n");
         }
     }
-    out.push_str(MOUNT_BOOT_HELPERS_LEGACY);
+    boot.push_str(MOUNT_BOOT_HELPERS_LEGACY);
     if features.has_hydration {
-        out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
-        out.push_str(hydrate::IMMEDIATE_ADOPT);
-        out.push_str(hydrate::MOUNT_REPLAY);
-        out.push_str(MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
-        out.push_str(MOUNT_HYDRATE_SSR_BODY);
+        boot.push_str(hydrate::MOUNT_HYDRATE_OPEN);
+        boot.push_str(hydrate::IMMEDIATE_ADOPT);
+        boot.push_str(hydrate::MOUNT_REPLAY);
+        boot.push_str(MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
+        boot.push_str(MOUNT_HYDRATE_SSR_BODY);
         if features.has_history {
-            out.push_str(MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
+            boot.push_str(MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
         }
-        out.push_str(MOUNT_HYDRATE_MID);
+        boot.push_str(MOUNT_HYDRATE_MID);
         if features.has_history {
-            out.push_str(MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
+            boot.push_str(MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
         }
-        out.push_str(MOUNT_HYDRATE_CLOSE);
-        out.push_str(MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY);
-        out.push_str(hydrate::MOUNT_HYDRATE_TAIL);
+        boot.push_str(MOUNT_HYDRATE_CLOSE);
+        boot.push_str(MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY);
+        boot.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
-        out.push_str("  mountCsrFresh();\n");
+        boot.push_str("  mountCsrFresh();\n");
     }
-    out.push_str(MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
-    super::emit_optional_cleanup(&mut out, features);
-    out.push_str(MOUNT_GET_STATS_ACTOR_MEM_LEGACY);
-    out.push_str(core::MOUNT_RELEASE);
-
-    out
+    super::lifecycle::mount(
+        module,
+        features,
+        &setup,
+        &handlers,
+        &boot,
+        LEGACY_CLEANUP,
+        LEGACY_STATS,
+    )
 }

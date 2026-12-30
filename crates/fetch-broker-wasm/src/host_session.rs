@@ -255,21 +255,45 @@ impl HostSession {
     ) -> bool {
         self.effects.register(ops)
     }
-    pub(crate) fn body(&mut self, id: u32, phase: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
-        !self.pending() && self.effects.body(id, phase, data, out)
+    pub(crate) fn body(
+        &mut self,
+        id: u32,
+        seq: u64,
+        phase: u8,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<bool, i32> {
+        if self.pending() {
+            return Err(crate::host_wire::ERR_PROTOCOL);
+        }
+        if !self.effects.accepts(id, seq)? {
+            return Ok(false);
+        }
+        if !self.effects.body(id, phase, data, out) {
+            return Err(crate::host_wire::ERR_PROTOCOL);
+        }
+        self.effects.advance(id);
+        Ok(true)
     }
     pub(crate) fn observe_effect(
         &mut self,
         handle: u32,
+        seq: u64,
         event: u8,
         attempt: u32,
-    ) -> Result<Target, Fault> {
-        if self.pending.is_some() {
-            return Err(Fault::Busy);
+    ) -> Result<Option<Target>, i32> {
+        if self.pending() {
+            return Err(crate::host_wire::ERR_PROTOCOL);
         }
-        self.effects
+        if !self.effects.accepts(handle, seq)? {
+            return Ok(None);
+        }
+        let target = self
+            .effects
             .observe(handle, event, attempt)
-            .ok_or(Fault::Stale)
+            .ok_or(crate::host_wire::ERR_PROTOCOL)?;
+        self.effects.advance(handle);
+        Ok(Some(target))
     }
     pub(crate) fn effect_count(&self) -> usize {
         self.effects.len()

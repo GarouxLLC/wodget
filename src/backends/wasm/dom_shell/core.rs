@@ -10,6 +10,20 @@ const dec = new TextDecoder();
 const decFatal = new TextDecoder('utf-8', { fatal: true });
 const mountedRoots = new WeakSet();
 
+// Keep public diagnostics stable across immediate, staged and shared mounts.
+function shellFailure(code, detail) {
+  const err = new Error(code + ': ' + detail);
+  err.code = code;
+  throw err;
+}
+function rejectIsolation(detail) { shellFailure('ACTOR_ISOLATION_MISMATCH', detail); }
+function incompatibleRuntime(detail) { shellFailure('RUNTIME_INCOMPATIBLE', detail); }
+function invalidActorModule(detail) { shellFailure('INVALID_ACTOR_MODULES', detail); }
+function actorDigestMismatch(detail) { shellFailure('ACTOR_MODULE_DIGEST_MISMATCH', detail); }
+function invalidSurface(detail) { shellFailure('SURFACE_INVALID', detail); }
+function conflictingSurface(detail) { shellFailure('SURFACE_CONFLICT', detail); }
+function missingSurface(detail) { shellFailure('SURFACE_MISSING', detail); }
+
 function ambientFetchDisabled() {
   return Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
 }
@@ -684,9 +698,7 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
 
 function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
   if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
-    const err = new Error('RUNTIME_INCOMPATIBLE: broker module missing WebAssembly.Memory export');
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime('broker module missing WebAssembly.Memory export');
   }
   if (requiredHostAbi !== undefined &&
       (typeof ex.broker_host_abi_version !== 'function' ||
@@ -711,9 +723,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
   ];
   for (const fn of requiredBase) {
     if (typeof ex[fn] !== 'function') {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: broker module missing required export ${fn}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`broker module missing required export ${fn}`);
     }
   }
   if ((ex.broker_abi_version() >>> 0) !== 1) {
@@ -766,9 +776,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
       'broker_validate_credentials', 'broker_admit_capability_pin',
     ]) {
       if (typeof ex[fn] !== 'function') {
-        const err = new Error(`RUNTIME_INCOMPATIBLE: broker module missing required Phase 4.5 export ${fn}`);
-        err.code = 'RUNTIME_INCOMPATIBLE';
-        throw err;
+        incompatibleRuntime(`broker module missing required Phase 4.5 export ${fn}`);
       }
     }
   }
@@ -777,9 +785,7 @@ function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null) {
 function parseRequiredCapabilities(raw, label) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff) {
-    const err = new Error(`RUNTIME_INCOMPATIBLE: invalid required_capabilities (${String(raw)}) for ${label}`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime(`invalid required_capabilities (${String(raw)}) for ${label}`);
   }
   return raw >>> 0;
 }
@@ -787,9 +793,7 @@ function parseRequiredCapabilities(raw, label) {
 function validateActorInstanceExports(ex, opts) {
   const label = (opts && opts.label) || 'actor';
   if (!ex || !(ex.memory instanceof WebAssembly.Memory)) {
-    const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) missing WebAssembly.Memory export`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime(`actor module (${label}) missing WebAssembly.Memory export`);
   }
   const requiredBase = [
     'actor_abi_version', 'actor_input_ptr', 'actor_output_ptr', 'actor_output_len',
@@ -797,9 +801,7 @@ function validateActorInstanceExports(ex, opts) {
   ];
   for (const fn of requiredBase) {
     if (typeof ex[fn] !== 'function') {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) missing required export ${fn}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`actor module (${label}) missing required export ${fn}`);
     }
   }
   if ((ex.actor_abi_version() >>> 0) !== 1) {
@@ -811,9 +813,7 @@ function validateActorInstanceExports(ex, opts) {
     ? parseRequiredCapabilities(opts.requiredCapabilities, label)
     : null;
   if (opts && (opts.requireCapsExport || requiredCaps !== null) && typeof ex.actor_capabilities_flags !== 'function') {
-    const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) missing required export actor_capabilities_flags`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime(`actor module (${label}) missing required export actor_capabilities_flags`);
   }
   const flags = typeof ex.actor_capabilities_flags === 'function'
     ? (ex.actor_capabilities_flags() >>> 0)
@@ -823,9 +823,7 @@ function validateActorInstanceExports(ex, opts) {
     : Boolean(opts && opts.needsWir);
   if (needsWir) {
     if ((flags & CAP_NEEDS_WIR) === 0 || typeof ex.actor_load_program !== 'function') {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks CAP_NEEDS_WIR or actor_load_program`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`actor module (${label}) lacks CAP_NEEDS_WIR or actor_load_program`);
     }
   }
   const requireHydration = requiredCaps !== null
@@ -837,9 +835,7 @@ function validateActorInstanceExports(ex, opts) {
       || typeof ex.actor_hydrate !== 'function'
       || typeof ex.actor_hydrate_prepare !== 'function'
     ) {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks required SSR hydration capability (CAP_HYDRATE) or exports`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`actor module (${label}) lacks required SSR hydration capability (CAP_HYDRATE) or exports`);
     }
   }
   const requireIsolated = requiredCaps !== null
@@ -849,15 +845,11 @@ function validateActorInstanceExports(ex, opts) {
     if (opts && typeof opts.validateIsolated === 'function') {
       opts.validateIsolated(ex, label, flags);
     } else {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) requires per-actor isolation capability (CAP_ISOLATED_BIND) but dom-shell lacks isolated runtime support`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`actor module (${label}) requires per-actor isolation capability (CAP_ISOLATED_BIND) but dom-shell lacks isolated runtime support`);
     }
   }
   if (requiredCaps !== null && ((flags & requiredCaps) >>> 0) !== requiredCaps) {
-    const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) capabilities 0x${flags.toString(16)} do not satisfy required_capabilities 0x${requiredCaps.toString(16)}`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime(`actor module (${label}) capabilities 0x${flags.toString(16)} do not satisfy required_capabilities 0x${requiredCaps.toString(16)}`);
   }
   return flags;
 }
@@ -965,22 +957,16 @@ async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, c
   snapshot.set(rawBytes);
   if (expectedBytes !== null && expectedBytes !== undefined) {
     if (!Number.isInteger(expectedBytes) || expectedBytes <= 0 || snapshot.byteLength !== expectedBytes) {
-      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: byte length mismatch for ${typeof src === 'string' ? src : 'inline WIR slice'} (expected ${expectedBytes}, got ${snapshot.byteLength})`);
-      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-      throw err;
+      actorDigestMismatch(`byte length mismatch for ${typeof src === 'string' ? src : 'inline WIR slice'} (expected ${expectedBytes}, got ${snapshot.byteLength})`);
     }
   }
   if (expectedSha256) {
     if (typeof expectedSha256 !== 'string' || !SHA256_HEX_RE.test(expectedSha256)) {
-      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: invalid expected sha256 for ${typeof src === 'string' ? src : 'inline WIR slice'}`);
-      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-      throw err;
+      actorDigestMismatch(`invalid expected sha256 for ${typeof src === 'string' ? src : 'inline WIR slice'}`);
     }
     const actual = await sha256Hex(snapshot);
     if (actual !== expectedSha256) {
-      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: sha256 mismatch for ${typeof src === 'string' ? src : 'inline WIR slice'} (expected ${expectedSha256}, got ${actual})`);
-      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-      throw err;
+      actorDigestMismatch(`sha256 mismatch for ${typeof src === 'string' ? src : 'inline WIR slice'} (expected ${expectedSha256}, got ${actual})`);
     }
   }
   return snapshot;
@@ -992,9 +978,7 @@ function validateIsolatedBrokerExports(ex) {
     'broker_route_store_write_batch', 'broker_route_invalidation', 'broker_retire_actor',
   ]) {
     if (typeof ex[fn] !== 'function') {
-      const err = new Error(`RUNTIME_INCOMPATIBLE: broker module missing required isolated relay export ${fn}`);
-      err.code = 'RUNTIME_INCOMPATIBLE';
-      throw err;
+      incompatibleRuntime(`broker module missing required isolated relay export ${fn}`);
     }
   }
 }
@@ -1007,183 +991,9 @@ function validateIsolatedActorExports(ex, label, flags) {
     || typeof ex.actor_deliver_store_update_batch !== 'function'
     || typeof ex.actor_deliver_invalidation !== 'function'
   ) {
-    const err = new Error(`RUNTIME_INCOMPATIBLE: actor module (${label}) lacks required per-actor isolation capability (CAP_ISOLATED_BIND) or exports`);
-    err.code = 'RUNTIME_INCOMPATIBLE';
-    throw err;
+    incompatibleRuntime(`actor module (${label}) lacks required per-actor isolation capability (CAP_ISOLATED_BIND) or exports`);
   }
 }
-"#;
-
-pub(super) const MOUNT_OPEN_PREAMBLE_HEAD: &str = r#"
-/**
- * Mounts a Wodget WebAssembly actor bundle into `rootEl` with optional injected
- * WASM capabilities, injected JS capabilities, transport, session, and history.
- */
-export async function mount(rootEl, hostEnv = {}) {
-  if (!rootEl) throw new Error('mount() requires a target DOM root element');
-  if (mountedRoots.has(rootEl)) {
-    throw new Error('WODGET_ALREADY_MOUNTED: target root element already has an active mount');
-  }
-  mountedRoots.add(rootEl);
-  let mountCommitted = false;
-  let mountAborted = false;
-  let unmountStarted = false;
-  let finalDisposedStats = null;
-  let disposeOnMountError = null;
-  try {
-  const rawConfirmReplay = hostEnv ? hostEnv.confirmReplay : undefined;
-  if (rawConfirmReplay !== undefined && rawConfirmReplay !== null && typeof rawConfirmReplay !== 'function') {
-    throw new TypeError('SSR confirmReplay must be a function');
-  }
-  const confirmReplay = rawConfirmReplay ?? null;
-"#;
-
-pub(super) const MOUNT_OPEN_PREAMBLE_TAIL: &str = r#"
-  const snapshotInlineBytes = (v) => {
-    if (v instanceof Uint8Array || v instanceof ArrayBuffer) {
-      return copyIntoPrivateUint8Array(v);
-    }
-    if (v && typeof v === 'object' && !(v instanceof WebAssembly.Module)) {
-      const out = Object.create(null);
-      for (const k of Object.keys(v)) {
-        const entry = v[k];
-        out[k] = (entry instanceof Uint8Array || entry instanceof ArrayBuffer)
-          ? copyIntoPrivateUint8Array(entry)
-          : entry;
-      }
-      return out;
-    }
-    return v;
-  };
-  let snapHostBrokerWasm = hostEnv ? snapshotInlineBytes(hostEnv.brokerWasm) : undefined;
-  let snapHostActorWasm = hostEnv ? snapshotInlineBytes(hostEnv.actorWasm) : undefined;
-  const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
-    ? hostEnv.transport.fetch.bind(hostEnv.transport)
-    : snapshottedFetch;
-  const hostCredentialsInput = Object.prototype.hasOwnProperty.call(hostEnv, 'credentials')
-    ? hostEnv.credentials
-    : null;
-  const hostGetCredentials = typeof hostEnv.getCredentials === 'function'
-    ? hostEnv.getCredentials.bind(hostEnv)
-    : null;
-
-  const docDataset = (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)
-    ? document.documentElement.dataset
-    : null;
-  const rawConfigSrc = hostEnv.config || hostEnv.manifest;
-  const preConfigObj = (rawConfigSrc && typeof rawConfigSrc === 'object') ? rawConfigSrc : null;
-  const preAllowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, preConfigObj);
-  const rawExplicitAssetBase = hostEnv.assetBase
-    ?? (docDataset && docDataset.wodgetAssetBase ? docDataset.wodgetAssetBase : null);
-  const initialAssetBase = rawExplicitAssetBase
-    ? validateAssetBase(rawExplicitAssetBase, preAllowedAssetOrigins)
-    : null;
-  const defaultConfigBase = typeof location !== 'undefined' ? location.href : 'http://localhost/';
-  const configSrc = typeof rawConfigSrc === 'string'
-    ? resolveResourceUrl(rawConfigSrc, initialAssetBase || defaultConfigBase, preAllowedAssetOrigins)
-    : rawConfigSrc;
-  const config = await loadConfig(configSrc, baseFetch, initialAssetBase ? initialAssetBase.href : undefined);
-  if (config.host_abi_version !== requiredHostAbi) throw Error('HOST_ABI_MISMATCH');
-  const allowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, config);
-  const allowedImageOrigins = collectAllowedImageOrigins(allowedAssetOrigins, config);
-  const rawAppBase = hostEnv.applicationBase
-    ?? (docDataset && docDataset.appBase ? docDataset.appBase : null)
-    ?? (config && config.base_path)
-    ?? '/';
-  const applicationBase = validateApplicationBase(rawAppBase);
-  const assetBase = rawExplicitAssetBase
-    ? validateAssetBase(rawExplicitAssetBase, allowedAssetOrigins)
-    : (typeof rawConfigSrc === 'string'
-      ? validateAssetBase(new URL('.', new URL(configSrc, defaultConfigBase)).href, allowedAssetOrigins)
-      : validateAssetBase(applicationBase, allowedAssetOrigins));
-  const valueProfile = config.value_profile ?? 'bounded';
-  const runtimeRefs = config.runtime || {};
-  const lookupArtifactEntry = (ref) => {
-    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return null;
-    if (Object.prototype.hasOwnProperty.call(config.artifacts, ref)) {
-      return config.artifacts[ref];
-    }
-    const cleaned = ref.replace(/^\.\//, '');
-    if (Object.prototype.hasOwnProperty.call(config.artifacts, cleaned)) {
-      return config.artifacts[cleaned];
-    }
-    return null;
-  };
-  const lookupRuntimeArtifactEntry = (ref) => {
-    const direct = lookupArtifactEntry(ref);
-    if (direct) return direct;
-    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return null;
-    const cleaned = ref.replace(/^\.\//, '');
-    const baseName = cleaned.split('/').pop();
-    if (baseName && Object.prototype.hasOwnProperty.call(config.artifacts, baseName)) {
-      return config.artifacts[baseName];
-    }
-    return null;
-  };
-  const resolveRuntimePin = (manifestRef, role, required) => {
-    const errCode = role === 'broker' ? 'BROKER_MODULE_DIGEST_MISMATCH' : 'ACTOR_MODULE_DIGEST_MISMATCH';
-    const entry = lookupRuntimeArtifactEntry(manifestRef);
-    let sha256 = null;
-    let bytes = null;
-    if (entry && typeof entry === 'object') {
-      if (entry.sha256 !== undefined && entry.sha256 !== null) {
-        if (typeof entry.sha256 !== 'string' || !SHA256_HEX_RE.test(entry.sha256)) {
-          const err = new Error(`${errCode}: invalid ${role} sha256 in manifest.artifacts for ${manifestRef}`);
-          err.code = errCode;
-          throw err;
-        }
-        sha256 = entry.sha256;
-      }
-      if (entry.bytes !== undefined && entry.bytes !== null) {
-        if (!Number.isInteger(entry.bytes) || entry.bytes <= 0) {
-          const err = new Error(`${errCode}: invalid ${role} byte length in manifest.artifacts for ${manifestRef}`);
-          err.code = errCode;
-          throw err;
-        }
-        bytes = entry.bytes;
-      }
-    }
-    if (required && (!sha256 || bytes === null)) {
-      const err = new Error(`${errCode}: missing ${role} sha256/bytes pin in manifest.artifacts for ${manifestRef}`);
-      err.code = errCode;
-      throw err;
-    }
-    return { sha256, bytes };
-  };
-  const isSsrHydrateMount = Boolean(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true');
-  const requireHydrationSurface = Boolean(
-    isSsrHydrateMount
-    && config.dom_shell_features
-    && config.dom_shell_features.has_hydration === true
-  );
-  const inlineObjIds = new WeakMap();
-  let nextInlineObjId = 0;
-  const inlineObjId = (obj) => {
-    let id = inlineObjIds.get(obj);
-    if (id === undefined) {
-      id = ++nextInlineObjId;
-      inlineObjIds.set(obj, id);
-    }
-    return id;
-  };
-  const validateWirBytes = (bytes) => {
-    if (!bytes) return;
-    // The operator manifest and actor program must select the same value policy.
-    if (bytes.byteLength < 8) {
-      throw new Error('WIR header truncated');
-    }
-    const wirHeader = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const wirVersion = wirHeader.getUint32(4, true);
-    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9 || wirVersion >= 10;
-    if (hasProfileByte && bytes.byteLength < 9) {
-      throw new Error(`WIR v${wirVersion} profile header truncated`);
-    }
-    const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
-    const wirValueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
-    if (!wirValueProfile || wirValueProfile !== valueProfile) {
-      throw new Error('WIR value profile differs from manifest');
-    }
-  };
 "#;
 
 pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str = r#"  const isolationStats = {
@@ -1580,9 +1390,7 @@ pub(super) const MOUNT_RETIRE: &str = r#"
 pub(super) const IMMEDIATE_FRAME_CALLS: &str = r#"
   function callBrokerWfrm(fn, actorIdx, payload) {
     if (!brokerEx || typeof brokerEx.broker_wfrm_input_ptr !== 'function' || typeof brokerEx[fn] !== 'function') {
-      const err = new Error(`BROKER_MISSING: ${fn} export unavailable`);
-      err.code = 'BROKER_MISSING';
-      throw err;
+      shellFailure('BROKER_MISSING', `${fn} export unavailable`);
     }
     const len = payload ? payload.length : 0;
     if (len > 0) {
@@ -1748,9 +1556,7 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
 
   function callBrokerTransport(fn, payload) {
     if (!brokerEx || typeof brokerEx.broker_transport_input_ptr !== 'function' || typeof brokerEx[fn] !== 'function') {
-      const err = new Error(`BROKER_MISSING: ${fn} export unavailable`);
-      err.code = 'BROKER_MISSING';
-      throw err;
+      shellFailure('BROKER_MISSING', `${fn} export unavailable`);
     }
     const len = payload ? payload.length : 0;
     if (len > 0) {
@@ -1952,9 +1758,7 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
         hgw.str(m.opName);
       }
       if (callWasm(brokerEx, 'broker', 'broker_init_host_grants', hgw.out()).rc !== 1) {
-        const err = new Error('HOST_GRANTS_INIT_FAILED: broker_init_host_grants rejected');
-        err.code = 'HOST_GRANTS_INIT_FAILED';
-        throw err;
+        shellFailure('HOST_GRANTS_INIT_FAILED', 'broker_init_host_grants rejected');
       }
     }
     {
@@ -1986,9 +1790,7 @@ pub(super) const MOUNT_BROKER_HELPERS: &str = r#"
         row.str(b.opName);
       }
       if (callWasm(brokerEx, 'broker', 'broker_init_replay_ops', row.out()).rc !== 1) {
-        const err = new Error('REPLAY_OPS_INIT_FAILED: broker_init_replay_ops rejected');
-        err.code = 'REPLAY_OPS_INIT_FAILED';
-        throw err;
+        shellFailure('REPLAY_OPS_INIT_FAILED', 'broker_init_replay_ops rejected');
       }
     }
   }
@@ -2704,15 +2506,11 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     hostSurfaceSlots.clear();
     hostSurfaceElements.clear();
     if (config.surfaces !== undefined && config.surfaces !== null && !Array.isArray(config.surfaces)) {
-      const err = new Error('SURFACE_INVALID: manifest.surfaces must be an array');
-      err.code = 'SURFACE_INVALID';
-      throw err;
+      invalidSurface('manifest.surfaces must be an array');
     }
     const declaredSurfaces = Array.isArray(config.surfaces) ? config.surfaces : [];
     if (declaredSurfaces.length > MAX_TOTAL_SURFACES) {
-      const err = new Error(`SURFACE_INVALID: manifest.surfaces exceeds maximum total surface count (${MAX_TOTAL_SURFACES})`);
-      err.code = 'SURFACE_INVALID';
-      throw err;
+      invalidSurface(`manifest.surfaces exceeds maximum total surface count (${MAX_TOTAL_SURFACES})`);
     }
     const declaredActorCount = Number.isInteger(Number(config.actor_count)) && Number(config.actor_count) > 0
       ? Number(config.actor_count)
@@ -2720,35 +2518,23 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     const actorSurfaceCounts = new Map();
     for (const s of declaredSurfaces) {
       if (!s || typeof s !== 'object' || Array.isArray(s)) {
-        const err = new Error('SURFACE_INVALID: manifest.surfaces entry must be an object');
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface('manifest.surfaces entry must be an object');
       }
       if (typeof s.slot_id !== 'string' || !SLOT_ID_RE.test(s.slot_id)) {
-        const err = new Error(`SURFACE_INVALID: invalid declared surface slot_id "${String(s.slot_id ?? '')}"`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`invalid declared surface slot_id "${String(s.slot_id ?? '')}"`);
       }
       if (!Number.isInteger(s.actor_idx) || s.actor_idx < 0 || (declaredActorCount !== null && s.actor_idx >= declaredActorCount)) {
-        const err = new Error(`SURFACE_INVALID: invalid actor_idx for declared surface "${s.slot_id}"`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`invalid actor_idx for declared surface "${s.slot_id}"`);
       }
       if (Array.isArray(config.actor_names) && s.actor_name !== undefined && !actorNameMatchesManifest(s.actor_idx, s.actor_name)) {
-        const err = new Error(`SURFACE_INVALID: actor_name mismatch for declared surface "${s.slot_id}"`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`actor_name mismatch for declared surface "${s.slot_id}"`);
       }
       if (slotOwners.has(s.slot_id)) {
-        const err = new Error(`SURFACE_CONFLICT: duplicate declared surface slot "${s.slot_id}"`);
-        err.code = 'SURFACE_CONFLICT';
-        throw err;
+        conflictingSurface(`duplicate declared surface slot "${s.slot_id}"`);
       }
       const nextActorCount = (actorSurfaceCounts.get(s.actor_idx) || 0) + 1;
       if (nextActorCount > MAX_SURFACES_PER_ACTOR) {
-        const err = new Error(`SURFACE_INVALID: actor_idx ${s.actor_idx} exceeds maximum surface count (${MAX_SURFACES_PER_ACTOR})`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`actor_idx ${s.actor_idx} exceeds maximum surface count (${MAX_SURFACES_PER_ACTOR})`);
       }
       actorSurfaceCounts.set(s.actor_idx, nextActorCount);
       slotOwners.set(s.slot_id, s.actor_idx);
@@ -2773,9 +2559,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
         }
       }
       if (!brokerEx || typeof brokerEx.broker_validate_slot_table !== 'function' || typeof brokerEx.broker_init_dom_slots !== 'function') {
-        const err = new Error('BROKER_MISSING: broker_validate_slot_table / broker_init_dom_slots export required');
-        err.code = 'BROKER_MISSING';
-        throw err;
+        shellFailure('BROKER_MISSING', 'broker_validate_slot_table / broker_init_dom_slots export required');
       }
       const stw = new BW(16 + brokerSlots.length * 16 + nestedPairs.length * 8);
       stw.u32(effectiveActorCount);
@@ -2791,9 +2575,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       }
       const stRes = callWasm(brokerEx, 'broker', 'broker_validate_slot_table', stw.out());
       if (stRes.rc !== 1) {
-        const err = new Error(`SURFACE_INVALID: broker_validate_slot_table rejected slot table (rc=${stRes.rc})`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`broker_validate_slot_table rejected slot table (rc=${stRes.rc})`);
       }
       const idw = new BW(64 + brokerSlots.length * 32 + nestedPairs.length * 8);
       idw.u32(effectiveActorCount);
@@ -2810,9 +2592,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       }
       const dsRes = registerFrameSlots(idw.out());
       if (dsRes.rc !== 1) {
-        const err = new Error(`SURFACE_INVALID: broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`broker_init_dom_slots rejected slot table (rc=${dsRes.rc})`);
       }
       domSlotsInitialized = true;
     };
@@ -2821,49 +2601,35 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       return;
     }
     if (typeof hostEnv.surfaces !== 'object' || Array.isArray(hostEnv.surfaces)) {
-      const err = new Error('SURFACE_MISSING: hostEnv.surfaces must be an object mapping slot IDs to DOM elements');
-      err.code = 'SURFACE_MISSING';
-      throw err;
+      missingSurface('hostEnv.surfaces must be an object mapping slot IDs to DOM elements');
     }
     const bound = [];
     const seenEls = new Set();
     for (const s of declaredSurfaces) {
       const slotId = s.slot_id;
       if (!Object.prototype.hasOwnProperty.call(hostEnv.surfaces, slotId)) {
-        const err = new Error(`SURFACE_MISSING: missing hostEnv.surfaces entry for slot "${slotId}"`);
-        err.code = 'SURFACE_MISSING';
-        throw err;
+        missingSurface(`missing hostEnv.surfaces entry for slot "${slotId}"`);
       }
       const el = hostEnv.surfaces[slotId];
       const isDomEl = Boolean(el && typeof el === 'object' && el.nodeType === 1 && typeof el.contains === 'function' && typeof el.setAttribute === 'function');
       if (!isDomEl) {
-        const err = new Error(`SURFACE_MISSING: hostEnv.surfaces["${slotId}"] is not a valid DOM Element`);
-        err.code = 'SURFACE_MISSING';
-        throw err;
+        missingSurface(`hostEnv.surfaces["${slotId}"] is not a valid DOM Element`);
       }
       if (
         el === rootEl
         || el.contains(rootEl)
         || (typeof document !== 'undefined' && (el === document.documentElement || el === document.body))
       ) {
-        const err = new Error(`SURFACE_CONFLICT: hostEnv.surfaces["${slotId}"] must not alias or contain rootEl, documentElement, or body`);
-        err.code = 'SURFACE_CONFLICT';
-        throw err;
+        conflictingSurface(`hostEnv.surfaces["${slotId}"] must not alias or contain rootEl, documentElement, or body`);
       }
       if (mountedRoots.has(el) || el._isActorRoot || typeof el._actorIdx === 'number') {
-        const err = new Error(`SURFACE_CONFLICT: hostEnv.surfaces["${slotId}"] is already mounted as a root or actor root`);
-        err.code = 'SURFACE_CONFLICT';
-        throw err;
+        conflictingSurface(`hostEnv.surfaces["${slotId}"] is already mounted as a root or actor root`);
       }
       if (rootEl.isConnected && !el.isConnected) {
-        const err = new Error(`SURFACE_INVALID: hostEnv.surfaces["${slotId}"] is detached while rootEl is connected`);
-        err.code = 'SURFACE_INVALID';
-        throw err;
+        invalidSurface(`hostEnv.surfaces["${slotId}"] is detached while rootEl is connected`);
       }
       if (seenEls.has(el)) {
-        const err = new Error(`SURFACE_CONFLICT: duplicate DOM element supplied for slot "${slotId}"`);
-        err.code = 'SURFACE_CONFLICT';
-        throw err;
+        conflictingSurface(`duplicate DOM element supplied for slot "${slotId}"`);
       }
       seenEls.add(el);
       bound.push({ slotId, actorIdx: s.actor_idx, el });
@@ -2873,14 +2639,10 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
         const a = bound[i];
         const b = bound[j];
         if (a.el === b.el) {
-          const err = new Error(`SURFACE_CONFLICT: slots "${a.slotId}" and "${b.slotId}" share the same DOM element`);
-          err.code = 'SURFACE_CONFLICT';
-          throw err;
+          conflictingSurface(`slots "${a.slotId}" and "${b.slotId}" share the same DOM element`);
         }
         if (a.el.contains(b.el) || b.el.contains(a.el)) {
-          const err = new Error(`SURFACE_NESTED: surfaces "${a.slotId}" (actor ${a.actorIdx}) and "${b.slotId}" (actor ${b.actorIdx}) must not nest`);
-          err.code = 'SURFACE_NESTED';
-          throw err;
+          shellFailure('SURFACE_NESTED', `surfaces "${a.slotId}" (actor ${a.actorIdx}) and "${b.slotId}" (actor ${b.actorIdx}) must not nest`);
         }
       }
     }
@@ -5011,9 +4773,7 @@ pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
       if (!slot.wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
       if (slot.usesSharedWir) {
         if (typeof slot.ex.actor_load_program_for_actor !== 'function') {
-          const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: actor_load_program_for_actor export unavailable');
-          err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
-          throw err;
+          shellFailure('MULTI_ACTOR_WASM_UNSUPPORTED', 'actor_load_program_for_actor export unavailable');
         }
         if (callWasmWithArg(slot.ex, 'actor', 'actor_load_program_for_actor', slot.wirBytes, slot.idx).rc < 0) {
           throw new Error('actor_load_program_for_actor failed');
@@ -5035,22 +4795,16 @@ pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
           }
           const bindRc = slot.ex.actor_bind_isolated_actor(slot.idx >>> 0, nameBytes.length >>> 0);
           if (bindRc !== 0) {
-            const err = new Error(`ACTOR_SLICE_BINDING_MISMATCH: actor_bind_isolated_actor failed for actor ${slot.idx} (${slot.name}) with rc=${bindRc}`);
-            err.code = 'ACTOR_SLICE_BINDING_MISMATCH';
-            throw err;
+            shellFailure('ACTOR_SLICE_BINDING_MISMATCH', `actor_bind_isolated_actor failed for actor ${slot.idx} (${slot.name}) with rc=${bindRc}`);
           }
         } else if (explicitPerActor) {
-          const err = new Error(`RUNTIME_INCOMPATIBLE: actor_bind_isolated_actor export required in per_actor isolation for actor ${slot.name}`);
-          err.code = 'RUNTIME_INCOMPATIBLE';
-          throw err;
+          incompatibleRuntime(`actor_bind_isolated_actor export required in per_actor isolation for actor ${slot.name}`);
         } else if (typeof slot.ex.actor_set_isolated_actor === 'function') {
           if (slot.ex.actor_set_isolated_actor(slot.idx >>> 0) < 0) {
             throw new Error('actor_set_isolated_actor failed');
           }
         } else if (actorSlots.length > 1) {
-          const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: actor_set_isolated_actor export unavailable');
-          err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
-          throw err;
+          shellFailure('MULTI_ACTOR_WASM_UNSUPPORTED', 'actor_set_isolated_actor export unavailable');
         }
       }
     }
@@ -5105,251 +4859,4 @@ pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
   }
 
   initDeclaredSurfaces();
-"#;
-
-pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  await waitForPendingAdapters();
-  stats.ready = true;
-
-  function clearMountReferences() {
-    for (let i = 0; i < actorSlots.length; i++) {
-      const slot = actorSlots[i];
-      if (!slot) continue;
-      slot.ex = null;
-      slot.mem = null;
-      slot.mod = null;
-      slot.wirBytes = null;
-      slot.nodes.clear();
-      clearFrameState(slot);
-      slot.listeners.clear();
-      slot.nodeListeners.clear();
-      slot.hostViews.clear();
-    }
-    actorSlots.length = 0;
-    actorEx = null;
-    aMem = null;
-    brokerEx = null;
-    bMem = null;
-    actorLoaded = null;
-    brokerLoaded = null;
-    wirBytes = null;
-    lastDisp = null;
-    activeNativeEvent = null;
-    disposeOnMountError = null;
-    actorTelemetryByIdx.clear();
-    originToId.clear();
-    idToOrigin.clear();
-    actorGrantMap.clear();
-  }
-
-  function unmount() {
-    if (unmountStarted || stats.disposed) return;
-    unmountStarted = true;
-    mountAborted = true;
-    stats.disposed = true;
-    try { discardStrictHydrationHold(); } catch {}
-    try {
-      if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_REGISTER_SWAP_ADMITTER__ === 'function') {
-        globalThis.__WODGET_REGISTER_SWAP_ADMITTER__(rootEl, null);
-      }
-    } catch {}
-    try { shellDomAbort.abort(); } catch {}
-    for (const effectId of Array.from(liveBrokerCalls.keys())) { try { cancelBrokerEffect(effectId); } catch {} }
-    liveBrokerCalls.clear();
-    for (const slot of actorSlots) {
-      for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
-      slot.hostViews.clear();
-    }
-    for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
-    hostViews.clear();
-    for (const slot of actorSlots) {
-      try { removeAllDomListeners(slot.nodes, slot.listeners); } catch {}
-      if (preserveDomOnUnmount) { try { clearNodeShellProps(slot.nodes); } catch {} }
-      if (slot.ex && typeof slot.ex.actor_dispose === 'function') try { slot.ex.actor_dispose(); } catch {}
-      try { brokerResetActorDom(slot.idx); } catch {}
-      try { brokerRetireActor(slot.idx); } catch {}
-      slot.nodes.clear();
-      clearFrameState(slot);
-      slot.listeners.clear();
-      slot.nodeListeners.clear();
-      slot.wirBytes = null;
-    }
-    wirBytes = null;
-    clearAllEffects();
-    if(typeof clearRelayState==='function')clearRelayState();
-    try { brokerDispose(); } catch {}
-    try { cancelDragSession(); } catch {}
-    dragAdapter = null;
-    dragAdapterLoading = false;
-    pendingDragBindings.length = 0;
-    lazyAdapterPromises.clear();
-    lazyAdapterRetrySeq.clear();
-    pendingAdapterLoads.clear();
-    mountAdapterError = null;
-    actorApiSlots.clear();
-    releaseHydrationResources();
-    releaseHistoryResources();
-    releaseCapabilityResources();
-    releaseMountResources();
-  }
-"#;
-
-pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"  function actorStats(isDisposedSnapshot) {
-    return {
-      actorMemoryBytes: isDisposedSnapshot
-        ? 0
-        : actorSlots.reduce((sum, s) => sum + (s.mem ? s.mem.buffer.byteLength : 0), 0),
-      ...(() => {
-        let vdomLive = 0, actSum = 0, renSum = 0, comSum = 0;
-        if (actorTelemetryByIdx.size > 0) {
-          for (const t of actorTelemetryByIdx.values()) {
-            vdomLive += t[0];
-            actSum += t[4];
-            renSum += t[5];
-            comSum += t[6];
-          }
-        } else {
-          vdomLive = stats.telemetry[0];
-          actSum = stats.telemetry[4];
-          renSum = stats.telemetry[5];
-          comSum = stats.telemetry[6];
-        }
-        return {
-          vdomNodesLive: isDisposedSnapshot ? 0 : vdomLive,
-          actionsTotal: actSum,
-          rendersTotal: renSum,
-          stateCommitsTotal: comSum,
-          trackedNodes: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.nodes.size, 0),
-          trackedListeners: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.listeners.size, 0),
-          trackedHostViews: isDisposedSnapshot ? 0 : actorSlots.reduce((sum, s) => sum + s.hostViews.size, 0),
-          ...effectStats(isDisposedSnapshot),
-        };
-      })(),
-    };
-  }
-"#;
-
-pub(super) const MOUNT_RELEASE: &str = r#"  function releaseMountResources() {
-    for (const c of inFlightCtrl.values()) { try { c.abort(); } catch {} }
-    inFlightCtrl.clear();
-    stats.inFlight = 0;
-    for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
-    timers.clear();
-    openPopovers.clear();
-    syncPopoverDismissListeners();
-    try { removeAllDomListeners(nodes, listeners); } catch {}
-    if (preserveDomOnUnmount) {
-      try { clearNodeShellProps(nodes); } catch {}
-      for (let i = strictHydrateCommentSwaps.length - 1; i >= 0; i--) {
-        const swap = strictHydrateCommentSwaps[i];
-        try {
-          if (swap && swap.tn && swap.tn.parentNode === swap.parent) {
-            swap.parent.replaceChild(swap.comment, swap.tn);
-          }
-        } catch {}
-      }
-      for (let i = strictSwapRollbacks.length - 1; i >= 0; i--) {
-        const sb = strictSwapRollbacks[i];
-        try {
-          if (sb && sb.slot && Array.isArray(sb.prevNodes)) {
-            sb.slot.replaceChildren(...sb.prevNodes);
-          }
-          if (sb && sb.tplClone && sb.tplParent) {
-            if (sb.tplNext && sb.tplNext.parentNode === sb.tplParent) {
-              sb.tplParent.insertBefore(sb.tplClone, sb.tplNext);
-            } else {
-              sb.tplParent.appendChild(sb.tplClone);
-            }
-          }
-          if (sb && sb.meta && sb.metaParent) {
-            if (sb.metaNext && sb.metaNext.parentNode === sb.metaParent) {
-              sb.metaParent.insertBefore(sb.meta, sb.metaNext);
-            } else {
-              sb.metaParent.appendChild(sb.meta);
-            }
-          }
-        } catch {}
-      }
-    }
-    strictHydrateCommentSwaps.length = 0;
-    strictSwapRollbacks.length = 0;
-    if (!preserveDomOnUnmount) {
-      try { rootEl.replaceChildren(); } catch {}
-    }
-    try { clearHostSurfaceElements(true, preserveDomOnUnmount); } catch {}
-    nodes.clear();
-    disposeFrameSession();
-    actorRoots.clear();
-    layoutSlots.clear();
-    hostSurfaceSlots.clear();
-    hostSurfaceElements.clear();
-    slotOwners.clear();
-    listeners.clear();
-    nodeListeners.clear();
-    discardAllPendingListeners();
-    mountedRoots.delete(rootEl);
-    try {
-      finalDisposedStats = cloneDetachedStats(buildStatsSnapshot(true));
-    } catch {
-      finalDisposedStats = cloneDetachedStats(null);
-    }
-    clearMountReferences();
-  }
-
-  function buildStatsSnapshot(isDisposedSnapshot = false) {
-    return {
-      ...stats,
-      compiledActorJsBytes: 0,
-      sesJsBytes: 0,
-      ...actorStats(isDisposedSnapshot),
-      brokerMemoryBytes: isDisposedSnapshot ? 0 : (bMem ? bMem.buffer.byteLength : 0),
-      liveBrokerCalls: isDisposedSnapshot ? 0 : liveBrokerCalls.size,
-      inFlightRequests: isDisposedSnapshot ? 0 : inFlightCtrl.size,
-      activeTimers: isDisposedSnapshot ? 0 : timers.size,
-      stagedListeners: isDisposedSnapshot ? 0 : (pendingListeners.size + pendingCompositionEls.size + pendingAuxBindings.size),
-      strictPendingEvents: isDisposedSnapshot ? 0 : pendingStrictEvents.length,
-      strictPendingBytes: isDisposedSnapshot ? 0 : pendingStrictBytes,
-    };
-  }
-
-  preserveDomOnUnmount = false;
-  mountCommitted = true;
-  disposeOnMountError = null;
-  return createDetachedAppHandle({
-    dispose: unmount,
-    snapshotDisposedStats: () => finalDisposedStats || cloneDetachedStats(buildStatsSnapshot(true)),
-    getStats: () => buildStatsSnapshot(false),
-    testUnauthorizedFetch,
-    testCrossActorCall,
-    testReplayAttack,
-    testAmbientAttack: runAmbient,
-  });
-  } catch (mountErr) {
-    mountAborted = true;
-    if (!mountCommitted) {
-      if (disposeOnMountError) {
-        try { disposeOnMountError(); } catch {}
-      }
-      disposeOnMountError = null;
-      mountedRoots.delete(rootEl);
-    }
-    throw mountErr;
-  }
-}
-
-// Standalone auto-boot when loaded by index.html with data-wodget-autostart="true".
-if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset.wodgetAutostart === 'true') {
-  const manifestUrl = document.documentElement.dataset.wodgetManifest || './manifest.json';
-  const root = document.getElementById('app');
-  if (root) {
-    mount(root, { config: manifestUrl, disableAmbientFetch: true })
-      .then((handle) => {
-        document.documentElement.dataset.ready = 'true';
-        globalThis.__WODGET_WASM__ = handle;
-      })
-      .catch((err) => {
-        document.documentElement.dataset.ready = 'false';
-        root.textContent = `Wodget WASM mount error: ${String(err && err.message || err)}`;
-      });
-  }
-}
 "#;

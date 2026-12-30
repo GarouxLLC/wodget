@@ -55,7 +55,7 @@ Land these C1 reductions immediately after Pre-Stage 6. Preserve WIR, flow lower
 
 ## Pre-Stage 6C — Thin DOM shell and broker coordination
 
-Follow Pre-Stage 6B with the [implementation specification](pre-stage-6c-dom-shell-spec.md). This proposed C1 stage moves ordering, lifetime and recovery decisions into the existing Rust broker. Keep the actor renderer and WFRM format, independent memories, browser-native behavior and explicit shared-VM opt-out. Freeze the isolated host ABI after the following gates and before the Stage 5 extension and Stage 6A depend on it.
+Follow Pre-Stage 6B with the [implementation specification](pre-stage-6c-dom-shell-spec.md). The C1 candidate moves ordering, lifetime and recovery decisions into the existing Rust broker. Keep the actor renderer and WFRM format, independent memories, browser-native behavior and explicit shared-VM opt-out. The candidate remains opt-in while the [promotion gates](pre-stage-6c-benchmarks.md#promotion-ledger) are open. Freeze the isolated host ABI after the following gates and before the Stage 5 extension and Stage 6A depend on it.
 
 | Increment | Decision required to advance |
 |---|---|

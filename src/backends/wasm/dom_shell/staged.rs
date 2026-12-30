@@ -297,6 +297,8 @@ pub(super) const NETWORK: &str = r#"
 
 pub(super) const EFFECTS: &str = r#"
   function releaseResource(slot,id,cancel=false){
+    slot.resources.delete(id);
+    if(hostStep)hostStep.release(id);
     if(cancel){
       cancelBrokerEffect(id);
       const ctrl=inFlightCtrl.get(id);
@@ -306,7 +308,6 @@ pub(super) const EFFECTS: &str = r#"
     if(typeof historyWatchers!=='undefined')historyWatchers.delete(id);
     clearTimeout(timers.get(id));
     timers.delete(id);
-    slot.resources.delete(id);
   }
 
   function clearActorEffects(actorIdx){
@@ -402,7 +403,7 @@ pub(super) const EFFECTS: &str = r#"
     // Reserve handles before any hook can reenter and cancel them.
     for(const [kind,id] of effects){
       if(kind===2)releaseResource(slot,id,true);
-      else slot.resources.add(id);
+      else {hostStep.reserve(id);slot.resources.add(id);}
     }
   }
 

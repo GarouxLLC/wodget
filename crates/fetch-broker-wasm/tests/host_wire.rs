@@ -361,7 +361,7 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     let mut broker = Broker::new();
     assert_eq!(broker.host_step_bytes(&request), 1);
     let owner = broker.output()[16..36].to_vec();
-    let fire = envelope(4, &[1, 1, 0, 0, 0]);
+    let fire = envelope(4, &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     let counts = envelope(4, &[2]);
     assert_eq!(
         broker.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
@@ -377,6 +377,12 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     );
     assert_eq!(broker.host_step_bytes(&counts), 1);
     assert_eq!(broker.output(), envelope(104, &[1, 0, 0, 0]));
+    let mut gap = fire.clone();
+    gap[17] = 2;
+    assert_eq!(broker.host_step_bytes(&gap), ERR_PROTOCOL);
+    gap[17] = 0;
+    assert_eq!(broker.host_step_bytes(&gap), 1);
+    assert_eq!(broker.output(), envelope(106, &[]));
     let mut trailing = fire.clone();
     trailing.push(0);
     trailing[8] += 1;

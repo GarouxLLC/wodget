@@ -366,6 +366,11 @@ admission, including denying `print_page`):
   repeated deliveries and deferred work. This charge bounds payloads,
   separately from allocator overhead and the router's pass limit.
   Overflow stops the mount. A stale cursor cannot consume another item.
+  Every live timer, host subscription and transport handle starts with
+  observation ordinal one. Rust advances it only for accepted observations
+  on a surviving row. Older ordinals and missing handles are stale. Gaps,
+  exhausted counters and invalid transitions fail closed. The browser
+  drops the corresponding counter at release and before invoking abort.
   Profile 4 registers the operation, slot, kind, driver, streaming
   limits and neutral response rules. Each response references a slot.
   The table rejects duplicate slots, unrecognized kinds, more than

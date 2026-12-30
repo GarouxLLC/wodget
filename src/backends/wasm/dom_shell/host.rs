@@ -75,6 +75,19 @@ function channel(ex,metrics){
   // Readers are mount-local and keyed by request class. In particular,
   // observing stats inside a DOM write cannot overwrite the pending ticket.
   const scratch=[];
+  // One outgoing ordinal per reserved resource. Only the broker decides
+  // whether an observation is legal or a terminal outcome.
+  const ordinals=new Map();
+  function observation(id,event,n,write){
+    const seq=ordinals.get(id);
+    if(seq===undefined)return [STALE,null];
+    const reply=call(OBSERVE,13+n,(v,a,p)=>{
+      a[p]=event;v.setUint32(p+1,id,true);v.setBigUint64(p+5,seq,true);
+      write(v,a,p+13);
+    });
+    if(reply[0]===WORK)ordinals.set(id,seq+1n);
+    return reply;
+  }
   let memory=null,buffer=null,view=null;
   // Refresh the views on growth, including growth inside a broker step.
   function refresh(){
@@ -162,13 +175,16 @@ function channel(ex,metrics){
         if(failed){v.setUint32(p+41,i,true);v.setUint32(p+45,1,true);}
       });
     },
+    reserve(id){guard(!ordinals.has(id));ordinals.set(id,1n);},
+    release(id){ordinals.delete(id);},
     fire(handle){
-      return call(OBSERVE,5,(v,a,p)=>{a[p]=OBSERVE_TIMER;v.setUint32(p+1,handle,true);});
+      const result=observation(handle,OBSERVE_TIMER,0,()=>{});
+      ordinals.delete(handle);
+      return result;
     },
     hostResult(id,event,attempt){
-      return call(OBSERVE,event===HOST_REFUSED?9:5,(v,a,p)=>{
-        a[p]=event;v.setUint32(p+1,id,true);
-        if(event===HOST_REFUSED)v.setUint32(p+5,attempt,true);
+      return observation(id,event,event===HOST_REFUSED?4:0,(v,a,p)=>{
+        if(event===HOST_REFUSED)v.setUint32(p,attempt,true);
       });
     },
     evaluate(slot,bytes){
@@ -177,9 +193,9 @@ function channel(ex,metrics){
       });
     },
     body(id,eof,bytes){
-      return call(OBSERVE,10+bytes.length,(v,a,p)=>{
-        a[p]=HOST_BODY;v.setUint32(p+1,id,true);a[p+5]=eof?1:0;
-        v.setUint32(p+6,bytes.length,true);a.set(bytes,p+10);
+      return observation(id,HOST_BODY,5+bytes.length,(v,a,p)=>{
+        a[p]=eof?1:0;
+        v.setUint32(p+1,bytes.length,true);a.set(bytes,p+5);
       });
     },
     counts(){
@@ -189,6 +205,7 @@ function channel(ex,metrics){
       return call(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});
     },
     dispose(){
+      ordinals.clear();
       return call(DISPOSE,5,(v,a,p)=>{a[p]=0;v.setUint32(p+1,0,true);});
     }
   };

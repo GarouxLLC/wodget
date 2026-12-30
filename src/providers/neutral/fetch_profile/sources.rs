@@ -650,6 +650,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/audit.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/audit.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/canvas.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -743,6 +751,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/legacy.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/lifecycle.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/lifecycle.rs"
         )),
     ),
     (

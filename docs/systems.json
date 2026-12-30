@@ -78,6 +78,8 @@
         "src/backends/wasm/dom_shell/staged.rs",
         "src/backends/wasm/dom_shell/staged_hydration.rs",
         "src/backends/wasm/dom_shell/loader.rs",
+        "src/backends/wasm/dom_shell/lifecycle.rs",
+        "src/backends/wasm/dom_shell/audit.rs",
         "src/backends/wasm/dom_shell/events.rs",
         "src/backends/wasm/dom_shell/timers.rs",
         "src/backends/wasm/dom_shell/precomputed.rs",

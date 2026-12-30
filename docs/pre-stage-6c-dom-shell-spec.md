@@ -1,6 +1,6 @@
 # Pre-Stage 6C — Thin DOM shell implementation specification
 
-**Proposed C1 work. All increments are pending.** This specification expands the [WIR and WASM roadmap](wir-wasm-verification-plan.md). It applies to the isolated per-actor profile after Pre-Stage 6B. New module names, wire tags, limits and APIs below are design choices for the candidate. Freeze them only after the promotion review. This document changes no running interface.
+**C1 implementation in progress.** See the [implementation evidence and open gates](pre-stage-6c-benchmarks.md#promotion-ledger). This specification expands the [WIR and WASM roadmap](wir-wasm-verification-plan.md). It applies to the isolated per-actor profile after Pre-Stage 6B. Module names, wire tags, limits and APIs below are design choices for the candidate. Freeze them only after the promotion review. The built-in catalog continues to select the immediate protocol.
 
 Start with the [migration reviews](#required-migration-reviews) for sequencing, the [host ABI](#42-candidate-host-abi-v1) for interface work, the [worked turn](#a-worked-turn) for the first fixture and the [promotion record](#promotion-record) for release evidence.
 
