@@ -1,0 +1,11 @@
+{
+  "schema_version": 3,
+  "formatting": {"locale":"en-US","zones":["America/New_York"]},
+  "scalars": {
+    "Big":{"kind":"text","max_utf8_bytes":10000,"max_utf16_units":10000},
+    "Payload":{"kind":"json"}
+  },
+  "data": {},
+  "capabilities": {},
+  "actors": {"main":{"reads":[], "uses":[]}}
+}

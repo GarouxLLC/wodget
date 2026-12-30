@@ -41,6 +41,7 @@
     brokerAdmittedReplayEntries: 0,
     inFlight: 0,
     telemetry: [0, 0, 0, 0, 0, 0, 0],
+    errorCount: 0,
     lastErrors: [],
   };
 

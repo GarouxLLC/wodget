@@ -20,8 +20,7 @@
     const w = new BW(16);
     w.u8(1); w.u32(srcId); w.u32(tgtId);
     try {
-      const r = callWasm(ex, 'actor', 'actor_dispatch_event', w.out());
-      stats.eventCount += 1;
+      const r = dispatchActorEvent(ex, w.out());
       if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
     } catch (err) {
       if (isPerActor && actorIdx !== null && actorIdx !== undefined) {

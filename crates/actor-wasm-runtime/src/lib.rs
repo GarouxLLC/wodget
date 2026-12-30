@@ -72,6 +72,13 @@ pub extern "C" fn actor_output_len() -> u32 {
     with_runtime(0, |rt| u32::try_from(rt.output().len()).unwrap_or(0))
 }
 
+/// Optional detail for ERR_RUNTIME, read immediately after actor_dispatch_event.
+/// Never export free-form messages, input text or actor state to the shell.
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_last_diagnostic() -> u32 {
+    with_runtime(0, |rt| rt.last_diagnostic())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_load_program(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {

@@ -1,5 +1,10 @@
 # Stable releases
 
+For the next language release, use the [workstream backlog](../language-stability-plan.md)
+to select features, freeze author-visible behavior and rehearse compatibility.
+Track 6C promotion and backend retirement separately. Keep web/SES and shared
+VM coverage in the release matrix.
+
 Use **Release Wodget** on main. The operator supplies a stable version
 and may select Dry run. The workflow runs compiler CI, creates an annotated
 tag and publishes generated notes. Keep version tags protected against

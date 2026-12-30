@@ -1,0 +1,31 @@
+app "Collection boundaries" {
+  layout workspace;
+  type Big = text { max_utf8_bytes:10000; max_utf16_units:10000; };
+  type Payload = json;
+  actor main {
+    state xs: list<number> = [10,20,30];
+    state word: text = "abcd";
+    state source: text = "@SOURCE@";
+    state large: Big = "@LARGE@";
+    state wide: Big = "@WIDE@";
+    state wire_at: Payload = "@WIRE_AT@";
+    state wire_over: Payload = "@WIRE_OVER@";
+    state n: number = 0;
+    state result: text = "ready";
+    state checks: number = 0;
+    state snapshot: text = "";
+    action readback() {
+      set snapshot = result;
+      set checks = checks + 1;
+    }
+    @DECLARATIONS@
+    view {
+      <h1>Collection boundaries</h1>
+      <p class="result">{result}</p>
+      <button class="readback" on:click={readback()}>Read back result</button>
+      <p class="snapshot">{text(checks)}={snapshot}</p>
+      <p data-runtime-status="true"></p>
+      @BUTTONS@
+    }
+  }
+}

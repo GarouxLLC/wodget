@@ -639,9 +639,15 @@ design spec is not evidence that its full API is implemented.
 ## Reusable collection and document helpers
 
 Use `join::<ExportText>(lines, "\n")` to join ordinary text into a declared larger
-text type. Named-text `split` preserves its element type, with the same 1,000-piece
-limit. `item_at(items, index)` returns an option (integer index 0..999); `drop`
-bounds its count to 0..1000. `map_indexed(items, (item, index) => body)` and
+text type. Named-text `split` preserves its element type. It rejects an oversized
+result even inside `length`. The default limit is 1,000 pieces. `take` and
+`drop` accept integer counts from zero through the list limit. `chunk` also
+requires a positive width. `item_at(items, index)` accepts integers 0..999.
+A valid position beyond the last item yields `None`. Invalid arguments reject
+the expression with `VALUE_REJECTED`. See the [operation rules and migration
+notes](../language-conformance.md#l4--operation-rules-and-migration).
+
+`map_indexed(items, (item, index) => body)` and
 `zip_with(left, right, (a, b) => body)` use distinct non-shadowing lexical bindings;
 paired lists must have equal lengths. Neither operation expands the fold meter.
 

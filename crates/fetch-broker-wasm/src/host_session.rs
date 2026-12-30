@@ -5,7 +5,7 @@
 mod hydration;
 use crate::dom_broker::{
     DomBrokerState, InitDomSlotsInput, MAX_TRACKED_NODES, MAX_WFRM_BYTES, MAX_WFRM_PATCHES,
-    OP_REMOVE_NODE, PreparedFrame,
+    OP_BIND_NODE, OP_REMOVE_NODE, PreparedFrame, SYNTH_ADOPT_NODE_ID_MIN,
 };
 use crate::host_effects::{Command, Delta, Effects, Intent, Target};
 use crate::wire::ERR_LIMIT_EXCEEDED;
@@ -497,6 +497,13 @@ impl Projection {
         tail_bytes: usize,
         releases: &[u32],
     ) -> Result<(), i32> {
+        // Synthetic SSR nodes (e.g. separators between adjacent text nodes)
+        // belong to the adoption tree but never have actor-visible handles.
+        if matches!(tag, OP_BIND_NODE | OP_REMOVE_NODE)
+            && crate::dom_broker::RawDecoder::new(operands).read_u32()? >= SYNTH_ADOPT_NODE_ID_MIN
+        {
+            return Err(crate::dom_broker::ERR_DOM_OWNERSHIP_VIOLATION);
+        }
         let index = if self.inspect {
             if !matches!(tag, 14 | 15 | 17) {
                 return Ok(());
@@ -555,8 +562,15 @@ impl Projection {
         } else {
             None
         };
+        // The DOM delta removes the entire subtree. Only project handles the
+        // shell actually owns, preserving the root-first traversal order.
+        let handles = releases
+            .iter()
+            .copied()
+            .filter(|id| *id < SYNTH_ADOPT_NODE_ID_MIN);
+        let count = handles.clone().count();
         let extra = if tag == OP_REMOVE_NODE {
-            4 + releases.len() * 4
+            4 + count * 4
         } else {
             usize::from(attribute.is_some())
         };
@@ -605,12 +619,44 @@ impl Projection {
             self.bytes.push(kind)
         }
         if tag == OP_REMOVE_NODE {
-            self.bytes
-                .extend_from_slice(&(releases.len() as u32).to_le_bytes());
-            for id in releases {
+            self.bytes.extend_from_slice(&(count as u32).to_le_bytes());
+            for id in handles {
                 self.bytes.extend_from_slice(&id.to_le_bytes());
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hydrated_removal_projects_only_bound_handles_in_order() {
+        let mut projection = Projection::default();
+        let ids = [17, SYNTH_ADOPT_NODE_ID_MIN, 20, u32::MAX, 19];
+        projection
+            .command(2, OP_REMOVE_NODE, 0, &17u32.to_le_bytes(), 0, &ids)
+            .unwrap();
+        let mut expected = u16::from(OP_REMOVE_NODE).to_le_bytes().to_vec();
+        // Body length, command index, target, handle count, handles.
+        for word in [24u32, 2, 17, 3, 17, 20, 19] {
+            expected.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(projection.bytes, expected);
+    }
+
+    #[test]
+    fn synthetic_nodes_cannot_be_bound_or_removed_directly() {
+        for tag in [OP_BIND_NODE, OP_REMOVE_NODE] {
+            let mut projection = Projection::default();
+            let id = SYNTH_ADOPT_NODE_ID_MIN;
+            assert_eq!(
+                projection.command(0, tag, 0, &id.to_le_bytes(), 0, &[id]),
+                Err(crate::dom_broker::ERR_DOM_OWNERSHIP_VIOLATION)
+            );
+            assert!(projection.bytes.is_empty());
+        }
     }
 }

@@ -159,15 +159,20 @@ and [`verification/README.md`](verification/README.md) for the full ledger.
 
 ## Supported features and assurance matrix
 
+See the [language release and security workstreams](docs/language-stability-plan.md)
+for the proposed feature freeze, 6C browser matrix and backend retention decisions.
+
 | Area | Status | Notes |
 | --- | --- | --- |
-| WebAssembly per-actor target (`compile-wasm` / `compile-wasm-embed`) | `0.1.0` (primary) | Default per-actor WASM linear-memory isolation (`actor-0.wir`..`actor-N.wir`), `0 B app.js`, `0 B ses.js`, Verus-verified `fetch_broker_wasm.wasm`, deterministic lifecycle teardown; explicit `--shared-actor-runtime` opt-out |
+| WebAssembly per-actor target (`compile-wasm` / `compile-wasm-embed`) | `0.1.0` (primary) | Default per-actor WASM linear-memory isolation (`actor-0.wir`..`actor-N.wir`), `0 B app.js`, `0 B ses.js`, [scoped broker reference-model proofs](verification/README.md), deterministic lifecycle teardown and explicit `--shared-actor-runtime` opt-out |
 | Streaming HTML SSR & hydration (`--enable-ssr`, `crates/wodget-ssr`) | `0.1.0` | Out-of-order streaming HTML, build-time prerendering, zero-double-fetch replay, strict `confirmReplay` receipts, immutable generation snapshots & leases |
 | Static layout slots & headless actors | `0.1.0` | Static `layout { ... }` skeletons, multi-surface named actor views, and `headless actor` support (`examples/layout-slots`) |
 | Native UI (`web-uix-1`, default) & legacy compatibility (`web-legacy`) | `0.1.0` | Typed values, actors, shared stores, modules, components, resources, actions, actor/component-scoped CSS, native controls, document reader/editor, formatter, configurable `--limit=...`; `--target-profile=web-legacy` opt-out |
 | Provider-neutral builds (`pn2` / `pn3`) | `0.1.0` | `providers-compile` (WASM and legacy JS); supports confined WASM and trusted-host JS capabilities |
 | Verus formal gates (`FG-01..07`, `FM-01..08`, `AI-02..06`, `FL-01..03`, `FS-01`) | 854 verified obligations (4 CI gates) | Scoped proofs conditional on explicit unproved premises `W-A1..W-A5`, `F-A1..F-A6`, `L-A1..L-A3`; `FM-JS` remains conditional; see [`verification/README.md`](verification/README.md) |
-| Full AOT actor compilation (no WIR VM), LSP, package registry, Firefox/WebKit, macOS | Planned / deferred | Stages 6–7 roadmap for AOT/lowering correspondence; see [`docs/releases/README.md`](docs/releases/README.md) |
+| [LSP and MCP](docs/editor-integration.md) | Available | Include editor diagnostics and tooling in language feature acceptance. |
+| 6C coverage on Safari, Firefox and Opera | Pending | Track actual browsers in the [browser evidence tracker](docs/language-stability-plan.md#browser-evidence-tracker). Keep web and shared VM supported. |
+| Full AOT actor compilation (no WIR VM), package registry, macOS support | Planned / deferred | See the [WIR and WASM roadmap](docs/wir-wasm-verification-plan.md) and [release documentation](docs/releases/README.md). |
 
 See [`verification/README.md`](verification/README.md),
 [`verification/production-applicability.md`](verification/production-applicability.md),

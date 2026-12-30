@@ -561,8 +561,8 @@ impl RuntimeCatalog {
     pub fn staged() -> Self {
         let mut catalog = Self::builtin();
         let broker = catalog.broker.as_mut().expect("built-in broker");
-        broker.bytes = 623_941;
-        broker.sha256 = "79c005ea48b16fcae2c26c7e3bbb4b0f9fbdef8c09f037c969395f1a250dcc76".into();
+        broker.bytes = 623_844;
+        broker.sha256 = "e8de778abb185535679587506f28e6f19011cc699d381c44023c30eac4d436dc".into();
         broker.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
         catalog
     }
@@ -574,8 +574,8 @@ impl RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
             actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 684_419,
-                sha256: "b4c6dc2ab52ffd8a5d5630177acafd05dfee181f6698383264f141b9649ef8a5"
+                bytes: 684_815,
+                sha256: "248910cfa8f1cceb6bf779994c75dcc45c5d685e5dff69b63a79984677e8fb07"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: None,
@@ -583,8 +583,8 @@ impl RuntimeCatalog {
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
-                bytes: 308_052,
-                sha256: "b020b663eebd61e6938891cb2e111c87ab79d47c2b997213f3e2df928eae738b"
+                bytes: 307_775,
+                sha256: "f443c64ec14334ada3c25a3f7abd640431a51e123f84b81335cf57ef9bddd7d0"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
                 transport_abi_version: Some(TRANSPORT_ABI_VERSION),
@@ -4849,19 +4849,19 @@ app "UnusedOpAI06" {
         let builtin = RuntimeCatalog::builtin();
         let actor = builtin.actor.as_ref().expect("builtin actor");
         assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(actor.bytes, 684_419);
+        assert_eq!(actor.bytes, 684_815);
         assert_eq!(
             actor.sha256,
-            "b4c6dc2ab52ffd8a5d5630177acafd05dfee181f6698383264f141b9649ef8a5"
+            "248910cfa8f1cceb6bf779994c75dcc45c5d685e5dff69b63a79984677e8fb07"
         );
         assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
-        assert_eq!(broker.bytes, 308_052);
+        assert_eq!(broker.bytes, 307_775);
         assert_eq!(
             broker.sha256,
-            "b020b663eebd61e6938891cb2e111c87ab79d47c2b997213f3e2df928eae738b"
+            "f443c64ec14334ada3c25a3f7abd640431a51e123f84b81335cf57ef9bddd7d0"
         );
         assert_eq!(broker.abi_version, RUNTIME_ABI_VERSION);
         assert_eq!(broker.transport_abi_version, Some(TRANSPORT_ABI_VERSION));

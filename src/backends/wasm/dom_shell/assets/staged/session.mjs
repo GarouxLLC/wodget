@@ -51,8 +51,7 @@
         if(!listener || slot.faulted || slot.binding!==owner || slot.listeners.get(key)!==listener)continue;
         if(!bytes){dispatchJsonEventForActor(slot.idx,lid,{within});continue;}
         try{
-          const res=callWasm(slot.ex,'actor','actor_dispatch_event',bytes);
-          stats.eventCount++;
+          const res=dispatchActorEvent(slot.ex, bytes);
           if(res.rc>=0)applyFrame(res.out,null,false,slot.idx);
         }catch(err){hostFrameFault(slot,err);}
       }

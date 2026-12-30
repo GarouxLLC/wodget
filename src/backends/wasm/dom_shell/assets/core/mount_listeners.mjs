@@ -54,8 +54,7 @@
         const prevEvent = activeNativeEvent;
         activeNativeEvent = e;
         try {
-          const res = callWasm(slotEx, 'actor', 'actor_dispatch_event', bytes);
-          stats.eventCount += 1;
+          const res = dispatchActorEvent(slotEx, bytes);
           if (res.rc >= 0) applyFrame(res.out, e, false, ownerActor);
         } catch (err) {
           if (isPerActor && ownerActor !== null) {
@@ -122,12 +121,11 @@
         const prevEvent = activeNativeEvent;
         if (ev === 'click') activeNativeEvent = e;
         try {
-          const res = callWasm(slotEx, 'actor', 'actor_dispatch_event', encodeDomEvent(lid, ev, flags, e));
+          const res = dispatchActorEvent(slotEx, encodeDomEvent(lid, ev, flags, e));
           if (res.rc >= 0) {
             if ((res.rc & 1) && !e.defaultPrevented) { e.preventDefault(); stats.syncPreventCount += 1; }
             if (res.rc & 2) e.stopPropagation();
           }
-          stats.eventCount += 1;
           if (res.rc >= 0) applyFrame(res.out, ev === 'click' ? e : null, false, ownerActor);
         } catch (err) {
           if (isPerActor && ownerActor !== null) {

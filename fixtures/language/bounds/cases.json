@@ -1,0 +1,246 @@
+[
+  {
+    "id":"split_over", "type":"number", "expr":"length(split(source, \"\"))",
+    "reads":["source"], "limit":"selected result limit", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":1001}
+  },
+  {
+    "id":"zero_chunk", "type":"number", "expr":"length(chunk(xs,n))",
+    "reads":["xs","n"], "limit":"positive integral size", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"fraction_take", "type":"number", "expr":"length(take(xs,n + 1.5))",
+    "reads":["xs","n"], "limit":"nonnegative integral count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"negative_drop", "type":"number", "expr":"length(drop(xs,n - 1))",
+    "reads":["xs","n"], "limit":"nonnegative integral count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"negative_item", "type":"option<number>", "expr":"item_at(xs,n - 1)",
+    "reads":["xs","n"], "limit":"nonnegative integral index", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"negative_start", "type":"text", "expr":"substring(word,n - 1,2)",
+    "reads":["word","n"], "limit":"nonnegative integral offset", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"split_at", "type":"number", "expr":"length(split(substring(source,0,1000), \"\"))",
+    "reads":["source"], "limit":"1000 result items", "expect":{"value":1000}
+  },
+  {
+    "id":"positive_chunk", "type":"number", "expr":"length(chunk(xs,n + 2))",
+    "reads":["xs","n"], "limit":"positive integral size", "expect":{"value":2}
+  },
+  {
+    "id":"zero_take", "type":"number", "expr":"length(take(xs,n))",
+    "reads":["xs","n"], "limit":"zero count allowed", "expect":{"value":0}
+  },
+  {
+    "id":"zero_drop", "type":"number", "expr":"length(drop(xs,n))",
+    "reads":["xs","n"], "limit":"zero count allowed", "expect":{"value":3}
+  },
+  {
+    "id":"missing_item", "type":"option<number>", "expr":"item_at(xs,n + 3)",
+    "reads":["xs","n"], "limit":"one past last index is absent", "expect":{"value":null}
+  },
+  {
+    "id":"present_item", "type":"option<number>", "expr":"item_at(xs,n)",
+    "reads":["xs","n"], "limit":"index zero allowed", "expect":{"value":10}
+  },
+  {
+    "id":"valid_start", "type":"text", "expr":"substring(word,1,2)",
+    "reads":["word"], "limit":"count from offset", "expect":{"value":"bc"}
+  },
+  {
+    "id":"math_domain", "type":"number", "expr":"sqrt(n - 1)",
+    "reads":["n"], "limit":"square root requires a nonnegative argument", "expect":{"error":"MATH_DOMAIN"}
+  },
+  {
+    "id":"negative_take", "type":"number", "expr":"length(take(xs,n - 1))",
+    "reads":["xs","n"], "limit":"negative count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"take_at_1000", "type":"number", "expr":"length(take(xs,n + 1000))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"value":3}
+  },
+  {
+    "id":"take_at_1001", "type":"number", "expr":"length(take(xs,n + 1001))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":3}
+  },
+  {
+    "id":"take_at_1002", "type":"number", "expr":"length(take(xs,n + 1002))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"fraction_drop", "type":"number", "expr":"length(drop(xs,n + 1.5))",
+    "reads":["xs","n"], "limit":"fractional count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"drop_at_1000", "type":"number", "expr":"length(drop(xs,n + 1000))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"value":0}
+  },
+  {
+    "id":"drop_at_1001", "type":"number", "expr":"length(drop(xs,n + 1001))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":0}
+  },
+  {
+    "id":"drop_at_1002", "type":"number", "expr":"length(drop(xs,n + 1002))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"negative_chunk", "type":"number", "expr":"length(chunk(xs,n - 1))",
+    "reads":["xs","n"], "limit":"negative count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"fraction_chunk", "type":"number", "expr":"length(chunk(xs,n + 1.5))",
+    "reads":["xs","n"], "limit":"fractional count", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"chunk_at_1000", "type":"number", "expr":"length(chunk(xs,n + 1000))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"value":1}
+  },
+  {
+    "id":"chunk_at_1001", "type":"number", "expr":"length(chunk(xs,n + 1001))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":1}
+  },
+  {
+    "id":"chunk_at_1002", "type":"number", "expr":"length(chunk(xs,n + 1002))",
+    "reads":["xs","n"], "limit":"selected list ceiling", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"fraction_item", "type":"option<number>", "expr":"item_at(xs,n + 0.5)",
+    "reads":["xs","n"], "limit":"integer index 0 through 999", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"ceiling_item", "type":"option<number>", "expr":"item_at(xs,n + 999)",
+    "reads":["xs","n"], "limit":"integer index 0 through 999", "expect":{"value":null}
+  },
+  {
+    "id":"over_item", "type":"option<number>", "expr":"item_at(xs,n + 1000)",
+    "reads":["xs","n"], "limit":"integer index 0 through 999", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"start_fraction", "type":"text", "expr":"substring(word,n + 0.5,1)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"count_fraction", "type":"text", "expr":"substring(word,1,n + 0.5)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"count_negative", "type":"text", "expr":"substring(word,1,n - 1)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"count_zero", "type":"text", "expr":"substring(word,0,n)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"value":""}
+  },
+  {
+    "id":"past_end", "type":"text", "expr":"substring(word,n + 8,3)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"value":""}
+  },
+  {
+    "id":"past_count", "type":"text", "expr":"substring(word,2,n + 4096)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"value":"cd"}
+  },
+  {
+    "id":"count_over", "type":"text", "expr":"substring(word,2,n + 4097)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":"cd"}
+  },
+  {
+    "id":"count_excess", "type":"text", "expr":"substring(word,2,n + 4098)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"start_limit", "type":"text", "expr":"substring(word,n + 400000,2)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"value":""}
+  },
+  {
+    "id":"start_over", "type":"text", "expr":"substring(word,n + 400001,2)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":""}
+  },
+  {
+    "id":"start_excess", "type":"text", "expr":"substring(word,n + 400002,2)",
+    "reads":["word","n"], "limit":"bounded scalar range", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"scalar_text", "type":"text", "expr":"substring(\"a😀b\",n + 1,1)",
+    "reads":["n"], "limit":"scalar indexing", "expect":{"value":"😀"}
+  },
+  {
+    "id":"scalar_split", "type":"number", "expr":"length(split(\"a😀b\",\"\"))",
+    "reads":[], "limit":"scalar count", "expect":{"value":3}
+  },
+  {
+    "id":"empty_scalars", "type":"number", "expr":"length(split(\"\",\"\"))",
+    "reads":[], "limit":"empty scalar sequence", "expect":{"value":0}
+  },
+  {
+    "id":"empty_piece", "type":"number", "expr":"length(split(\"\",\",\"))",
+    "reads":[], "limit":"empty field", "expect":{"value":1}
+  },
+  {
+    "id":"delimited", "type":"number", "expr":"length(split(\"--a----\",\"--\"))",
+    "reads":[], "limit":"empty fields including trailing", "expect":{"value":4}
+  },
+  {
+    "id":"separator_over", "type":"number", "expr":"length(split(source,\"a\"))",
+    "reads":["source"], "limit":"1002 fields", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"separator_at", "type":"number", "expr":"length(split(substring(source,0,999),\"a\"))",
+    "reads":["source"], "limit":"1000 fields", "expect":{"value":1000}
+  },
+  {
+    "id":"named_over", "type":"number", "expr":"length(split(large,\"\"))",
+    "reads":["large"], "limit":"8193 scalars must never truncate", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"named_delimited", "type":"number", "expr":"length(split(large,\"aa\"))",
+    "reads":["large"], "limit":"4097 fields", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"named_exact", "type":"number", "expr":"length(split(large,\"aaaaaaaaa\"))",
+    "reads":["large"], "limit":"911 fields", "expect":{"value":911}
+  },
+  {
+    "id":"wide_bytes", "type":"number", "expr":"length(substring(wide,n,1025))",
+    "reads":["wide","n"], "limit":"4100 UTF-8 bytes", "expect":{"error":"VALUE_REJECTED"}, "complete":{"value":1025}
+  },
+  {
+    "id":"encode_at", "type":"bool", "expr":"has_value(Payload::encode(split(substring(source,n,1000),\"\")))",
+    "reads":["source","n"], "limit":"1000 wire items", "expect":{"value":true}
+  },
+  {
+    "id":"encode_over", "type":"bool", "expr":"has_value(Payload::encode(split(source,\"\")))",
+    "reads":["source"], "limit":"split fails unless raised, then encoding returns absence", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":false}
+  },
+  {
+    "id":"decode_at", "type":"bool", "expr":"has_value(decode_json::<list<number>>(wire_at))",
+    "reads":["wire_at"], "limit":"1000 wire items", "expect":{"value":true}
+  },
+  {
+    "id":"decode_over", "type":"bool", "expr":"has_value(decode_json::<list<number>>(wire_over))",
+    "reads":["wire_over"], "limit":"1001 wire items", "expect":{"value":false}
+  },
+  {
+    "id":"encode_text", "type":"bool", "expr":"has_value(Payload::encode(substring(large,n,4097)))",
+    "reads":["large","n"], "limit":"4097 wire text bytes", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":false}
+  },
+  {
+    "id":"currency_pieces", "type":"number", "expr":"length(split(CurrencyCode::literal(\"USD\"),\"\"))",
+    "reads":[], "limit":"fragments are invalid currency codes", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"currency_whole", "type":"number", "expr":"length(split(CurrencyCode::literal(\"USD\"),\"/\"))",
+    "reads":[], "limit":"unchanged code", "expect":{"value":1}
+  },
+  {
+    "id":"zone_pieces", "type":"number", "expr":"length(split(Zone::literal(\"America/New_York\"),\"/\"))",
+    "reads":[], "limit":"fragments are invalid zones", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"zone_whole", "type":"number", "expr":"length(split(Zone::literal(\"America/New_York\"),\"|\"))",
+    "reads":[], "limit":"unchanged configured zone", "expect":{"value":1}
+  }
+]

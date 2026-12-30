@@ -874,6 +874,7 @@ fn expr_ref_key_ast(expr: &ast::Expr) -> Option<String> {
 // (`collect_ir_label_targets*` and `collect_ast_label_targets*` moved to `src/analysis/a11y_names.rs`.)
 
 struct Collector<'a> {
+    generated_main: bool,
     sources: &'a BTreeMap<usize, crate::language::source::SourceFile>,
     require_wcag_aa: bool,
     diagnostics: Vec<Diagnostic>,
@@ -886,6 +887,7 @@ struct Collector<'a> {
 impl<'a> Collector<'a> {
     fn new(program: &'a ast::Program, require_wcag_aa: bool) -> Self {
         Self {
+            generated_main: program.layout_nodes.is_empty(),
             sources: &program.sources,
             require_wcag_aa,
             diagnostics: Vec::new(),
@@ -893,6 +895,20 @@ impl<'a> Collector<'a> {
             unresolved_contrast_count: 0,
             unresolved_name_counts: BTreeMap::new(),
             review: Tier3HumanReviewChecklist::default(),
+        }
+    }
+
+    fn check_actor_main(&mut self, span: Span, actor: &str, branch: &str) {
+        if self.generated_main {
+            self.emit(
+                "A11Y_PAGE_METADATA",
+                &["2.4.1"],
+                "actor main landmark is nested inside the generated main landmark",
+                "Use a div or section here. The default layout already supplies main.",
+                span,
+                actor,
+                branch,
+            );
         }
     }
 
@@ -1237,6 +1253,7 @@ impl<'a> Collector<'a> {
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
                     if tag == "main" || attrs.get("role").copied() == Some("main") {
+                        self.check_actor_main(*span, actor, branch);
                         *has_main = true;
                     }
 
@@ -2170,6 +2187,7 @@ impl<'a> Collector<'a> {
                     }
 
                     if tag == "main" || attrs.get("role").copied() == Some("main") {
+                        self.check_actor_main(*span, actor, branch);
                         *has_main = true;
                     }
 

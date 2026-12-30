@@ -111,6 +111,15 @@ impl Runtime {
             .or(self.load_error.as_deref())
     }
 
+    /// Closed event diagnostic vocabulary. Zero covers all other failures.
+    pub fn last_diagnostic(&self) -> u32 {
+        match self.last_error() {
+            Some("VALUE_REJECTED") => 1,
+            Some("MATH_DOMAIN") => 2,
+            _ => 0,
+        }
+    }
+
     pub fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
         if self
             .session

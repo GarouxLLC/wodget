@@ -36,8 +36,7 @@
           const slotEx = getActorExports(item.actorIdx);
           if (!slotEx) continue;
           try {
-            const res = callWasm(slotEx, 'actor', 'actor_dispatch_event', item.payload);
-            stats.eventCount += 1;
+            const res = dispatchActorEvent(slotEx, item.payload);
             if (res.rc >= 0) applyFrame(res.out, null, false, item.actorIdx);
           } catch (err) {
             if (isPerActor && item.actorIdx !== null && item.actorIdx !== undefined) {

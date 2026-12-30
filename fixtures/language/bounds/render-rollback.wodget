@@ -1,0 +1,27 @@
+app "Render rollback" {
+  layout workspace;
+  actor main {
+    state result: text = "ready";
+    state radius: number = 1;
+    state snapshot: text = "";
+    state checks: number = 0;
+    action invalidate() {
+      set result = "uncommitted";
+      set radius = radius - 2;
+    }
+    action readback() {
+      set snapshot = result + "/" + text(radius);
+      set checks = checks + 1;
+    }
+    view {
+      <h1>Render rollback</h1>
+      <svg aria-hidden="true" viewBox="0 0 20 20">
+        <rect x="0" y="0" width="20" height="20" rx={radius}></rect>
+      </svg>
+      <p class="result">{result}</p>
+      <button class="invalidate" on:click={invalidate()}>Set invalid radius</button>
+      <button class="readback" on:click={readback()}>Read back state</button>
+      <p class="snapshot">{text(checks)}={snapshot}</p>
+    }
+  }
+}

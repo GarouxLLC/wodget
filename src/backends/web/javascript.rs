@@ -616,48 +616,6 @@ fn expr(e: &Expr) -> String {
                     expr(&args[1])
                 );
             }
-            if name == "split" && args[0].ty != crate::ast::Type::Text {
-                // Stop before allocating the 1001st piece. Named text can be much
-                // larger than ordinary text; JS split would allocate all pieces first.
-                return format!(
-                    "((value,separator)=>{{const out=[];const add=piece=>{{if(out.length===__IFC_LIMIT_list_items__)throw Object.assign(Error('split list limit'),{{code:'VALUE_REJECTED'}});out.push(piece);}};if(separator===''){{for(const scalar of value)add(scalar);}}else{{let start=0;for(;;){{const end=value.indexOf(separator,start);if(end<0){{add(value.slice(start));break;}}add(value.slice(start,end));start=end+separator.length;}}}}return api.foldCheck(out,{});}})({},{})",
-                    type_json(&e.ty),
-                    expr(&args[0]),
-                    expr(&args[1])
-                );
-            }
-            if name == "item_at" || name == "drop" {
-                let crate::ast::Type::List(item) = &args[0].ty else {
-                    unreachable!("checked collection input")
-                };
-                let (limit, result) = if name == "item_at" {
-                    (
-                        999,
-                        format!(
-                            "api.foldCheck(items[index]??null,{})",
-                            type_json(&crate::ast::Type::Option(item.clone()))
-                        ),
-                    )
-                } else {
-                    (
-                        crate::limits::list_items(),
-                        format!(
-                            "api.foldCheck(items.slice(index),{})",
-                            type_json(&args[0].ty)
-                        ),
-                    )
-                };
-                let output_limit = if name == "drop" {
-                    "if(items.length-index>__IFC_LIMIT_list_items__)throw Object.assign(Error('collection list limit'),{code:'VALUE_REJECTED'});"
-                } else {
-                    ""
-                };
-                return format!(
-                    "((items,index)=>{{if(!Number.isSafeInteger(index)||index<0||index>{limit})throw Object.assign(Error('collection index limit'),{{code:'VALUE_REJECTED'}});{output_limit}return {result};}})({},{})",
-                    expr(&args[0]),
-                    expr(&args[1])
-                );
-            }
             if name == "join" {
                 let crate::ast::Type::List(item_type) = &args[0].ty else {
                     unreachable!("checked join input is a list")
@@ -693,6 +651,8 @@ fn expr(e: &Expr) -> String {
                 "substring",
                 "split",
                 "take",
+                "drop",
+                "item_at",
                 "chunk",
                 "text",
             ]

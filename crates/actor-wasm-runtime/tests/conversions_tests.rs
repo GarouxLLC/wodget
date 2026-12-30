@@ -147,6 +147,40 @@ fn eval_call(vm: &mut Vm, name: &str, args: Vec<Value>) -> Result<Value, String>
 }
 
 #[test]
+fn collection_overrides_reject_malformed_bounds_and_arguments() {
+    let mut vm = make_vm(ValueProfile::Complete, vec![], vec![]);
+    let xs = Value::list(vec![Value::Num(1.0)]);
+    for name in [
+        "$bounds:take",
+        "$bounds:take:0",
+        "$bounds:take:1:2",
+        "$bounds:take:4294967296",
+        "$bounds:item_at:2000",
+    ] {
+        assert_eq!(
+            eval_call(&mut vm, name, vec![xs.clone(), Value::Num(1.0)]).unwrap_err(),
+            "VALUE_REJECTED",
+            "{name}"
+        );
+    }
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.5, 3.0] {
+        assert_eq!(
+            eval_call(&mut vm, "$bounds:drop:2", vec![xs.clone(), Value::Num(n)]).unwrap_err(),
+            "VALUE_REJECTED"
+        );
+    }
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$bounds:substring:10",
+            vec![Value::Text("abc".into()), Value::Num(1.0), Value::Num(1.0)]
+        )
+        .unwrap_err(),
+        "VALUE_REJECTED"
+    );
+}
+
+#[test]
 fn wir_backwards_compatibility_and_v9_roundtrip() {
     // 1. Bounded program without type_table/zone_tables emits exact WIR v7.
     let prog_v7 = Program {

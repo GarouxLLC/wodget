@@ -1,7 +1,19 @@
 
   function recordError(code, message) {
+    stats.errorCount++;
     stats.lastErrors.push({ code, message });
     if (stats.lastErrors.length > 32) stats.lastErrors.shift();
+  }
+
+  function dispatchActorEvent(ex, bytes) {
+    const result = callWasm(ex, 'actor', 'actor_dispatch_event', bytes);
+    stats.eventCount++;
+    if (result.rc < 0) {
+      const detail = result.rc === ERR_RUNTIME ? ex.actor_last_diagnostic?.() : 0;
+      const code = detail === 1 ? 'VALUE_REJECTED' : detail === 2 ? 'MATH_DOMAIN' : 'actor_dispatch_event';
+      recordError(code, 'actor_dispatch_event rc=' + result.rc);
+    }
+    return result;
   }
 
   function brokerStep(w) {

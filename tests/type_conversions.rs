@@ -2530,7 +2530,11 @@ fn emitted_js_json_codecs_enforce_bounded_mode_independent_of_complete_values() 
         "convWireEncode must emit patch keys in sorted order"
     );
     assert!(
-        app_js.contains("function decodeJson(raw,t){try{return convTyped(convWireDecode(wireParse(raw),t),t);}catch{return null;}}"),
+        app_js.contains("const jsonWireListItems = 1000;")
+            && app_js.contains("const jsonWireTextBytes = 4096;")
+            && app_js.contains(
+                "convTyped(convWireDecode(wireParse(raw, undefined, false, jsonWireListItems),t),t)"
+            ),
         "decodeJson() must enforce bounded wire budgets regardless of completeValues"
     );
     assert!(

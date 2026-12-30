@@ -70,35 +70,22 @@ function projectValues(name,items,keys,t){
  if(name==='distinct_by'){const keep=new Set();for(let j=0;j<order.length;j++){if(j===0||valueCompare(t,checked[order[j-1]],checked[order[j]],budget)!==0)keep.add(order[j]);}return harden(items.filter((_,i)=>keep.has(i)));}
  if(name!=='sort_by'&&name!=='sort_desc_by')fail('TYPE_DENIED');return harden(order.map(i=>items[i]));
 }
-function boundedIndex(n,max){if(!Number.isSafeInteger(n)||n<0||n>max)fail('VALUE_REJECTED');return n;}
-function pureValue(name,args,t,actor=null){
- let out;const a=args[0];
- if(name==='trim')out=a.replace(/^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,'');
- else if(name==='lower_ascii')out=a.replace(/[A-Z]/g,c=>c.toLowerCase());
- else if(name==='upper_ascii')out=a.replace(/[a-z]/g,c=>c.toUpperCase());
- // Empty separators split Unicode scalar values, as length/substring do.
- // Combining marks remain separate scalars; no grapheme segmentation is implied.
- else if(name==='split'){out=args[1]===''?Array.from(a):a.split(args[1]);if(out.length>__IFC_LIMIT_list_items__)fail('VALUE_REJECTED');}
- else if(name==='substring'){const start=boundedIndex(args[1],__IFC_LIMIT_named_text_bytes__),count=boundedIndex(args[2],__IFC_LIMIT_text_bytes__);out=Array.from(a).slice(start,start+count).join('');}
- else if(name==='take')out=a.slice(0,boundedIndex(args[1],__IFC_LIMIT_list_items__));
- else if(name==='chunk'){const n=boundedIndex(args[1],__IFC_LIMIT_list_items__);if(!n)fail('VALUE_REJECTED');out=[];for(let i=0;i<a.length;i+=n)out.push(a.slice(i,i+n));}
- else if(name==='text')out=String(a);
- else fail('TYPE_DENIED');
- return typed(out,t,0,{n:0,actor});
-}
+"#,
+    include_str!("pure.js"),
+    r#"
 // A private identity map distinguishes parser-created numeric tokens from JSON
 // objects supplied by a provider. No string-key marker can impersonate a number.
 const wireNumbers=new WeakMap();
 const wireRanges=new WeakMap();
 function protocolJson(raw){try{return JSON.parse(raw);}catch{fail('PROTOCOL_ERROR');}}
-function wireParse(raw,limit=__IFC_LIMIT_value_bytes__,content=false){
+function wireParse(raw,limit=__IFC_LIMIT_value_bytes__,content=false,listLimit=__IFC_LIMIT_list_items__){
  if(typeof raw!=='string'||utf8(raw)>limit)fail('VALUE_REJECTED');let i=0,n=0;
  const ws=()=>{while(/[ \t\r\n]/.test(raw[i]??'x'))i++;};
  function string(){const start=i++;while(i<raw.length){const c=raw[i++];if(c==='"'){const s=protocolJson(raw.slice(start,i));if(!s.isWellFormed())fail('PROTOCOL_ERROR');return s;}if(c==='\\')i++;}fail('PROTOCOL_ERROR');}
  function value(depth){ws();const start=i,out=readValue(depth);if(content&&out&&typeof out==='object')wireRanges.set(out,{start,end:i});return out;}
  function readValue(depth){ws();if(depth>__IFC_LIMIT_value_depth__||++n>(content?__IFC_LIMIT_content_wire_nodes__:__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');const c=raw[i];
    if(c==='"')return string();
-   if(c==='['){i++;const a=[];ws();if(raw[i]===']'){i++;return a;}while(true){if(a.length>=(content?__IFC_LIMIT_document_nodes__:__IFC_LIMIT_list_items__))fail('VALUE_REJECTED');a.push(value(depth+1));ws();if(raw[i]===']'){i++;return a;}if(raw[i++]!==',')fail('PROTOCOL_ERROR');}}
+   if(c==='['){i++;const a=[];ws();if(raw[i]===']'){i++;return a;}while(true){if(a.length>=(content?__IFC_LIMIT_document_nodes__:listLimit))fail('VALUE_REJECTED');a.push(value(depth+1));ws();if(raw[i]===']'){i++;return a;}if(raw[i++]!==',')fail('PROTOCOL_ERROR');}}
    if(c==='{'){i++;const o=Object.create(null);ws();if(raw[i]==='}'){i++;return o;}while(true){ws();if(raw[i]!=='"')fail('PROTOCOL_ERROR');const k=string();if(Object.hasOwn(o,k))fail('PROTOCOL_ERROR');ws();if(raw[i++]!==':')fail('PROTOCOL_ERROR');o[k]=value(depth+1);ws();if(raw[i]==='}'){i++;return o;}if(raw[i++]!==',')fail('PROTOCOL_ERROR');}}
    for(const [s,v]of [['true',true],['false',false],['null',null]])if(raw.startsWith(s,i)){i+=s.length;return v;}
    const m=/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(raw.slice(i));if(!m)fail('PROTOCOL_ERROR');i+=m[0].length;const token=Object.freeze({});wireNumbers.set(token,m[0]);return token;
@@ -130,7 +117,8 @@ function wireEncode(v,t){
 /// Conditional conversion and typed wire-JSON helpers; emitted only when an
 /// application's IR uses conversion calls (`api.convert`, `api.decodeJson`, or
 /// `api.encodeJson`). Applications without conversions omit this payload.
-pub(crate) const CONVERSION_SOURCE: &str = r#"
+pub(crate) const CONVERSION_SOURCE: &str = concat!(
+    r#"
 function f64Parts(x){
  const dv=new DataView(new ArrayBuffer(8));dv.setFloat64(0,x,false);
  const hi=dv.getUint32(0,false),lo=dv.getUint32(4,false);
@@ -335,51 +323,6 @@ function convertValue(op,args){
  }
  fail('TYPE_DENIED');
 }
-function convTyped(v,t,depth=0,budget={n:0}){
- if(depth>__IFC_LIMIT_value_depth__||++budget.n>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');
- if(t.elementref||t.form||t.submission||t.issue||t.flags||t.outcome||t.snapshot||t.queryentry)fail('TYPE_DENIED');
- if(!t.option&&(contentBranded(v)||referenceBrands.has(v)))fail('TYPE_DENIED');
- if(!t.option&&typeof v==='string'){if(!v.isWellFormed()||(budget.bytes=(budget.bytes||0)+utf8(v))>__IFC_LIMIT_value_bytes__)fail('VALUE_REJECTED');}
- if(t.record&&Object.hasOwn(program.scalars,t.record)){const out=scalarParse(t.record,v);if(out===null)fail('VALUE_REJECTED');return out;}
- if(t==='text'){if(typeof v!=='string'||utf8(v)>__IFC_LIMIT_text_bytes__)fail('VALUE_REJECTED');return v;}
- if(t==='number'){if(typeof v!=='number'||!Number.isFinite(v))fail('VALUE_REJECTED');return v;}
- if(t==='bool'){if(typeof v!=='boolean')fail('VALUE_REJECTED');return v;}
- if(t==='null'){if(v!==null)fail('VALUE_REJECTED');return null;}
- if(t.option)return v===null?null:convTyped(v,t.option,depth+1,budget);
- if(t.patch){const fields=program.records[t.patch.record];if(!fields||!v||typeof v!=='object'||Array.isArray(v))fail('VALUE_REJECTED');const out={};for(const k of Object.keys(v)){if(!Object.hasOwn(fields,k))fail('VALUE_REJECTED');Object.defineProperty(out,k,{value:convTyped(own(v,k),fields[k],depth+1,budget),enumerable:true});}return harden(out);}
- if(t.list){if(!Array.isArray(v)||v.length>__IFC_LIMIT_list_items__)fail('VALUE_REJECTED');const out=[];for(let i=0;i<v.length;i++)out.push(convTyped(own(v,String(i)),t.list,depth+1,budget));return harden(out);}
- if(t.record&&Object.hasOwn(program.unions,t.record)){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2)fail('VALUE_REJECTED');const tag=own(v,'tag'),variants=program.unions[t.record];if(typeof tag!=='string'||!Object.hasOwn(variants,tag))fail('VALUE_REJECTED');return harden({tag,value:convTyped(own(v,'value'),variants[tag],depth+1,budget)});}
- if(t.record){const fields=program.records[t.record];if(!fields||!v||Array.isArray(v)||typeof v!=='object'||Object.keys(v).length!==Object.keys(fields).length)fail('VALUE_REJECTED');const out={};for(const [k,type]of Object.entries(fields))Object.defineProperty(out,k,{value:convTyped(own(v,k),type,depth+1,budget),enumerable:true});return harden(out);}
- fail('TYPE_DENIED');
-}
-function convWireDecode(v,t,depth=0,budget={n:0}){
- if(depth>__IFC_LIMIT_value_depth__||++budget.n>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');
- if(t.option)return v===null?null:convWireDecode(v,t.option,depth+1,budget);
- if(t.list){if(!Array.isArray(v)||v.length>__IFC_LIMIT_list_items__)fail('PROTOCOL_ERROR');return v.map(x=>convWireDecode(x,t.list,depth+1,budget));}
- const numeric=v&&typeof v==='object'?wireNumbers.get(v):undefined;
- if(t==='number'){if(numeric===undefined)fail('PROTOCOL_ERROR');return convTyped(Number(numeric),t);}
- if(t.record&&program.scalars[t.record]?.kind==='integer'){if(numeric===undefined||!/^[-0-9]+$/.test(numeric))fail('PROTOCOL_ERROR');const result=scalarParse(t.record,numeric);if(result===null)fail('VALUE_REJECTED');return result;}
- if(numeric!==undefined)fail('PROTOCOL_ERROR');
- if(t.patch){const fields=program.records[t.patch.record];if(!fields||!v||typeof v!=='object'||Array.isArray(v))fail('PROTOCOL_ERROR');const out={};for(const k of Object.keys(v)){if(!Object.hasOwn(fields,k))fail('PROTOCOL_ERROR');Object.defineProperty(out,k,{value:convWireDecode(own(v,k),fields[k],depth+1,budget),enumerable:true});}return out;}
- if(t.record&&program.unions[t.record]){const variants=program.unions[t.record];if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2||!Object.hasOwn(v,'tag')||!Object.hasOwn(v,'value'))fail('PROTOCOL_ERROR');const tag=own(v,'tag');if(typeof tag!=='string'||!Object.hasOwn(variants,tag))fail('PROTOCOL_ERROR');return {tag,value:convWireDecode(own(v,'value'),variants[tag],depth+1,budget)};}
- if(t.record&&program.records[t.record]){const fields=program.records[t.record];if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==Object.keys(fields).length)fail('PROTOCOL_ERROR');const out={};for(const [k,s]of Object.entries(fields))Object.defineProperty(out,k,{value:convWireDecode(own(v,k),s,depth+1,budget),enumerable:true});return out;}
- return convTyped(v,t);
-}
-function convWireEncode(v,t){
- v=convTyped(v,t);
- let nodes=0;
- function write(v,t,depth){
-  if(t.option){if(v===null){if(depth>__IFC_LIMIT_value_depth__||++nodes>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');return 'null';}return write(v,t.option,depth);}
-  if(depth>__IFC_LIMIT_value_depth__||++nodes>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');
-  if(t.patch)return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+write(own(v,k),program.records[t.patch.record][k],depth+1)).join(',')+'}';
-  if(t.list)return '['+v.map(x=>write(x,t.list,depth+1)).join(',')+']';
-  if(t.record&&program.scalars[t.record]?.kind==='integer')return v;
-  if(t.record&&program.unions[t.record]){if(depth+1>__IFC_LIMIT_value_depth__||++nodes>__IFC_LIMIT_value_nodes__)fail('VALUE_REJECTED');return '{"tag":'+JSON.stringify(v.tag)+',"value":'+write(v.value,program.unions[t.record][v.tag],depth+1)+'}';}
-  if(t.record&&program.records[t.record])return '{'+Object.entries(program.records[t.record]).map(([k,s])=>JSON.stringify(k)+':'+write(v[k],s,depth+1)).join(',')+'}';
-  return JSON.stringify(v);
- }
- const raw=write(v,t,0);if(utf8(raw)>__IFC_LIMIT_value_bytes__)fail('VALUE_REJECTED');return raw;
-}
-function decodeJson(raw,t){try{return convTyped(convWireDecode(wireParse(raw),t),t);}catch{return null;}}
-function encodeJson(v,t,alias){try{const raw=convWireEncode(v,t);return scalarParse(alias,raw);}catch{return null;}}
-"#;
+"#,
+    include_str!("json_conversion.js")
+);

@@ -230,6 +230,21 @@ jobs:
             Write-Error "Expected at least 6 executed wasm_lifecycle_retention browser tests, got $lifecyclePassed."
             exit 1
           }
+      - name: Language cases and author workflows across browser backends
+        env:
+          WODGET_CONFORMANCE_MODE: release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir target/ci-language
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:WODGET_STAGED_RUNTIME_DIR = (Resolve-Path target/ci-language/wasm32-wasip1/release).Path
+          $env:WODGET_IMMEDIATE_RUNTIME_DIR = (New-Item -ItemType Directory -Force target/ci-language/immediate).FullName
+          foreach ($dir in @($env:WODGET_STAGED_RUNTIME_DIR, $env:WODGET_IMMEDIATE_RUNTIME_DIR)) {
+            Copy-Item crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm $dir
+          }
+          Copy-Item crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm $env:WODGET_IMMEDIATE_RUNTIME_DIR
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test language_conformance -- --include-ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

@@ -295,6 +295,7 @@ fn pillar_d_math_domain_trap_fails_closed_in_view_rendering() {
     let ev_len = rt.set_input_bytes(&ev_bytes).unwrap();
     assert_eq!(rt.dispatch_event_from_input(ev_len), ERR_RUNTIME);
     assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert_eq!(rt.last_diagnostic(), 2);
     assert!(
         rt.output().is_empty(),
         "failed render must not emit any NaN/Infinity patch frame"
@@ -638,6 +639,7 @@ fn pillar_b2_malformed_static_svg_url_rejected_fail_closed() {
         assert_eq!(rt.load_program_from_input(len), 1);
         assert_eq!(rt.mount(), ERR_RUNTIME, "expected reject for {bad_url}");
         assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+        assert_eq!(rt.last_diagnostic(), 1);
         assert!(rt.output().is_empty());
     }
 }

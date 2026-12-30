@@ -552,6 +552,36 @@ app "AriaGood" {
 }
 
 #[test]
+fn default_layout_supplies_the_only_main_landmark() {
+    for element in ["<main>Sales</main>", r#"<div role="main">Sales</div>"#] {
+        let source =
+            format!(r#"app "Sales" {{ layout workspace; actor main {{ view {{ {element} }} }} }}"#);
+        let ast = parser::parse(&source).unwrap();
+        let (warnings, _) = analyse_ast(&ast, "en", false);
+        assert!(
+            warnings
+                .iter()
+                .any(|d| d.code == "A11Y_PAGE_METADATA" && d.message.contains("nested"))
+        );
+        // UIX1 rejects role="main" during DOM admission, before typed IR.
+        let error = check_strict_wcag(&source, &["main"]).unwrap_err();
+        if element.starts_with("<main>") {
+            assert_eq!(error.code, "A11Y_PAGE_METADATA");
+            assert!(error.message.contains("nested"));
+        } else {
+            assert_eq!(error.code, "DOM_ATTRIBUTE");
+        }
+    }
+    let valid = r#"app "Sales" { layout workspace; actor main { view { <div>Sales</div> } } }"#;
+    assert!(
+        check_strict_wcag(valid, &["main"])
+            .unwrap()
+            .tier1_static
+            .passed
+    );
+}
+
+#[test]
 fn rule_10_page_metadata_positive_and_negative() {
     let bad_empty_title = r#"
 app "" {

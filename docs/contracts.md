@@ -145,6 +145,20 @@ noninterference claim.
   evaluation starts with a fresh budget while unrelated expressions omit
   `$run`. Flow-contract lowering evaluates shared bodies with per-call-site
   symbolic arguments.
+- **Collection and text operations (L4, C1).** Web/SES, shared WIR and both
+  isolated modes follow the [operation table](language-conformance.md#l4--operation-rules-and-migration).
+  Invalid counts and indices reject the expression with `VALUE_REJECTED`
+  before conversion to an integer. Only a valid missing position yields
+  absence. A split checks each piece before retaining it, including when
+  consumed immediately. Application profiles retain these operation bounds.
+  A bounded substring must also fit the ordinary text byte budget.
+  Aggregate and sliced WIR use the existing call tag. Plain calls select
+  public defaults. The compiler encodes changed limits as
+  `$bounds:<operation>:<list_items>` or
+  `$bounds:substring:<named_text_bytes>:<text_bytes>`. The specialized
+  `split_zone` and `split_currency` operations preserve formatting types.
+  The JSON conversion codecs retain their own 1,000-item and 4,096-byte
+  plain text ceilings. Provider and document transport policies remain separate.
 - **Deterministic Tier 1–3 type conversions (Option C — Hybrid):** Pure,
   deterministic conversions between native primitives (`number`, `text`, `bool`)
   and external/wire named scalars (`integer`, `decimal`, `date`, `instant`,
@@ -337,6 +351,11 @@ admission, including denying `print_page`):
   During preparation a restored edge cancels a removal. Clearing a parent
   hides all its previous children, including when the ID is reused.
   A new attachment after that clear is visible to the opaque host check.
+  Removing a hydrated subtree retires all tracked descendants in Rust.
+  WHST projects only actor handles in the root-first removal list. Synthetic
+  adoption IDs such as the separators between adjacent text nodes have no
+  shell handles. They cannot be direct bind-node or remove-node targets.
+  The shell still checks ownership and containment for every projected handle.
   Ordered namespace queries use actor keys even after retiring a row.
   The diagnostic opaque host count scans the published nodes on demand.
   The candidate WHST v1 codec may replace a final string of 1,024
@@ -933,7 +952,8 @@ admission, including denying `print_page`):
   evidence in `tests/wasm_parity.rs`, `tests/wasm_target.rs`,
   `tests/tile_map.rs`, and `tests/canvas_board.rs` under `LAB-048`).
 - WASM application value policy is selected at compilation and carried by WIR and the
-  approved manifest. Bounded programs and historical WIR retain their original VM limits.
+  approved manifest. Bounded programs and historical WIR retain their VM
+  storage limits. L4 checks operation bounds independently of storage.
   Complete actors accept whole application JSON values through ordinary and tagged response
   delivery and value-bearing events. Collection operations preserve complete lists subject
   to explicit program and execution limits. Both profiles retain type and authority checks.
@@ -1257,6 +1277,18 @@ admission, including denying `print_page`):
       `manifest.runtime.wir: Option<String>` gate `app.wir` fetching and
       `actor_load_program` so future AOT `.wasm` apps omit `app.wir`
       (`CAP_NEEDS_WIR = 0`, `runtime.wir = None`).
+      On failed event dispatch the actor rolls back the turn. The shell
+      reads the optional `actor_last_diagnostic() -> u32` only immediately
+      after `actor_dispatch_event` returns `ERR_RUNTIME`. Codes 1 and 2
+      mean `VALUE_REJECTED` and `MATH_DOMAIN` respectively. Zero, unknown
+      codes, older actors without the export and other negative returns
+      produce a generic `actor_dispatch_event` error. No free-form actor
+      message crosses this boundary. The shell increments `eventCount` for
+      each returned dispatch, records each negative return once and applies
+      no patch frame for it. Each `recordError` also increments `errorCount`.
+      The last 32 entries remain available in `getStats().lastErrors`.
+      The [language cases](language-conformance.md) check the result after
+      rejection and use a second action to read back committed state.
     - **P2 (Interpreter-independent `SSR-HTML-v1`):** `HtmlWriter` and marker
       rules are decoupled from `VdomEngine` internals.
     - **P3 (Opaque `WFRM` hydration opcodes):** `dom-shell.mjs` binds DOM nodes
@@ -2191,6 +2223,10 @@ claim):
     `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
     `A11Y_TOKEN_CONTRAST`) in both AST and lowered IR across `if`, `match`,
     `each`, and `slot` fallbacks:
+    - `A11Y_PAGE_METADATA` reports an authored main landmark inside the
+      default generated main. The AST checker also recognizes a static
+      `role="main"`. Existing DOM admission rules still apply. Custom
+      layouts continue to require an explicit main landmark.
     - `A11Y_TOKEN_CONTRAST` (`src/analysis/a11y_contrast.rs`, UTF-8-safe
       `var(...)` parsing in `src/backends/web/styles/tokens.rs`) parses real
       emitted selectors (including `scoped::rewrite_selector` output), evaluates

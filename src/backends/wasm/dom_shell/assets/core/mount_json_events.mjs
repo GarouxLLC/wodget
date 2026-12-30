@@ -6,8 +6,7 @@
     if (!ex) return;
     const bytes = domJson(lid, preSerialized ? String(obj) : JSON.stringify(obj));
     try {
-      const r = callWasm(ex, 'actor', 'actor_dispatch_event', bytes);
-      stats.eventCount += 1;
+      const r = dispatchActorEvent(ex, bytes);
       if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
     } catch (err) {
       if (isPerActor && actorIdx !== null && actorIdx !== undefined) {
