@@ -379,10 +379,19 @@ admission, including denying `print_page`):
   traps retire the recipient. A protocol fault stops the mount. This
   applies to actor delivery errors separately from provider refusals.
   Profile 4 registers the operation, slot, kind, driver, streaming
-  limits and neutral response rules. Each response references a slot.
+  limits and neutral response rules. A response names a live handle,
+  observation ordinal and dispatch attempt. Rust selects the slot
+  from the binding and checks that its operation kind agrees.
   The table rejects duplicate slots, unrecognized kinds, more than
   65,536 rules per table and trailing bytes. Individual observations
-  may not supply replacement rules. Existing broker grant and call
+  may not supply replacement rules. Stream start (20) checks observed
+  status and headers before opening item delivery. A rejected start
+  cannot be retried on that attempt. Response (11) consumes the
+  attempt once and returns a value, failure, end, mismatch or unknown
+  outcome. A direct JSON value or deferred trusted capability result
+  requires a matching completion (19) for the same receipt. A WASM
+  capability reports its completion with the response. The separate
+  refusal event is unavailable on these neutral routes. Existing broker grant and call
   admissions still apply. Acquire
   credentials before Issue, materialize outbound headers only on success
   and recheck the handle immediately before calling the transport. Host

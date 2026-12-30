@@ -824,6 +824,12 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
         if !staged {
+            out.push_str(caps::IMMEDIATE_RESPONSE);
+            out.push_str(caps::MOUNT_STREAM_START);
+            out.push_str(caps::IMMEDIATE_CONFIRM);
+        }
+        out.push_str(caps::MOUNT_RESPONSE_FORMATS);
+        if !staged {
             out.push_str(caps::IMMEDIATE_COMPLETE);
         }
         out.push_str(caps::MOUNT_RESPONSE);
@@ -1016,6 +1022,8 @@ mod tests {
             staged::NETWORK,
             caps::MOUNT_NETWORK_UTILS,
             caps::MOUNT_DIRECT_BROKER_FETCH,
+            caps::MOUNT_STREAM_START,
+            caps::MOUNT_RESPONSE_FORMATS,
             caps::MOUNT_RESPONSE,
             caps::MOUNT_WASM_CAPS,
             caps::MOUNT_JS_CAPS,

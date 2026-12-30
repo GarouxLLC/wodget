@@ -49,7 +49,16 @@ pub const DELIVERY_RESULT: u8 = 18;
 pub const MAX_REPLAY_STEPS: usize = 1024;
 pub const STRICT: u8 = 128;
 pub const HOST_BODY: u8 = 10;
+/// Evaluate an HTTP observation against the table bound to a live attempt.
 pub const HOST_EVALUATE: u8 = 11;
+/// Match a later direct or trusted capability completion against that receipt.
+pub const HOST_MATCH: u8 = 19;
+pub const HOST_STREAM_START: u8 = 20;
+pub const RESPONSE_VALUE: u8 = 0;
+pub const RESPONSE_FAILED: u8 = 1;
+pub const RESPONSE_END: u8 = 2;
+pub const RESPONSE_MISMATCH: u8 = 3;
+pub const RESPONSE_UNKNOWN: u8 = 4;
 pub const MAX_EFFECT_ROWS: usize = 65_536;
 pub const NEXT_RELAY: u8 = 6;
 pub const MAX_DRAIN_ITEMS: usize = 65_536;

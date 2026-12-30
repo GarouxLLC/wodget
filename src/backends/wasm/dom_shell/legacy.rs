@@ -993,6 +993,10 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(caps::MOUNT_NETWORK_UTILS);
         out.push_str(caps::IMMEDIATE_EVALUATOR);
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
+        out.push_str(caps::IMMEDIATE_RESPONSE);
+        out.push_str(caps::MOUNT_STREAM_START);
+        out.push_str(caps::IMMEDIATE_CONFIRM);
+        out.push_str(caps::MOUNT_RESPONSE_FORMATS);
         out.push_str(caps::IMMEDIATE_COMPLETE);
         out.push_str(caps::MOUNT_RESPONSE);
     }

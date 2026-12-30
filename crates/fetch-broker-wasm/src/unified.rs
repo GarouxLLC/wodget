@@ -667,8 +667,8 @@ fn read_rules(dec: &mut Decoder<'_>, limit: usize) -> Result<Vec<NeutralRule>, i
 }
 
 pub(crate) struct RuleTable {
-    kind: OpKind,
-    rules: Vec<NeutralRule>,
+    pub(crate) kind: OpKind,
+    pub(crate) rules: Vec<NeutralRule>,
 }
 
 impl RuleTable {
@@ -684,16 +684,47 @@ impl RuleTable {
         Ok(Self { kind, rules })
     }
 
-    pub fn evaluate(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), i32> {
-        let observation = decode_evaluate_neutral_response(bytes)?;
+    pub(crate) fn stream_start(
+        &self,
+        bytes: &[u8],
+    ) -> Result<crate::transport::StreamStartMatchOutput, i32> {
+        use crate::transport::{StreamStartRule, match_stream_start_rules};
+        check_neutral_input_budget(bytes)?;
+        let mut dec = Decoder::new(bytes);
+        let status = read_u16_status(&mut dec)?;
+        let observed = read_header_matches(&mut dec)?;
+        dec.finish()?;
+        let pairs: Vec<_> = observed.into_iter().map(|h| (h.name, h.value)).collect();
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .map(|rule| StreamStartRule {
+                valid_rule: true,
+                headers_valid: true,
+                status: rule.status.into(),
+                completion_tag: completion_tag(rule.completion.tag),
+                has_body_sha256: rule.has_body_hash,
+                headers: rule
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+            })
+            .collect();
+        Ok(match_stream_start_rules(status.into(), &pairs, &rules))
+    }
+
+    pub fn evaluate(
+        &self,
+        observation: &EvaluateNeutralResponseInput,
+    ) -> Result<NeutralResponseOutput, i32> {
         if !observation.rules.is_empty()
             || observation.op_kind != self.kind
             || !observation.dispatched
         {
             return Err(ERR_INVALID_TAG);
         }
-        let code = write_evaluation(&self.rules, &observation, true, out);
-        if code < 0 { Err(code) } else { Ok(()) }
+        evaluate_rules(&self.rules, observation, true)
     }
 }
 
@@ -983,15 +1014,23 @@ pub fn dispatch_evaluate_neutral_response(bytes: &[u8], out: &mut Vec<u8>) -> i3
         Ok(v) => v,
         Err(code) => return code,
     };
-    write_evaluation(&input.rules, &input, false, out)
+    match evaluate_rules(&input.rules, &input, false) {
+        Ok(result) => {
+            out.push(result.eval_tag);
+            out.extend_from_slice(&result.rule_index_or_count.to_le_bytes());
+            out.push(result.verdict);
+            out.push(result.settled_outcome);
+            i32::from(result.eval_tag)
+        }
+        Err(code) => code,
+    }
 }
 
-fn write_evaluation(
+fn evaluate_rules(
     rules: &Vec<NeutralRule>,
     input: &EvaluateNeutralResponseInput,
     registered: bool,
-    out: &mut Vec<u8>,
-) -> i32 {
+) -> Result<NeutralResponseOutput, i32> {
     let eval = neutral_response::evaluate_response(rules, &input.resp, &input.completion);
     let rule_code = registered
         && match &eval {
@@ -1021,14 +1060,12 @@ fn write_evaluation(
             (EVAL_PROTOCOL_ERROR, matched_count, VERDICT_NONE)
         }
     };
-    let Ok(idx_or_count) = u32::try_from(idx_or_count_usize) else {
-        return ERR_LIMIT_EXCEEDED;
-    };
-    out.push(eval_tag);
-    out.extend_from_slice(&idx_or_count.to_le_bytes());
-    out.push(verdict);
-    out.push(settled_outcome_tag(settled));
-    i32::from(eval_tag)
+    Ok(NeutralResponseOutput {
+        eval_tag,
+        rule_index_or_count: u32::try_from(idx_or_count_usize).map_err(|_| ERR_LIMIT_EXCEEDED)?,
+        verdict,
+        settled_outcome: settled_outcome_tag(settled),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,16 +2148,17 @@ mod registered_rules {
         let mut table = vec![1];
         table.extend(&full[..full.len() - dynamics.len() + 4]);
         let registered = RuleTable::decode(&table).unwrap();
-        let mut actual = vec![];
-        registered.evaluate(&dynamics, &mut actual).unwrap();
-        assert_eq!(actual, expected);
-        assert!(registered.evaluate(&full, &mut vec![]).is_err());
-        input.op_kind = decode_op_kind(0).unwrap();
+        let actual = registered
+            .evaluate(&decode_evaluate_neutral_response(&dynamics).unwrap())
+            .unwrap();
+        assert_eq!(actual, decode_neutral_response_output(&expected).unwrap());
         assert!(
             registered
-                .evaluate(&encode_evaluate_neutral_response(&input), &mut vec![])
+                .evaluate(&decode_evaluate_neutral_response(&full).unwrap())
                 .is_err()
         );
+        input.op_kind = decode_op_kind(0).unwrap();
+        assert!(registered.evaluate(&input).is_err());
         table.push(0);
         assert!(RuleTable::decode(&table).is_err());
     }

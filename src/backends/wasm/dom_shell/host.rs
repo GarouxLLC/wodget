@@ -39,10 +39,11 @@ pub(super) fn codec() -> String {
     writeln!(out, "const NEXT_RELAY={NEXT_RELAY},PREPARE_STORE={PREPARE_STORE},PREPARE_INVALIDATION={PREPARE_INVALIDATION},PREPARE_EFFECT={PREPARE_EFFECT},DELIVERY_RESULT={DELIVERY_RESULT};").unwrap();
     writeln!(
         out,
-        "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE};"
+        "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY},HOST_EVALUATE={HOST_EVALUATE},HOST_MATCH={HOST_MATCH},HOST_STREAM_START={HOST_STREAM_START};"
     )
     .unwrap();
     writeln!(out,"const STRICT={STRICT},ADOPT={ADOPT},INSPECT={INSPECT},REJECT={REJECT},PREPARE_INSPECT={PREPARE_INSPECT},PREPARE_REPLAY={PREPARE_REPLAY},MATCH_REPLAY={MATCH_REPLAY},RELEASE_HELD={RELEASE_HELD},REPLACE_ACTOR={REPLACE_ACTOR},SEED_SNAPSHOT={SEED_SNAPSHOT},RESTORE_SNAPSHOTS={RESTORE_SNAPSHOTS},CHECK_SWAP={CHECK_SWAP},PLAN_REPLAY={PLAN_REPLAY},MAX_REPLAY_STEPS={MAX_REPLAY_STEPS};").unwrap();
+    writeln!(out,"const RESPONSE_VALUE={RESPONSE_VALUE},RESPONSE_FAILED={RESPONSE_FAILED},RESPONSE_END={RESPONSE_END},RESPONSE_MISMATCH={RESPONSE_MISMATCH},RESPONSE_UNKNOWN={RESPONSE_UNKNOWN};").unwrap();
     out.push_str(BRIDGE);
     writeln!(out, "const DRIVER_DENIED={DRIVER_DENIED};").unwrap();
     out
@@ -182,9 +183,9 @@ function channel(ex,metrics){
         if(event===HOST_REFUSED)v.setUint32(p,attempt,true);
       });
     },
-    evaluate(slot,bytes){
-      return call(OBSERVE,5+bytes.length,(v,a,p)=>{
-        a[p]=HOST_EVALUATE;v.setUint32(p+1,slot,true);a.set(bytes,p+5);
+    response(id,event,attempt,bytes){
+      return observation(id,event,4+bytes.length,(v,a,p)=>{
+        v.setUint32(p,attempt,true);a.set(bytes,p+4);
       });
     },
     body(id,eof,bytes){

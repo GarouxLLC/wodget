@@ -245,8 +245,12 @@ impl HostSession {
         })
     }
 
-    pub(crate) fn register_routes(&mut self, bytes: &[u8]) -> Result<(), i32> {
-        self.effects.routes(bytes)
+    pub(crate) fn register_routes(
+        &mut self,
+        bytes: &[u8],
+        tables: crate::host_transport::response::Tables,
+    ) -> Result<(), i32> {
+        self.effects.routes(bytes, tables)
     }
 
     pub(crate) fn register_hosts(
@@ -272,6 +276,24 @@ impl HostSession {
         if !self.effects.body(id, phase, data, out) {
             return Err(crate::host_wire::ERR_PROTOCOL);
         }
+        self.effects.advance(id);
+        Ok(true)
+    }
+    pub(crate) fn response(
+        &mut self,
+        id: u32,
+        seq: u64,
+        attempt: u32,
+        observation: crate::host_transport::response::Observation<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, i32> {
+        if self.pending() {
+            return Err(crate::host_wire::ERR_PROTOCOL);
+        }
+        if !self.effects.accepts(id, seq)? {
+            return Ok(false);
+        }
+        self.effects.response(id, attempt, observation, out)?;
         self.effects.advance(id);
         Ok(true)
     }

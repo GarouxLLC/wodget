@@ -137,40 +137,81 @@ pub(super) const NETWORK: &str = r#"
         table.u8(verdict);table.u8(tag);table.u8(c.variant?1:0);
         table.str(c.variant??'');table.str(c.code??'');
       }
-      ruleHeaders.set(route.slot,{headers,kind});
+      const hashBody=route.neutral_responses.some(r=>typeof r.body_sha256==='string');
+      ruleHeaders.set(route.slot,{headers,kind,hashBody});
       w.u32(route.slot);w.bytes(table.out());
     }
   }
 
-  function evaluateNeutralResponseViaBroker(route,rules,resp,bodyHash,completionKind,payload){
-    const {headers,kind}=ruleHeaders.get(route.slot);
-    const status=Number(resp.status),present=completionKind!=null;
-    const tag=present?completionTags.indexOf(completionKind):0;
+  function completionFact(kind,value){
+    if(kind==='failed')return typeof value==='string'?value:'';
+    if(kind!=='ok')return '';
+    if(typeof value==='string')try{value=JSON.parse(value);}catch{return '';}
+    return typeof value?.tag==='string'?value.tag:'';
+  }
+
+  function responseStep(ef,event,attempt,bytes){
+    if(!hostStep || stats.disposed)throw Error('EFFECT_CANCELLED');
+    try{
+      const [reply,r]=hostStep.response(ef.id,event,attempt,bytes);
+      if(reply===STALE)return null;
+      guard(reply===WORK);
+      return r;
+    }catch(err){hostFrameFault(null,err);throw err;}
+  }
+
+  function evaluateNeutralStreamStart(route,resp,ef){
+    const observed=collectObservedNeutralHeaders(resp.headers,ruleHeaders.get(route.slot).headers);
+    const w=new BW(64);
+    w.u32(resp.status);w.u32(observed.length);
+    for(const [key,v] of observed){w.str(key);w.str(v);}
+    const r=responseStep(ef,HOST_STREAM_START,1,w.out());
+    if(!r)return {matched:false,reason:'EFFECT_CANCELLED'};
+    const matched=r.b(),count=r.u();
+    r.end();
+    return {matched,reason:`neutral stream response (HTTP ${resp.status}) matched ${count} approved evaluator rules`};
+  }
+
+  async function decideResponse(ef,route,resp,rawBytes,kind=null,payload=null,attempt=1){
+    const meta=ruleHeaders.get(route.slot);
+    const status=Number(resp.status),present=kind!==null;
+    const tag=present?completionTags.indexOf(kind):0;
     guard(Number.isInteger(status) && status>=0 && status<=65535 && tag>=0);
-    const observed=collectObservedNeutralHeaders(resp.headers,headers);
-    let value='';
-    if(completionKind==='ok'){
-      let v=payload;
-      if(typeof v==='string')try{v=JSON.parse(v);}catch{v=null;}
-      if(typeof v?.tag==='string')value=v.tag;
-    }else if(completionKind==='failed' && typeof payload==='string')value=payload;
+    const bodyHash=meta.hashBody?await sha256Hex(rawBytes):null;
+    if(!hostStep || stats.disposed)return null;
+    const observed=collectObservedNeutralHeaders(resp.headers,meta.headers);
     const w=new BW(128);
-    w.u32(0); // no per-response rules
+    w.u32(0);
     w.u32(status);w.u8(bodyHash==null?0:1);w.str((bodyHash??'').toLowerCase());
     w.u32(observed.length);
     for(const [key,v] of observed){w.str(key);w.str(v);}
-    w.u8(present?1:0);w.u8(tag);w.str(value);
-    w.u8(kind);w.u8(1);w.u8(0);
-    w.u8((completionKind==='failed' && value) || httpRefusalCode(status)!==null?1:0);
-    const [reply,r]=hostStep.evaluate(route.slot,w.out());
-    guard(reply===WORK);
-    const evalTag=r.y(),index=r.u(),verdictCode=r.y(),settledOutcome=r.y();
+    w.u8(present?1:0);w.u8(tag);w.str(completionFact(kind,payload));
+    w.u8(meta.kind);w.u8(1);w.u8(0);w.u8(0);
+    const r=responseStep(ef,HOST_EVALUATE,attempt,w.out());
+    if(!r)return null;
+    const action=r.y(),refused=r.b(),index=r.u(),code=r.s();
     r.end();
-    if(evalTag===2)return {matched:false,count:index,evalTag,verdictCode,settledOutcome,
-      reason:neutralMismatchReason(index,status,present,completionKind)};
-    const rule=rules[index],verdict=verdicts[verdictCode];
-    guard(evalTag<=1 && rule && verdict && rule.verdict===verdict);
-    return {matched:true,rule,verdict,evalTag,verdictCode,settledOutcome};
+    switch(action){
+      case RESPONSE_MISMATCH:
+        return {error:{code:'protocol',message:neutralMismatchReason(index,status,present,kind)}};
+      case RESPONSE_UNKNOWN:
+        return {error:{code:'unknown_completion',message:'neutral evaluator verdict indeterminate'}};
+      case RESPONSE_VALUE:case RESPONSE_FAILED:case RESPONSE_END:
+        return {kind:completionTags[action],refused,attempt,code,rule:route.neutral_responses[index]};
+      default:throw Error('invalid broker response decision');
+    }
+  }
+
+  function confirmResponse(ef,receipt,kind,payload){
+    if(!receipt || receipt.error)return false;
+    const w=new BW(64);
+    w.u8(completionTags.indexOf(kind));
+    w.str(completionFact(kind,payload));
+    const r=responseStep(ef,HOST_MATCH,receipt.attempt,w.out());
+    if(!r)return false;
+    const valid=r.b();
+    r.end();
+    return valid;
   }
 
   function routeTable(){

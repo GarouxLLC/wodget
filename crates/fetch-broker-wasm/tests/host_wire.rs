@@ -24,6 +24,9 @@ fn push_name(dst: &mut Vec<u8>, name: &str, id: u32) {
 }
 
 fn relay_session() -> (Broker, Vec<u8>) {
+    registered_session(None)
+}
+fn registered_session(routes: Option<&[u8]>) -> (Broker, Vec<u8>) {
     use actor_broker_checked::relay::{
         RELAY_KIND_STORE, RelayEdge, StoreReadGrant, StoreWriteGrant,
     };
@@ -80,15 +83,18 @@ fn relay_session() -> (Broker, Vec<u8>) {
         nested_pairs: vec![],
     });
     let mut body = 1u64.to_le_bytes().to_vec();
-    body.push(3);
+    body.push(if routes.is_some() { 4 } else { 3 });
     body.extend(counted(&names));
+    if let Some(net) = routes {
+        body.extend(counted(net));
+    }
     body.extend(counted(&slots));
     assert_eq!(b.host_step_bytes(&envelope(1, &body)), 1);
     let writer = b.output()[36..56].to_vec();
     (b, writer)
 }
 
-fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) -> u64 {
+fn commit_frame(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) {
     let mut body = owner.to_vec();
     body.extend(turn.to_le_bytes());
     body.extend([0; 2]);
@@ -104,6 +110,9 @@ fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) 
     finish.extend([0; 5]);
     assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
     assert_eq!(b.output()[6], 104);
+}
+fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) -> u64 {
+    commit_frame(b, owner, turn, intents);
     assert_eq!(&b.output()[56..], &[0; 4]);
     u64::from_le_bytes(b.output()[48..56].try_into().unwrap())
 }
@@ -573,6 +582,180 @@ fn replay_identity_and_replacement_are_scoped_to_one_generation() {
             assert_eq!(b.output()[24], 2);
             assert_eq!(b.host_step_bytes(&replace), 1);
             assert_eq!(b.output(), envelope(106, &[]));
+        }
+    }
+}
+
+fn network_session(driver: u8) -> Broker {
+    // Mutation, slot 7. One typed success, one refusal, one indeterminate outcome.
+    let mut table = vec![1, 3, 0, 0, 0];
+    for (status, verdict, tag, variant, code) in [
+        (200u32, 0, 0, "saved", ""),
+        (403, 1, 1, "", "denied"),
+        (502, 2, 1, "", "offline"),
+    ] {
+        table.extend(status.to_le_bytes());
+        table.extend([0; 9]);
+        table.extend([verdict, tag, u8::from(!variant.is_empty())]);
+        table.extend(counted(variant.as_bytes()));
+        table.extend(counted(code.as_bytes()));
+    }
+    session_with_table(driver, 1, &table)
+}
+
+fn session_with_table(driver: u8, kind: u8, table: &[u8]) -> Broker {
+    let mut net = vec![1, 0, 0, 0, 7, 0, 0, 0];
+    net.extend(counted(table));
+    net.extend(1u32.to_le_bytes());
+    net.extend(counted(b"save"));
+    net.extend([7, 0, 0, 0, kind, driver]);
+    net.extend([0; 20]);
+    let (mut b, owner) = registered_session(Some(&net));
+    let mut effect = vec![1, 42, 0, 0, 0, 1, 0, 0, 0, kind];
+    effect.extend(counted(b"save"));
+    effect.extend(counted(b"{}"));
+    commit_frame(&mut b, &owner, 1, &[effect]);
+    assert_eq!(&b.output()[56..66], &[1, 0, 0, 0, 4, 0, 24, 0, 0, 0]);
+    b
+}
+
+fn operation(tag: u8, seq: u64, data: &[u8]) -> Vec<u8> {
+    let mut body = vec![tag, 1, 0, 0, 0];
+    body.extend(seq.to_le_bytes());
+    body.extend(data);
+    envelope(4, &body)
+}
+
+fn receipt(seq: u64, attempt: u32, status: u32, completion: Option<(u8, &str)>) -> Vec<u8> {
+    let mut data = attempt.to_le_bytes().to_vec();
+    data.extend([0; 4]);
+    data.extend(status.to_le_bytes());
+    data.extend([0; 9]);
+    let (tag, value) = completion.unwrap_or((0, ""));
+    data.extend([u8::from(completion.is_some()), tag]);
+    data.extend(counted(value.as_bytes()));
+    data.extend([1, 1, 0, 0]);
+    operation(11, seq, &data)
+}
+
+fn completion(seq: u64, attempt: u32, tag: u8, variant: &str) -> Vec<u8> {
+    let mut data = attempt.to_le_bytes().to_vec();
+    data.push(tag);
+    data.extend(counted(variant.as_bytes()));
+    operation(19, seq, &data)
+}
+
+#[test]
+fn dispatched_mutation_accepts_exactly_one_neutral_receipt() {
+    let mut b = network_session(0);
+    assert_eq!(b.host_step_bytes(&receipt(1, 1, 403, None)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+    assert_eq!(b.host_step_bytes(&operation(3, 2, &[])), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&receipt(2, 2, 403, None)), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&receipt(2, 1, 403, None)), 1);
+    let mut expected = vec![1, 1, 1, 0, 0, 0];
+    expected.extend(counted(b"denied"));
+    assert_eq!(b.output(), envelope(104, &expected));
+    assert_eq!(b.host_step_bytes(&receipt(2, 1, 403, None)), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+    assert_eq!(b.host_step_bytes(&receipt(3, 1, 403, None)), ERR_PROTOCOL);
+    assert_eq!(
+        b.host_step_bytes(&operation(8, 3, &1u32.to_le_bytes())),
+        ERR_PROTOCOL
+    );
+    assert_eq!(b.host_step_bytes(&operation(4, 3, &[])), 1);
+    assert_eq!(b.output().last(), Some(&0));
+}
+
+#[test]
+fn capabilities_cannot_substitute_completion_or_forge_refusal() {
+    for (status, tag, value, action, ambiguous) in [
+        (403, 1, "denied", 1, 0),
+        (403, 1, "other", 3, 1),
+        (502, 1, "offline", 4, 1),
+        (200, 0, "other", 3, 1),
+        (599, 0, "saved", 3, 1),
+    ] {
+        let mut b = network_session(1);
+        assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+        assert_eq!(
+            b.host_step_bytes(&receipt(2, 1, status, Some((tag, value)))),
+            1
+        );
+        assert_eq!(b.output()[12], action);
+        assert_eq!(b.host_step_bytes(&operation(3, 3, &[])), ERR_PROTOCOL);
+        assert_eq!(b.host_step_bytes(&operation(4, 3, &[])), 1);
+        assert_eq!(b.output().last(), Some(&ambiguous));
+    }
+    for driver in [0, 2] {
+        for (variant, accepted) in [("saved", true), ("other", false)] {
+            let mut b = network_session(driver);
+            assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+            assert_eq!(b.host_step_bytes(&receipt(2, 1, 200, None)), 1);
+            assert_eq!(b.host_step_bytes(&operation(3, 3, &[])), ERR_PROTOCOL);
+            assert_eq!(
+                b.host_step_bytes(&completion(3, 2, 0, variant)),
+                ERR_PROTOCOL
+            );
+            assert_eq!(b.host_step_bytes(&completion(3, 1, 0, variant)), 1);
+            assert_eq!(b.output(), envelope(104, &[u8::from(accepted)]));
+            assert_eq!(
+                b.host_step_bytes(&completion(4, 1, 0, variant)),
+                ERR_PROTOCOL
+            );
+            assert_eq!(
+                b.host_step_bytes(&operation(3, 4, &[])),
+                if accepted { 1 } else { ERR_PROTOCOL }
+            );
+        }
+    }
+}
+
+#[test]
+fn later_receipt_does_not_clear_an_unrelated_attempt() {
+    let mut b = network_session(2);
+    for seq in [1, 2] {
+        assert_eq!(b.host_step_bytes(&operation(7, seq, &[])), 1);
+    }
+    assert_eq!(b.host_step_bytes(&receipt(3, 2, 403, None)), 1);
+    assert_eq!(b.host_step_bytes(&completion(4, 2, 1, "denied")), 1);
+    assert_eq!(b.output(), envelope(104, &[1]));
+    assert_eq!(b.host_step_bytes(&operation(4, 5, &[])), 1);
+    assert_eq!(b.output().last(), Some(&1));
+}
+
+#[test]
+fn stream_start_binds_registered_headers_before_reader_or_delivery() {
+    let mut table = vec![2, 1, 0, 0, 0, 200, 0, 0, 0];
+    table.extend([0; 5]);
+    table.extend(1u32.to_le_bytes());
+    table.extend(counted(b"x-test"));
+    table.extend(counted(b"local"));
+    table.extend([0, 2, 0]);
+    table.extend([0; 8]);
+    for driver in [0, 1] {
+        for approved in [true, false] {
+            let mut b = session_with_table(driver, 2, &table);
+            assert_eq!(b.host_step_bytes(&operation(7, 1, &[])), 1);
+            let body = |seq| operation(10, seq, &[0; 5]);
+            assert_eq!(b.host_step_bytes(&body(2)), ERR_PROTOCOL);
+            assert_eq!(b.host_step_bytes(&operation(3, 2, &[])), ERR_PROTOCOL);
+            let mut start = vec![1, 0, 0, 0, 200, 0, 0, 0, 1, 0, 0, 0];
+            start.extend(counted(b"X-Test"));
+            start.extend(counted(if approved { b" local " } else { b"wrong" }));
+            assert_eq!(b.host_step_bytes(&operation(20, 2, &start)), 1);
+            let bit = u8::from(approved);
+            assert_eq!(b.output(), envelope(104, &[bit, bit, 0, 0, 0]));
+            assert_eq!(b.host_step_bytes(&operation(20, 3, &start)), ERR_PROTOCOL);
+            let item = if driver == 0 {
+                body(3)
+            } else {
+                operation(3, 3, &[])
+            };
+            assert_eq!(
+                b.host_step_bytes(&item),
+                if approved { 1 } else { ERR_PROTOCOL }
+            );
         }
     }
 }

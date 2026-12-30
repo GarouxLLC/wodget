@@ -605,6 +605,34 @@ immediate and two staged cases required retries after CDP socket
 timeouts. Timing out also occurred with serial execution. The cause
 is unresolved. No failed run counts as a successful measurement.
 
+## Attempt-bound responses
+
+The candidate WASI broker now takes response facts for a live attempt.
+The browser no longer resends the rule table on stream start or selects
+the response slot. A direct `not_applied` failure previously reached two
+refusal calls. One broker transition now consumes the attempt. The
+immediate shell keeps its existing batch evaluator and uses a shared
+response adapter for direct, WASM and JS drivers.
+
+With `candidate-host`, the broker library, DOM/hydration and host-wire
+suites passed 15, 22 and 15 cases. The wire fixtures include a wrong
+attempt, stale ordinal, duplicate refusal, substituted completion,
+multiple dispatched mutations and premature stream delivery. The
+emitter suite passed 14 checks, including fresh emission against all
+12 precomputed variants.
+
+Chromium ran `cdp_staged_transport` and `cdp_staged_transport_stream`.
+All 13 transport scenarios and five stream scenarios ended with zero
+active and terminal mappings and zero isolated faults. Each load
+issued once. Disposal skipped the save. Every other save issued once.
+Direct and JS mediated refusals delivered `denied`, while lost or
+mismatched mutation completions delivered `unknown_completion`.
+The WASM adapter served the injected load. A matching stream header
+released two items, a rejected header released none, and cancellation
+after one item prevented another. These local synthetic cases supply
+neutral metadata to an existing compiled route at mount time. Policy
+lowering needs separate evidence.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -613,7 +641,7 @@ is unresolved. No failed run counts as a successful measurement.
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
 | 6C.3 | Integrated isolated CSR, generated native event writers and named startup and DOM functions. Nested cancelable input interrupts the mount and needs compatibility review. The size and click gates remain open. |
-| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The capability drivers still decide some response outcomes in JS. Complete that extraction before freezing the interface. |
+| 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker now owns neutral rule matching and consumption. Review the remaining browser format and error paths before freezing the interface. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. No thresholds were waived. |
 
@@ -626,7 +654,7 @@ The following checks remain before replacing the immediate profile.
 2. Close the repeated small-click tail regressions. Separate cold
    function setup from steady-state work. Retain the independent
    renderer trace to distinguish paint timing from handler cost.
-3. Finish capability response ownership and review the nested input
+3. Review capability response ownership along with the nested input
    and actor failure behavior changes. Exercise the full application
    corpus and rich adapter loads, including their transfer costs.
    Reconcile the current adapter count with the proposed matrix.

@@ -876,50 +876,10 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                 deliverError(ef.id, code, `cap_on_response unexpected rc=${onErrResp.rc}`);
                 return;
               }
-              const evalRes = await evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload);
-              if (!isEffectLive(ef.id, ctrl)) {
-                cancelBrokerEffect(ef.id);
-                return;
-              }
+              const receipt=await decideResponse(ef,route,resp,errBuf,compKind,compPayload);
+              if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
               cancelBrokerEffect(ef.id);
-              if (!evalRes.matched) {
-                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-                return;
-              }
-              const rule = evalRes.rule;
-              const evalVerdict = evalRes.verdict || rule.verdict;
-              const evalIndeterminate = evalRes.evalTag === 1
-                || evalRes.verdict === 'indeterminate'
-                || rule.verdict === 'indeterminate';
-              if (rule.completion && rule.completion.tag === 'failed') {
-                if (evalVerdict === 'applied') {
-                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
-                  return;
-                }
-                if (evalIndeterminate) {
-                  if (!isMutation) {
-                    deliverError(ef.id, rule.completion.code || compPayload || 'unavailable', errMessage);
-                    return;
-                  }
-                  deliverError(ef.id, 'unknown_completion', errMessage);
-                  return;
-                }
-                if (evalVerdict === 'not_applied') {
-                  refused = evalRes.settledOutcome !== 2;
-                  if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-                  deliverError(
-                    ef.id,
-                    (isMutation && (evalRes.settledOutcome === 2 || !compPayload))
-                      ? 'unknown_completion'
-                      : compPayload,
-                    errMessage,
-                  );
-                  return;
-                }
-                deliverError(ef.id, 'unknown_completion', errMessage);
-                return;
-              }
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', errMessage);
+              reportResponseFailure(ef,route,receipt,errMessage);
               return;
             }
             cancelBrokerEffect(ef.id);
@@ -930,7 +890,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
             return;
           }
           if (neutralEval) {
-            const streamStart = evaluateNeutralStreamStart(route, resp);
+            const streamStart = evaluateNeutralStreamStart(route, resp, ef);
             if (!streamStart.matched) {
               cancelBrokerEffect(ef.id);
               deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', streamStart.reason);
@@ -1181,26 +1141,9 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
             const allStreamBytes = rawStreamChunks
               ? concatByteChunks(rawStreamChunks, streamBytes)
               : empty;
-            const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');
-            if (!isEffectLive(ef.id, ctrl)) {
-              cancelBrokerEffect(ef.id);
-              return;
-            }
-            const eofIndeterminate = eofEval.matched && (
-              eofEval.evalTag === 1
-              || eofEval.verdict === 'indeterminate'
-              || eofEval.rule.verdict === 'indeterminate'
-              || (isMutation && eofEval.settledOutcome === 2)
-            );
-            if (!eofEval.matched || (isMutation && eofIndeterminate)) {
-              cancelBrokerEffect(ef.id);
-              deliverError(
-                ef.id,
-                isMutation ? 'unknown_completion' : 'protocol',
-                eofEval.matched ? 'neutral stream evaluator verdict indeterminate' : eofEval.reason,
-              );
-              return;
-            }
+            const receipt=await decideResponse(ef,route,resp,allStreamBytes,'end');
+            if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
+            if(!acceptResponse(ef,route,receipt,'end'))return;
           }
           if (!isEffectLive(ef.id, ctrl)) {
             cancelBrokerEffect(ef.id);
@@ -1348,52 +1291,10 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               const capCode = chunkCapFailure.code;
               const capMessage = chunkCapFailure.message || `HTTP ${resp.status}`;
               if (neutralEval) {
-                const evalRes = await evaluateNeutralResponse(route, resp, fullBytes, 'failed', capCode);
-                if (!isEffectLive(ef.id, ctrl)) {
-                  cancelBrokerEffect(ef.id);
-                  return;
-                }
+                const receipt=await decideResponse(ef,route,resp,fullBytes,'failed',capCode);
+                if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
                 cancelBrokerEffect(ef.id);
-                if (!evalRes.matched) {
-                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-                  return;
-                }
-                const matchedNeutralRule = evalRes.rule;
-                const evalVerdict = evalRes.verdict || matchedNeutralRule.verdict;
-                const evalIndeterminate = evalRes.evalTag === 1
-                  || evalRes.verdict === 'indeterminate'
-                  || matchedNeutralRule.verdict === 'indeterminate';
-                if (evalVerdict === 'applied'
-                  && matchedNeutralRule.completion
-                  && matchedNeutralRule.completion.tag === 'failed') {
-                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
-                  return;
-                }
-                if (evalIndeterminate
-                  && matchedNeutralRule.completion
-                  && matchedNeutralRule.completion.tag === 'failed') {
-                  if (!isMutation) {
-                    deliverError(ef.id, matchedNeutralRule.completion.code || capCode, capMessage);
-                    return;
-                  }
-                  deliverError(ef.id, 'unknown_completion', capMessage);
-                  return;
-                }
-                if (evalVerdict === 'not_applied'
-                  && matchedNeutralRule.completion
-                  && matchedNeutralRule.completion.tag === 'failed') {
-                  refused = evalRes.settledOutcome !== 2;
-                  if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-                  deliverError(
-                    ef.id,
-                    (isMutation && (evalRes.settledOutcome === 2 || !capCode))
-                      ? 'unknown_completion'
-                      : capCode,
-                    capMessage,
-                  );
-                  return;
-                }
-                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', capMessage);
+                reportResponseFailure(ef,route,receipt,capMessage);
                 return;
               }
               cancelBrokerEffect(ef.id);
@@ -1420,32 +1321,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
             }
             const singlePayload = collectedItems[0];
             if (neutralEval) {
-              const evalRes = await evaluateNeutralResponse(route, resp, fullBytes, 'ok', singlePayload);
-              if (!isEffectLive(ef.id, ctrl)) {
+              const receipt=await decideResponse(ef,route,resp,fullBytes,'ok',singlePayload);
+              if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
+              if(!acceptResponse(ef,route,receipt,'ok'))return;
+              refused=receipt.refused;
+              if(!isValidJsonText(singlePayload)){
                 cancelBrokerEffect(ef.id);
-                return;
-              }
-              if (!evalRes.matched) {
-                cancelBrokerEffect(ef.id);
-                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-                return;
-              }
-              const evalVerdict = evalRes.verdict || evalRes.rule.verdict;
-              const evalIndeterminate = evalRes.evalTag === 1
-                || evalRes.verdict === 'indeterminate'
-                || evalRes.rule.verdict === 'indeterminate';
-              if (!evalIndeterminate && evalVerdict === 'not_applied') {
-                refused = true;
-                if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-              }
-              if (isMutation && evalIndeterminate) {
-                cancelBrokerEffect(ef.id);
-                deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
-                return;
-              }
-              if (!isValidJsonText(singlePayload)) {
-                cancelBrokerEffect(ef.id);
-                deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response completion is not valid JSON');
+                deliverError(ef.id,isMutation && !refused?'unknown_completion':'protocol','neutral response completion is not valid JSON');
                 return;
               }
             }
@@ -1497,32 +1379,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         if (onResp.rc === 2) {
           const outText = decodeUtf8Strict(onResp.out, 'WASM capability output');
           if (neutralEval) {
-            const evalRes = await evaluateNeutralResponse(route, resp, rawBuf, 'ok', outText);
-            if (!isEffectLive(ef.id, ctrl)) {
+            const receipt=await decideResponse(ef,route,resp,rawBuf,'ok',outText);
+            if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
+            if(!acceptResponse(ef,route,receipt,'ok'))return;
+            refused=receipt.refused;
+            if(!isValidJsonText(outText)){
               cancelBrokerEffect(ef.id);
-              return;
-            }
-            if (!evalRes.matched) {
-              cancelBrokerEffect(ef.id);
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-              return;
-            }
-            const evalVerdict = evalRes.verdict || evalRes.rule.verdict;
-            const evalIndeterminate = evalRes.evalTag === 1
-              || evalRes.verdict === 'indeterminate'
-              || evalRes.rule.verdict === 'indeterminate';
-            if (!evalIndeterminate && evalVerdict === 'not_applied') {
-              refused = true;
-              if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-            }
-            if (isMutation && evalIndeterminate) {
-              cancelBrokerEffect(ef.id);
-              deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
-              return;
-            }
-            if (!isValidJsonText(outText)) {
-              cancelBrokerEffect(ef.id);
-              deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response completion is not valid JSON');
+              deliverError(ef.id,isMutation && !refused?'unknown_completion':'protocol','neutral response completion is not valid JSON');
               return;
             }
           }
@@ -1549,53 +1412,11 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           const capCode = decoded.code;
           const capMessage = decoded.message || `HTTP ${resp.status}`;
           if (neutralEval) {
-            const evalRes = await evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode);
-            if (!isEffectLive(ef.id, ctrl)) {
-              cancelBrokerEffect(ef.id);
-              return;
-            }
+            const receipt=await decideResponse(ef,route,resp,rawBuf,'failed',capCode);
+            if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
             cancelBrokerEffect(ef.id);
-            if (!evalRes.matched) {
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-              return;
-            }
-            const matchedNeutralRule = evalRes.rule;
-            const evalVerdict = evalRes.verdict || matchedNeutralRule.verdict;
-            const evalIndeterminate = evalRes.evalTag === 1
-              || evalRes.verdict === 'indeterminate'
-              || matchedNeutralRule.verdict === 'indeterminate';
-            if (evalVerdict === 'applied'
-              && matchedNeutralRule.completion
-              && matchedNeutralRule.completion.tag === 'failed') {
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
-              return;
-            }
-            if (evalIndeterminate
-              && matchedNeutralRule.completion
-              && matchedNeutralRule.completion.tag === 'failed') {
-              if (!isMutation) {
-                deliverError(ef.id, matchedNeutralRule.completion.code || capCode, capMessage);
-                return;
-              }
-              deliverError(ef.id, 'unknown_completion', capMessage);
-              return;
-            }
-            if (evalVerdict === 'not_applied'
-              && matchedNeutralRule.completion
-              && matchedNeutralRule.completion.tag === 'failed') {
-              refused = evalRes.settledOutcome !== 2;
-              if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-              deliverError(
-                ef.id,
-                (isMutation && (evalRes.settledOutcome === 2 || !capCode))
-                  ? 'unknown_completion'
-                  : capCode,
-                capMessage,
-              );
-              return;
-            }
-            const code = isMutation ? 'unknown_completion' : 'protocol';
-            deliverError(ef.id, code, capMessage);
+            reportResponseFailure(ef,route,receipt,capMessage);
+            return;
           } else {
             cancelBrokerEffect(ef.id);
             const refusalCode = httpRefusalCode(resp.status);
@@ -1897,47 +1718,14 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           throw new Error('EFFECT_CANCELLED');
         }
         if (neutralEval) {
-          lastNeutralEval = await evaluateNeutralResponse(route, resp, rawU8);
+          lastNeutralEval = await decideResponse(ef,route,resp,rawU8,null,null,attempt);
           if (!isEffectLive(ef.id, ctrl)) {
             cancelBrokerEffect(ef.id);
             throw new Error('EFFECT_CANCELLED');
           }
-          if (!lastNeutralEval.matched) {
-            refused = false;
-            if (!evalFailure) {
-              evalFailure = { code: isMutation ? 'unknown_completion' : 'protocol', message: lastNeutralEval.reason };
-            }
-          } else {
-            const evalVerdict = lastNeutralEval.verdict || lastNeutralEval.rule.verdict;
-            const evalIndeterminate = lastNeutralEval.evalTag === 1
-              || lastNeutralEval.verdict === 'indeterminate'
-              || lastNeutralEval.rule.verdict === 'indeterminate';
-            if (!evalIndeterminate && evalVerdict === 'not_applied') {
-              const isTypedOkRefusal = Boolean(lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'ok');
-              if (isTypedOkRefusal || lastNeutralEval.settledOutcome !== 2) {
-                if(stagedIssue)ef.refused(attempt);
-                if(!hadPriorNonRefusedDispatch)refused=true;
-              }
-            } else {
-              refused = false;
-            }
-            if (isMutation && evalIndeterminate) {
-              if (!evalFailure) {
-                evalFailure = { code: 'unknown_completion', message: 'neutral evaluator verdict indeterminate' };
-              }
-            } else if (
-              evalVerdict === 'applied'
-              && lastNeutralEval.rule.completion
-              && lastNeutralEval.rule.completion.tag === 'failed'
-            ) {
-              if (!evalFailure) {
-                evalFailure = {
-                  code: isMutation ? 'unknown_completion' : 'protocol',
-                  message: 'neutral failed completion cannot carry applied verdict',
-                };
-              }
-            }
-          }
+          if (!lastNeutralEval) throw Error('EFFECT_CANCELLED');
+          if (lastNeutralEval.error && !evalFailure) evalFailure=lastNeutralEval.error;
+          refused=lastNeutralEval.refused && !hadPriorNonRefusedDispatch;
         } else if (!resp.ok && httpRefusalCode(resp.status)) {
           if (!hadPriorNonRefusedDispatch) refused = true;
           if(stagedIssue)ef.refused(attempt);
@@ -2081,66 +1869,25 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       }
       const completion = unwrapJsProviderCompletion(
         result,
-        lastNeutralEval && lastNeutralEval.matched ? lastNeutralEval.rule : null,
+        lastNeutralEval?.rule,
       );
       if (completion.kind === 'failed') {
         cancelBrokerEffect(ef.id);
         if (neutralEval && dispatched) {
-          if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'failed', completion.code)) {
-            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'JS capability failure violates approved neutral evaluator rule');
+          if(!confirmResponse(ef,lastNeutralEval,'failed',completion.code)){
+            deliverError(ef.id,isMutation?'unknown_completion':'protocol','JS capability failure violates approved neutral evaluator rule');
             return;
           }
-          const rule = lastNeutralEval.rule;
-          const evalVerdict = lastNeutralEval.verdict || rule.verdict;
-          const evalIndeterminate = lastNeutralEval.evalTag === 1
-            || lastNeutralEval.verdict === 'indeterminate'
-            || rule.verdict === 'indeterminate';
-          if (evalVerdict === 'applied') {
-            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
-            return;
-          }
-          if (evalIndeterminate) {
-            if (!isMutation) {
-              deliverError(ef.id, rule.completion.code || completion.code, completion.message);
-              return;
-            }
-            deliverError(ef.id, 'unknown_completion', completion.message);
-            return;
-          }
-          if (evalVerdict === 'not_applied') {
-            const refusalCode = rule.completion.code || completion.code;
-            refused = Boolean(refusalCode) && lastNeutralEval.settledOutcome !== 2;
-            deliverError(
-              ef.id,
-              (isMutation && (lastNeutralEval.settledOutcome === 2 || !refusalCode))
-                ? 'unknown_completion'
-                : refusalCode,
-              completion.message,
-            );
-            return;
-          }
-          deliverError(ef.id, 'unknown_completion', completion.message);
+          reportResponseFailure(ef,route,lastNeutralEval,completion.message);
           return;
         }
         deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : completion.code, completion.message);
         return;
       }
       if (neutralEval && dispatched) {
-        if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'ok', completion.value)) {
+        if(!confirmResponse(ef,lastNeutralEval,'ok',completion.value)){
           cancelBrokerEffect(ef.id);
           deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'JS capability completion violates approved neutral evaluator rule');
-          return;
-        }
-        const evalVerdict = lastNeutralEval.verdict || lastNeutralEval.rule.verdict;
-        const evalIndeterminate = lastNeutralEval.evalTag === 1
-          || lastNeutralEval.verdict === 'indeterminate'
-          || lastNeutralEval.rule.verdict === 'indeterminate';
-        if (!evalIndeterminate && evalVerdict === 'not_applied') {
-          refused = true;
-        }
-        if (isMutation && evalIndeterminate) {
-          cancelBrokerEffect(ef.id);
-          deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
           return;
         }
       }
@@ -2207,36 +1954,9 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           return;
         }
         const errCode = (err && typeof err.code === 'string' && err.code) ? err.code : null;
-        if (lastNeutralEval && lastNeutralEval.matched) {
-          const evalVerdict = lastNeutralEval.verdict || lastNeutralEval.rule.verdict;
-          const evalIndeterminate = lastNeutralEval.evalTag === 1
-            || lastNeutralEval.verdict === 'indeterminate'
-            || lastNeutralEval.rule.verdict === 'indeterminate';
-          if (evalVerdict === 'applied'
-            && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed') {
-            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
-            return;
-          }
-          if (!isMutation && evalIndeterminate
-            && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed'
-            && errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)) {
-            deliverError(ef.id, lastNeutralEval.rule.completion.code || errCode, msg);
-            return;
-          }
-          if (!evalIndeterminate && evalVerdict === 'not_applied'
-            && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed'
-            && errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)) {
-            const refusalCode = lastNeutralEval.rule.completion.code || errCode;
-            refused = Boolean(refusalCode) && lastNeutralEval.settledOutcome !== 2;
-            deliverError(
-              ef.id,
-              (isMutation && (lastNeutralEval.settledOutcome === 2 || !refusalCode))
-                ? 'unknown_completion'
-                : (refusalCode || 'denied'),
-              msg,
-            );
-            return;
-          }
+        if(errCode!==null && confirmResponse(ef,lastNeutralEval,'failed',errCode)){
+          reportResponseFailure(ef,route,lastNeutralEval,msg);
+          return;
         }
         if (lastNeutralEval) {
           if (msg.includes('WASM_BROKER_DENIED')) {
@@ -2793,6 +2513,22 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
             : 'neutral failed completion cannot carry applied verdict'));
   }
 
+  function reportResponseFailure(ef,route,receipt,message){
+    if(!receipt)return;
+    if(receipt.error)deliverError(ef.id,receipt.error.code,receipt.error.message);
+    else if(receipt.kind==='failed')deliverError(ef.id,receipt.code,message);
+    else deliverError(ef.id,route.kind==='mutation'?'unknown_completion':'protocol',message);
+  }
+
+  function acceptResponse(ef,route,receipt,expected,message='unexpected neutral completion'){
+    if(receipt && receipt.kind===expected)return true;
+    cancelBrokerEffect(ef.id);
+    reportResponseFailure(ef,route,receipt,message);
+    return false;
+  }
+"#;
+
+pub(super) const IMMEDIATE_RESPONSE: &str = r#"
   async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
     const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
     const uncertainSettled = opKind === 1 ? 2 : 1;
@@ -2832,6 +2568,27 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
     };
   }
 
+  // Compatibility path for the pre-WHST seven-byte evaluator result.
+  async function decideResponse(ef,route,resp,raw,kind=null,payload=null){
+    const result=await evaluateNeutralResponse(route,resp,raw,kind,payload);
+    const mutation=route.kind==='mutation';
+    if(!result.matched)return {error:{code:mutation?'unknown_completion':'protocol',message:result.reason}};
+    const rule=result.rule, completion=rule.completion;
+    const verdict=result.verdict;
+    const uncertain=result.evalTag===1 || verdict==='indeterminate';
+    const failed=completion.tag==='failed';
+    if(failed && verdict==='applied')return {error:{code:mutation?'unknown_completion':'protocol',
+      message:'neutral failed completion cannot carry applied verdict'}};
+    const code=completion.code || httpRefusalCode(resp.status);
+    if(mutation && (uncertain || (failed && (result.settledOutcome===2 || !code)) ||
+        (kind==='end' && result.settledOutcome===2)))return {error:{code:'unknown_completion',
+      message:'neutral evaluator verdict indeterminate'}};
+    const refused=!uncertain && verdict==='not_applied' && (completion.tag==='ok' || result.settledOutcome!==2);
+    return {rule,kind:completion.tag,code:code||'unavailable',refused};
+  }
+"#;
+
+pub(super) const MOUNT_STREAM_START: &str = r#"
   function evaluateNeutralStreamStart(route, resp) {
     const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
     const status = Number(resp && resp.status);
@@ -2926,6 +2683,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
     return { matched: true, rule: rules[firstIdx], hasHashRules };
   }
 
+"#;
+
+pub(super) const IMMEDIATE_CONFIRM: &str = r#"
   function matchesNeutralCompletion(rule, kind, payloadOrCode) {
     if (typeof kind !== 'string') return false;
     if (!rule || !rule.completion || typeof rule.completion !== 'object' || Array.isArray(rule.completion)) return false;
@@ -2948,6 +2708,12 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"  function neutralMismatch
     return false;
   }
 
+  function confirmResponse(ef,receipt,kind,payload){
+    return !!receipt && matchesNeutralCompletion(receipt.rule,kind,payload);
+  }
+"#;
+
+pub(super) const MOUNT_RESPONSE_FORMATS: &str = r#"
   function isValidJsonText(text) {
     try {
       JSON.parse(text);
@@ -4030,98 +3796,42 @@ pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS 
             return;
           }
         }
-        const evalRes = await evaluateNeutralResponse(route, resp, rawU8);
+        const receipt=await decideResponse(ef,route,resp,rawU8);
+        if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
+        if(!acceptResponse(ef,route,receipt,'ok',`HTTP ${resp.status}`))return;
+        refused=receipt.refused;
+        let text;
+        try {
+          text = decFatal.decode(rawU8);
+        } catch {
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response body is not valid UTF-8');
+          return;
+        }
+        if (!isValidJsonText(text) || !confirmResponse(ef,receipt,'ok',text)) {
+          cancelBrokerEffect(ef.id);
+          deliverError(
+            ef.id,
+            isMutation && !refused ? 'unknown_completion' : 'protocol',
+            'neutral response completion violates approved evaluator rule',
+          );
+          return;
+        }
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           return;
         }
-        if (!evalRes.matched) {
-          cancelBrokerEffect(ef.id);
-          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
+        const retObs = brokerReturn(opened, [{ tag: 0 }]);
+        liveBrokerCalls.delete(ef.id);
+        if (retObs.obs.t !== 5) {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
           return;
         }
-        const rule = evalRes.rule;
-        const evalVerdict = evalRes.verdict || rule.verdict;
-        const evalIndeterminate = evalRes.evalTag === 1
-          || evalRes.verdict === 'indeterminate'
-          || rule.verdict === 'indeterminate';
-        if (isMutation && evalIndeterminate) {
-          cancelBrokerEffect(ef.id);
-          deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
-          return;
-        }
-        refused = !evalIndeterminate && evalVerdict === 'not_applied';
-        if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-        if (rule.completion && rule.completion.tag === 'failed') {
-          cancelBrokerEffect(ef.id);
-          if (evalVerdict === 'applied') {
-            deliverError(
-              ef.id,
-              isMutation ? 'unknown_completion' : 'protocol',
-              `neutral failed completion cannot carry applied verdict`,
-            );
-            return;
-          }
-          if (isMutation && (evalIndeterminate || evalVerdict !== 'not_applied')) {
-            deliverError(
-              ef.id,
-              'unknown_completion',
-              `neutral failed completion requires not_applied verdict (got ${evalVerdict})`,
-            );
-            return;
-          }
-          const refusalCode = (typeof rule.completion.code === 'string' && rule.completion.code) || httpRefusalCode(resp.status);
-          refused = Boolean(refusalCode) && evalRes.settledOutcome !== 2;
-          if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-          deliverError(
-            ef.id,
-            (isMutation && (evalRes.settledOutcome === 2 || !refusalCode))
-              ? 'unknown_completion'
-              : (refusalCode || 'unavailable'),
-            `HTTP ${resp.status}`,
-          );
-          return;
-        }
-        if (rule.completion && rule.completion.tag === 'ok') {
-          let text;
-          try {
-            text = decFatal.decode(rawU8);
-          } catch {
-            cancelBrokerEffect(ef.id);
-            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response body is not valid UTF-8');
-            return;
-          }
-          if (!matchesNeutralCompletion(rule, 'ok', text) || !isValidJsonText(text)) {
-            cancelBrokerEffect(ef.id);
-            deliverError(
-              ef.id,
-              isMutation && !refused ? 'unknown_completion' : 'protocol',
-              'neutral response completion violates approved evaluator rule',
-            );
-            return;
-          }
-          if (!isEffectLive(ef.id, ctrl)) {
-            cancelBrokerEffect(ef.id);
-            return;
-          }
-          const retObs = brokerReturn(opened, [{ tag: 0 }]);
-          liveBrokerCalls.delete(ef.id);
-          if (retObs.obs.t !== 5) {
-            stats.blockedAttacks += 1;
-            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
-            return;
-          }
-          stats.directBrokerCalls += 1;
-          deliverJson(ef.id, text);
-          return;
-        }
-        cancelBrokerEffect(ef.id);
-        deliverError(
-          ef.id,
-          isMutation && !refused ? 'unknown_completion' : 'protocol',
-          `unsupported neutral completion tag ${rule.completion ? rule.completion.tag : 'none'}`,
-        );
+        stats.directBrokerCalls += 1;
+        deliverJson(ef.id, text);
         return;
+
       }
 
       let hdrBudget;
@@ -4145,62 +3855,13 @@ pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS 
             cancelBrokerEffect(ef.id);
             return;
           }
-          const evalRes = await evaluateNeutralResponse(route, resp, errRead.bytes);
-          if (!isEffectLive(ef.id, ctrl)) {
-            cancelBrokerEffect(ef.id);
-            return;
-          }
+          const receipt=await decideResponse(ef,route,resp,errRead.bytes);
+          if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
           cancelBrokerEffect(ef.id);
-          if (!evalRes.matched) {
-            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
-            return;
-          }
-          const rule = evalRes.rule;
-          const evalVerdict = evalRes.verdict || rule.verdict;
-          const evalIndeterminate = evalRes.evalTag === 1
-            || evalRes.verdict === 'indeterminate'
-            || rule.verdict === 'indeterminate';
-          if (isMutation && evalIndeterminate) {
-            deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
-            return;
-          }
-          if (rule.completion && rule.completion.tag === 'failed') {
-            if (evalVerdict === 'applied') {
-              deliverError(
-                ef.id,
-                isMutation ? 'unknown_completion' : 'protocol',
-                `neutral failed completion cannot carry applied verdict`,
-              );
-              return;
-            }
-            if (isMutation && (evalIndeterminate || evalVerdict !== 'not_applied')) {
-              deliverError(
-                ef.id,
-                'unknown_completion',
-                `neutral failed completion requires not_applied verdict (got ${evalVerdict})`,
-              );
-              return;
-            }
-            const refusalCode = (typeof rule.completion.code === 'string' && rule.completion.code) || httpRefusalCode(resp.status);
-            if (!evalIndeterminate && evalVerdict === 'not_applied' && refusalCode && evalRes.settledOutcome !== 2) refused = true;
-            if(refused && Object.hasOwn(ef,'refused'))ef.refused(1);
-            deliverError(
-              ef.id,
-              (isMutation && (evalRes.settledOutcome === 2 || !refusalCode))
-                ? 'unknown_completion'
-                : (refusalCode || 'unavailable'),
-              `HTTP ${resp.status}`,
-            );
-            return;
-          }
-          deliverError(
-            ef.id,
-            isMutation ? 'unknown_completion' : 'protocol',
-            `unsupported neutral stream error completion tag ${rule.completion ? rule.completion.tag : 'none'}`,
-          );
+          reportResponseFailure(ef,route,receipt,`HTTP ${resp.status}`);
           return;
         }
-        const streamStart = evaluateNeutralStreamStart(route, resp);
+        const streamStart = evaluateNeutralStreamStart(route, resp, ef);
         if (!streamStart.matched) {
           try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
           cancelBrokerEffect(ef.id);
@@ -4237,26 +3898,9 @@ pub(super) const MOUNT_RESPONSE: &str = r#"  const DEFAULT_MAX_RESPONSE_HEADERS 
           const allStreamBytes = rawStreamChunks
             ? concatByteChunks(rawStreamChunks, streamBytes)
             : new Uint8Array(0);
-          const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');
-          if (!isEffectLive(ef.id, ctrl)) {
-            cancelBrokerEffect(ef.id);
-            return;
-          }
-          const eofIndeterminate = eofEval.matched && (
-            eofEval.evalTag === 1
-            || eofEval.verdict === 'indeterminate'
-            || eofEval.rule.verdict === 'indeterminate'
-            || (isMutation && eofEval.settledOutcome === 2)
-          );
-          if (!eofEval.matched || (isMutation && eofIndeterminate)) {
-            cancelBrokerEffect(ef.id);
-            deliverError(
-              ef.id,
-              isMutation ? 'unknown_completion' : 'protocol',
-              eofEval.matched ? 'neutral stream evaluator verdict indeterminate' : eofEval.reason,
-            );
-            return;
-          }
+          const receipt=await decideResponse(ef,route,resp,allStreamBytes,'end');
+          if(!isEffectLive(ef.id,ctrl)){cancelBrokerEffect(ef.id);return;}
+          if(!acceptResponse(ef,route,receipt,'end'))return;
         }
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);

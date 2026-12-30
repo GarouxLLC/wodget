@@ -117,7 +117,6 @@ pub(crate) struct Channel {
     issued: Option<DeliveryKey>,
     delivery_serial: u64,
     drain: Option<Drain>,
-    evaluators: crate::host_table::Table<u32, crate::unified::RuleTable>,
     session: Option<HostSession>,
     disposed: bool,
     fixture: bool,
@@ -130,7 +129,6 @@ impl Channel {
             drain: None,
             issued: None,
             delivery_serial: 0,
-            evaluators: crate::host_table::Table::new(),
             disposed: false,
             fixture: false,
         }
@@ -250,7 +248,7 @@ impl Channel {
             let mut session = HostSession::bind(epoch, slots)?;
             session.strict = flags & STRICT != 0;
             if let Some(routes) = routes {
-                session.register_routes(routes)?;
+                session.register_routes(routes, evaluators)?;
             }
             if ops.is_some_and(|ops| !session.register_hosts(ops)) {
                 return Err(ERR_PROTOCOL);
@@ -267,7 +265,6 @@ impl Channel {
                 return Err(ERR_PROTOCOL);
             }
             session.relay_enabled = drain.is_some();
-            self.evaluators = evaluators;
             self.drain = drain;
             self.session = Some(session);
             return Ok(BOUND);
@@ -433,12 +430,6 @@ impl Channel {
                 }
                 Ok(WORK)
             }
-            OBSERVE if r.0.first() == Some(&HOST_EVALUATE) && !session.pending() => {
-                r.byte()?;
-                let table = self.evaluators.get(&r.u32()?).ok_or(ERR_PROTOCOL)?;
-                table.evaluate(r.0, out)?;
-                Ok(WORK)
-            }
             OBSERVE if !self.fixture => {
                 Self::observe(session, r, out, &mut self.issued, &mut self.delivery_serial)
             }
@@ -461,7 +452,6 @@ impl Channel {
                     self.issued = None;
                     self.session = None;
                     self.drain = None;
-                    self.evaluators.clear();
                     self.disposed = true;
                     out.push(0);
                 }
@@ -636,6 +626,23 @@ impl Channel {
                         }
                     }
                     None => return Ok(STALE),
+                }
+            }
+            event @ (HOST_EVALUATE | HOST_MATCH | HOST_STREAM_START) => {
+                use crate::host_transport::response::Observation;
+                let id = r.u32()?;
+                let seq = r.u64()?;
+                let attempt = r.u32()?;
+                let observation = if event == HOST_STREAM_START {
+                    Observation::StreamStart(r.0)
+                } else if event == HOST_EVALUATE {
+                    Observation::Response(r.0)
+                } else {
+                    let tag = r.byte()?;
+                    Observation::Completion(tag, r.payload()?)
+                };
+                if !session.response(id, seq, attempt, observation, out)? {
+                    return Ok(STALE);
                 }
             }
             HOST_BODY => {

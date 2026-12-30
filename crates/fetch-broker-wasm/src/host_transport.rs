@@ -1,11 +1,13 @@
 //! Per-effect transport state. Checked grant, Open, Issue, Deliver, Return
 //! and Cancel remain mandatory. This state tracks the host observations
 //! that may follow those admissions and never receives credential values.
+pub(crate) mod response;
 use crate::host_table::Rows;
 use crate::{
     dom_broker::{MAX_WFRM_STR_BYTES, RawDecoder},
     host_wire::ERR_PROTOCOL,
 };
+use response::Receipt;
 use wodget_dom_vocab::host::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub(crate) struct Transport {
     pub route: Route,
     pub attempts: u32,
     unresolved: u32,
+    pub(super) receipt: Receipt,
 }
 
 impl Transport {
@@ -62,6 +65,7 @@ impl Transport {
             route,
             attempts: 0,
             unresolved: 0,
+            receipt: Receipt::Plain,
         }
     }
 
@@ -73,6 +77,9 @@ impl Transport {
             || self.attempts == u32::MAX
         {
             return false;
+        }
+        if self.receipt != Receipt::Plain {
+            self.receipt = Receipt::Waiting;
         }
         self.attempts += 1;
         self.unresolved += 1;
@@ -111,7 +118,7 @@ impl Attempts {
         self.0.insert((handle, t.attempts))
     }
     pub fn refuse(&mut self, handle: u32, t: &mut Transport, attempt: u32) -> bool {
-        self.0.remove(&(handle, attempt)) && t.refused()
+        t.receipt == Receipt::Plain && self.0.remove(&(handle, attempt)) && t.refused()
     }
     pub fn release(&mut self, handle: u32) {
         while let Some(&key) = self.0.range((handle, 0)..=(handle, u32::MAX)).next() {

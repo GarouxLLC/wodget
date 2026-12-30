@@ -1,7 +1,10 @@
 //! Effect identities for one WHST session. Never expose actor-local IDs to
 //! asynchronous resources. Publish a delta only with its owning DOM frame.
 use crate::host_session::Binding;
-use crate::host_transport::{Route, Transport};
+use crate::host_transport::{
+    Route, Transport,
+    response::{Observation, Receipt, Tables},
+};
 use crate::wire::ERR_LIMIT_EXCEEDED;
 use std::collections::BTreeMap;
 
@@ -61,6 +64,7 @@ pub(crate) enum Command {
 pub(crate) struct Effects {
     operations: crate::host_table::Table<String, Kind>,
     attempts: crate::host_transport::Attempts,
+    tables: Tables,
     issued: u32,
     live: Rows<u32, Target>,
     handles: BTreeMap<Key, u32>,
@@ -76,17 +80,42 @@ pub(crate) struct Delta {
 }
 
 impl Effects {
-    pub fn routes(&mut self, bytes: &[u8]) -> Result<(), i32> {
+    pub fn routes(&mut self, bytes: &[u8], tables: Tables) -> Result<(), i32> {
         for (name, route) in crate::host_transport::read_routes(bytes)? {
-            if self
-                .operations
-                .insert(name, Kind::Network(Transport::new(route)))
-                .is_some()
-            {
+            let mut net = Transport::new(route);
+            if let Some(table) = tables.get(&route.slot) {
+                if crate::unified::op_kind_tag(table.kind) != route.kind {
+                    return Err(crate::host_wire::ERR_PROTOCOL);
+                }
+                net.receipt = Receipt::Waiting;
+            }
+            if self.operations.insert(name, Kind::Network(net)).is_some() {
                 return Err(crate::host_wire::ERR_PROTOCOL);
             }
         }
+        self.tables = tables;
         Ok(())
+    }
+    pub fn response(
+        &mut self,
+        id: u32,
+        attempt: u32,
+        observation: Observation<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), i32> {
+        let Some(Target {
+            kind: Kind::Network(net),
+            ..
+        }) = self.live.get_mut(&id)
+        else {
+            return Err(crate::host_wire::ERR_PROTOCOL);
+        };
+        let table = self
+            .tables
+            .get(&net.route.slot)
+            .ok_or(crate::host_wire::ERR_PROTOCOL)?;
+        self.attempts
+            .respond(id, net, attempt, table, observation, out)
     }
     pub fn register(&mut self, ops: &BTreeMap<usize, (u8, String)>) -> bool {
         for (class, name) in ops.values() {
@@ -240,7 +269,11 @@ impl Effects {
         else {
             return false;
         };
-        if net.route.driver != 0 || !net.allows_delivery() || phase > 1 {
+        if net.route.driver != 0
+            || !net.allows_delivery()
+            || (net.streaming() && !matches!(net.receipt, Receipt::Plain | Receipt::Streaming))
+            || phase > 1
+        {
             return false;
         }
         self.readers.observe(id, net.route, phase, data, out);
@@ -267,7 +300,7 @@ impl Effects {
                 ok.then_some(*entry)
             }
             (Kind::Network(_), HOST_LIVE) => Some(target),
-            (Kind::Network(net), HOST_VALUE) if net.allows_delivery() => {
+            (Kind::Network(net), HOST_VALUE) if net.allows_delivery() && net.permits_value() => {
                 if net.streaming() {
                     (net.route.driver != 0 || self.readers.grant(handle, false)).then_some(target)
                 } else {
@@ -277,6 +310,7 @@ impl Effects {
             (Kind::Network(net), HOST_COMPLETE)
                 if net.streaming()
                     && net.allows_delivery()
+                    && matches!(net.receipt, Receipt::Plain | Receipt::End)
                     && (net.route.driver != 0 || self.readers.grant(handle, true)) =>
             {
                 self.consume(handle)

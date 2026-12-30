@@ -4149,9 +4149,10 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_STAGING_EXCEEDED"));
     assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
-    assert!(shell_code.contains(
-        "deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason)"
-    ));
+    assert!(
+        shell_code.contains("code:mutation?'unknown_completion':'protocol',message:result.reason")
+    );
+    assert!(shell_code.contains("deliverError(ef.id,receipt.error.code,receipt.error.message)"));
 }
 
 #[test]
@@ -5241,16 +5242,16 @@ app "Pass4 Item5 Neutral Stream Hash And Typed Completion" {
         .find("const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);")
         .expect("cap_on_response call");
     let eval_ok_pos = shell[cap_on_resp_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'ok', outText)")
+        .find("decideResponse(ef,route,resp,rawBuf,'ok',outText)")
         .expect("evaluateNeutralResponse for ok after cap_on_response");
     let eval_failed_pos = shell[cap_on_resp_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode)")
+        .find("decideResponse(ef,route,resp,rawBuf,'failed',capCode)")
         .expect("evaluateNeutralResponse for failed after cap_on_response");
     assert!(eval_ok_pos > 0 && eval_failed_pos > eval_ok_pos);
 
     // Stream EOF evaluation MUST evaluate `body_sha256` + `'end'` BEFORE brokerReturn + completeStream!
     let eof_eval_pos = shell
-        .find("const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');")
+        .find("const receipt=await decideResponse(ef,route,resp,allStreamBytes,'end');")
         .expect("stream EOF evaluateNeutralResponse");
     let complete_pos = shell[eof_eval_pos..]
         .find("completeStream(ef.id);")
@@ -5507,7 +5508,7 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
         .find("const decoded = decodeStrictCapFailure(onErrResp.out);")
         .expect("stream err decodeStrictCapFailure");
     let err_eval_pos = shell[err_decode_pos..]
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .expect("stream err evaluateNeutralResponse after strict decode");
     assert!(
         shell[err_decode_pos..err_decode_pos + err_eval_pos]
@@ -5518,7 +5519,7 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
         .find("const decoded = decodeStrictCapFailure(onResp.out);")
         .expect("buffered decodeStrictCapFailure");
     let buf_eval_pos = shell[buf_decode_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode)")
+        .find("decideResponse(ef,route,resp,rawBuf,'failed',capCode)")
         .expect("buffered evaluateNeutralResponse after strict decode");
     assert!(
         shell[buf_decode_pos..buf_decode_pos + buf_eval_pos]
@@ -5556,7 +5557,7 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
         .find("if (typeof capEx.cap_on_response !== 'function')")
         .unwrap();
     let eval_pos = stream_err_block
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .unwrap();
     assert!(
         missing_guard_pos < eval_pos,
@@ -5566,13 +5567,11 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
     // 2. Trusted-host JS exception path MUST require explicit non-null errCode matching
     //    the approved neutral completion rule (never accept errCode === null as refused).
     assert!(
-        !shell.contains("errCode === null || matchesNeutralCompletion("),
+        !shell.contains("errCode===null || confirmResponse("),
         "trusted-host JS catch block must never treat codeless exceptions as refused"
     );
     assert!(
-        shell.contains(
-            "errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)"
-        ),
+        shell.contains("errCode!==null && confirmResponse(ef,lastNeutralEval,'failed',errCode)"),
         "trusted-host JS catch block must require explicit non-null matching errCode"
     );
 }
@@ -5615,7 +5614,7 @@ fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
         .find("callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf)")
         .expect("cap_on_response after readBoundedStreamBytes");
     let eval_pos = stream_err_block
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .expect("evaluateNeutralResponse after cap_on_response");
     assert!(bounded_pos < cap_resp_pos && cap_resp_pos < eval_pos);
 
@@ -7260,8 +7259,7 @@ app "Pass8 Stream Transport Separation" {
         "single-result streaming transport must NEVER call brokerDeliver mid-stream"
     );
     assert!(
-        single_branch
-            .contains("evaluateNeutralResponse(route, resp, fullBytes, 'ok', singlePayload)"),
+        single_branch.contains("decideResponse(ef,route,resp,fullBytes,'ok',singlePayload)"),
         "cap_on_chunk-only single-result streaming transport must validate 'ok' receipt after EOF"
     );
 
@@ -16742,20 +16740,14 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("async function runWasmCapability(")
         .expect("end of runDirectBrokerFetch");
     let direct = &shell[direct_start..direct_start + direct_end];
-    assert!(
-        direct.contains("evalRes.evalTag === 1")
-            && direct.contains("if (isMutation && evalIndeterminate)"),
-        "direct fetch must restrict unconditional indeterminate abort to mutations and honor broker evalTag === 1"
-    );
-    assert!(
-        direct.contains("if (evalVerdict === 'applied')"),
-        "direct fetch must still reject applied + failed as protocol"
-    );
-    assert!(
-        !direct.contains("if (rule.verdict === 'indeterminate') {")
-            && !direct.contains("if (evalIndeterminate) {"),
-        "direct fetch must not unconditionally reject query indeterminate verdicts"
-    );
+    // The seven-byte compatibility result has one decision point for
+    // every driver. The staged path receives a broker action directly.
+    assert!(shell.contains("const uncertain=result.evalTag===1 || verdict==='indeterminate'"));
+    assert!(shell.contains("if(mutation && (uncertain ||"));
+    assert!(shell.contains("if(failed && verdict==='applied')"));
+    assert!(direct.contains("confirmResponse(ef,receipt,'ok',text)"));
+    assert!(direct.contains("reportResponseFailure(ef,route,receipt,"));
+    assert!(!direct.contains("rule.verdict"));
 
     // 2. Confined WASM capability: indeterminate on ok completion rejects only mutations,
     //    and indeterminate on failed completion delivers rule.completion.code for queries.
@@ -16766,15 +16758,10 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("function brokerCheckData(")
         .expect("end of runWasmCapability");
     let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
-    assert!(
-        wasm_body.contains("evalRes.evalTag === 1")
-            && wasm_body.contains("if (isMutation && evalIndeterminate)"),
-        "WASM capability must preserve query indeterminate ok completions while keeping mutation unknown_completion"
-    );
-    assert!(
-        wasm_body.contains("matchedNeutralRule.completion.code || capCode"),
-        "WASM capability must deliver rule.completion.code for query indeterminate failures"
-    );
+    assert!(wasm_body.contains("acceptResponse(ef,route,receipt,'ok')"));
+    assert!(wasm_body.contains("reportResponseFailure(ef,route,receipt,capMessage)"));
+    assert!(shell.contains("const code=completion.code || httpRefusalCode(resp.status)"));
+    assert!(!wasm_body.contains("rule.verdict"));
 
     // 3. Trusted-host JS capability: supports ctx.fetch, { tag: 'ok', value } / { tag: 'failed', code }
     //    envelopes and raw values, preserving query indeterminate & not_applied typed ok variants.
@@ -16793,11 +16780,9 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         js_body.contains("function unwrapJsProviderCompletion("),
         "trusted-host JS must unwrap provider-neutral ok/failed completion envelopes"
     );
-    assert!(
-        js_body.contains("lastNeutralEval.evalTag === 1")
-            && js_body.contains("if (isMutation && evalIndeterminate)"),
-        "trusted-host JS must allow query indeterminate ok variants while rejecting mutations as unknown_completion"
-    );
+    assert!(js_body.contains("confirmResponse(ef,lastNeutralEval,'ok',completion.value)"));
+    assert!(js_body.contains("confirmResponse(ef,lastNeutralEval,'failed',completion.code)"));
+    assert!(!js_body.contains("rule.verdict"));
 }
 
 #[test]
@@ -17397,7 +17382,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "mediatedFetch must NOT eagerly call decFatal.decode(rawU8) before evaluateNeutralResponse"
     );
     let eval_pos = mf_body
-        .find("lastNeutralEval = await evaluateNeutralResponse(route, resp, rawU8);")
+        .find("lastNeutralEval = await decideResponse(ef,route,resp,rawU8,null,null,attempt);")
         .expect("evaluateNeutralResponse on rawU8");
     let lazy_dec_pos = mf_body
         .find("decodedText = decodeUtf8Strict(rawU8);")
@@ -17407,7 +17392,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "evaluateNeutralResponse must run on rawU8 before lazy UTF-8 decoding"
     );
     assert!(
-        mf_body.contains("if (!evalIndeterminate && evalVerdict === 'not_applied')"),
+        mf_body.contains("refused=lastNeutralEval.refused && !hadPriorNonRefusedDispatch"),
         "mediatedFetch must mark refused on matched neutral not_applied verdict"
     );
     assert!(
@@ -17873,34 +17858,49 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         !shell.contains("rule.completion.code || httpRefusalCode(resp.status) || 'unavailable'"),
         "dom-shell.mjs must never settle codeless mutation failures directly to 'unavailable'"
     );
-    assert!(
-        shell.matches(".evalTag === 1").count() >= 11,
-        "all downstream neutral evaluation consumers (WASM cap, JS cap, direct broker, stream EOF) must check evalTag === 1"
-    );
-    assert!(
-        shell.contains("eofEval.settledOutcome === 2"),
-        "stream EOF neutral evaluation must honor broker settledOutcome === 2 for mutations"
-    );
-    let direct_start = shell
-        .find("async function runDirectBrokerFetch(")
-        .expect("runDirectBrokerFetch");
-    let direct_section = &shell[direct_start..];
-    assert_eq!(
-        direct_section
-            .matches("(isMutation && (evalRes.settledOutcome === 2 || !refusalCode))")
-            .count(),
-        2,
-        "both non-stream and stream non-2xx direct broker fetch paths must settle mutations to unknown_completion when settledOutcome === 2 or !refusalCode"
-    );
-    assert!(
-        shell.contains("evalRes.settledOutcome === 2 || !compPayload")
-            && shell.contains("evalRes.settledOutcome === 2 || !capCode")
-            && shell
-                .matches("lastNeutralEval.settledOutcome === 2 || !refusalCode")
-                .count()
-                >= 2,
-        "WASM and JS capability mutation failure paths (including JS thrown-error path) must honor verified settledOutcome === 2"
-    );
+    // The immediate interpreter has one settlement policy. The staged
+    // drivers must never reinterpret its verdict or synthesize a refusal.
+    assert!(shell.contains("uncertain=result.evalTag===1"));
+    assert!(shell.contains("failed && (result.settledOutcome===2 || !code)"));
+    assert!(shell.contains("kind==='end' && result.settledOutcome===2"));
+    assert!(shell.contains(
+        "verdict==='not_applied' && (completion.tag==='ok' || result.settledOutcome!==2)"
+    ));
+    let staged = wodget::backends::wasm::dom_shell::emit_staged_csr(
+        wodget::backends::wasm::dom_shell::DomShellFeatures::from_bitmask(0x17e0),
+    )
+    .unwrap();
+    assert!(staged.contains("responseStep(ef,HOST_EVALUATE,attempt,"));
+    assert!(staged.contains("responseStep(ef,HOST_MATCH,receipt.attempt,"));
+    for duplicate in [
+        ".settledOutcome",
+        ".evalTag",
+        "matchesNeutralCompletion(",
+        "evaluateNeutralResponseViaBroker(",
+    ] {
+        assert!(
+            !staged.contains(duplicate),
+            "duplicate browser policy {duplicate}"
+        );
+    }
+    for code in [&staged, &shell] {
+        for path in [
+            "rawU8)",
+            "errRead.bytes)",
+            "allStreamBytes,'end')",
+            "errBuf,compKind,compPayload)",
+            "rawBuf,'failed',capCode)",
+            "rawBuf,'ok',outText)",
+            "fullBytes,'failed',capCode)",
+            "fullBytes,'ok',singlePayload)",
+            "rawU8,null,null,attempt)",
+        ] {
+            assert!(
+                code.contains(&format!("decideResponse(ef,route,resp,{path}")),
+                "missing settlement for {path}"
+            );
+        }
+    }
 
     // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
     // Rust Option<String>::is_some()), never ignored via truthiness checks (and stream-start

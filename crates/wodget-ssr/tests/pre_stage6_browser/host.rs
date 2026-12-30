@@ -285,7 +285,23 @@ fn cdp_staged_transport() {
       const plan={version:1,ops:[{op_id:0,kind:'http',origin_id:1,method:'POST',
         credentials:0,path_template:'/api/load',fixed_headers:[['content-type','application/json']],
         body_mode:'json_arg',max_body_bytes:65536,max_response_bytes:262144,response_unwrap:'data'}]};
-      for(const mode of ['ok','lost','refused','disposed','cap','cap-lost']){
+      for(const mode of ['ok','lost','refused','disposed','cap','cap-lost',
+          'neutral-ok','neutral-refused','neutral-unknown','neutral-mismatch',
+          'cap-neutral-ok','cap-neutral-refused','cap-neutral-mismatch']){
+        // Synthetic host metadata exercises WHST independently of policy lowering.
+        const config=await (await fetch('/manifest.json')).json();
+        if(mode.includes('neutral')){
+          for(const route of config.routes){
+            route.transport='neutral';
+            route.neutral_responses=[
+              {status:200,verdict:'applied',completion:{tag:'ok'}},
+              {status:403,verdict:'not_applied',completion:{tag:'failed',code:'denied'}},
+              {status:502,verdict:'indeterminate',completion:{tag:'failed',code:'unavailable'}}
+            ];
+            if(route.kind==='mutation' && mode.endsWith('mismatch'))
+              route.neutral_responses[0].completion.variant='saved';
+          }
+        }
         const injected=mode.startsWith('cap');
         const capabilities=injected?{
           p_load:{kind:'wasm',bytes,plan,expectedDigest,opId:0},
@@ -293,6 +309,7 @@ fn cdp_staged_transport() {
             return {async invoke(arg){
               const res=await ctx.transport.fetch('/api/save',{method:'POST',
                 headers:{'content-type':'application/json'},body:JSON.stringify(arg)});
+              if(!res.ok)return {tag:'failed',code:'denied'};
               return res.json();
             }};
           }}
@@ -307,10 +324,11 @@ fn cdp_staged_transport() {
             return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
           }
           if(mode.endsWith('lost'))throw Error('synthetic transport error');
-          if(mode==='refused')return new Response(null,{status:403});
+          if(mode.endsWith('refused'))return new Response(null,{status:403});
+          if(mode.endsWith('unknown'))return new Response(null,{status:502});
           return Response.json({ok:true});
         };
-        const app=await mount(root,{config:'/manifest.json',transport:{fetch:fetcher},capabilities});
+        const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher},capabilities});
         if(mode==='disposed'){
           for(let i=0;i<60 && !release;i++)await pause();
           app.unmount();
@@ -331,21 +349,37 @@ fn cdp_staged_transport() {
       return summaries;
     })()"#).unwrap();
     println!("synthetic transport {outcome}");
-    for i in 0..6 {
-        let v = &outcome[i];
+    assert_eq!(outcome.as_array().unwrap().len(), 13);
+    for v in outcome.as_array().unwrap() {
+        let mode = v["mode"].as_str().unwrap();
         assert_eq!(v["active"], 0);
         assert_eq!(v["terminal"], 0);
         assert_eq!(v["faults"], 0);
-        if i == 3 {
+        assert_eq!(
+            v["dispatches"],
+            if mode == "disposed" { 1 } else { 2 },
+            "{v}"
+        );
+        assert!(v["error"].is_null(), "{v}");
+        if mode == "disposed" {
             assert_eq!(v["calls"], json!(["/api/load"]));
         } else {
             assert_eq!(v["calls"], json!(["/api/load", "/api/save"]));
-            assert_eq!(v["clicks"], if i == 0 || i == 4 { "1" } else { "0" });
+            let success = mode == "cap" || mode.ends_with("ok");
+            assert_eq!(v["clicks"], if success { "1" } else { "0" }, "{v}");
+            let uncertain = ["lost", "unknown", "mismatch"]
+                .iter()
+                .any(|tail| mode.ends_with(tail));
+            assert_eq!(
+                v.to_string().contains("unknown_completion"),
+                uncertain,
+                "{v}"
+            );
+            if mode.ends_with("neutral-refused") {
+                assert!(v.to_string().contains("denied"), "{v}");
+            }
         }
     }
-    assert!(outcome[1].to_string().contains("unknown_completion"));
-    assert!(outcome[5].to_string().contains("unknown_completion"));
-    assert!(!outcome[2].to_string().contains("unknown_completion"));
 }
 
 #[test]
@@ -391,7 +425,14 @@ fn cdp_staged_transport_stream() {
       const {mount}=await import('/dom-shell.mjs'),root=document.querySelector('main');
       const pause=()=>new Promise(r=>setTimeout(r,10));
       const summaries=[];
-      for(const mode of ['split','bad','cancel']){
+      for(const mode of ['split','bad','cancel','neutral','rejected']){
+        const config=await (await fetch('/manifest.json')).json();
+        if(mode==='neutral'||mode==='rejected'){
+          const route=config.routes[config.op_to_slot.respond];
+          route.transport='neutral';
+          route.neutral_responses=[{status:200,headers:{'x-test':'local'},
+            verdict:'applied',completion:{tag:'end'}}];
+        }
         let calls=0,reader;
         const fetcher=async(url,options)=>{
           if(!new URL(url,location.href).pathname.endsWith('/chat'))return fetch(url,options);
@@ -402,10 +443,10 @@ fn cdp_staged_transport_stream() {
             c.enqueue(data.slice(0,11));
             if(mode==='bad'){c.close();return;}
             c.enqueue(data.slice(11));
-            if(mode==='split')c.close();
-          }}));
+            if(mode!=='cancel')c.close();
+          }}),{headers:{'X-Test':mode==='rejected'?'wrong':'local'}});
         };
-        const app=await mount(root,{config:'/manifest.json',transport:{fetch:fetcher}});
+        const app=await mount(root,{config,assetBase:location.origin+'/',transport:{fetch:fetcher}});
         for(let i=0;i<100 && (!calls || (mode==='cancel'?app.getStats().streamItems<1:app.getStats().activeEffectMappings));i++)await pause();
         if(mode==='cancel'){
           root.querySelector('button').click();
@@ -420,15 +461,18 @@ fn cdp_staged_transport_stream() {
       return summaries;
     })()"#).unwrap();
     println!("stream {outcome}");
-    for i in 0..3 {
+    for i in 0..5 {
         let v = &outcome[i];
         assert_eq!(v["calls"], 1);
-        assert_eq!(v["items"], [2, 0, 1][i]);
+        assert_eq!(v["items"], [2, 0, 1, 2, 0][i]);
         assert_eq!(v["active"], 0);
         assert_eq!(v["terminal"], 0);
         assert_eq!(v["faults"], 0);
     }
     assert_eq!(outcome[0]["received"], true);
+    assert_eq!(outcome[3]["received"], true);
+    assert_eq!(outcome[3]["errors"], json!([]));
+    assert_eq!(outcome[4]["errors"][0]["code"], "protocol");
     assert_eq!(outcome[1]["errors"][0]["code"], "protocol");
 }
 

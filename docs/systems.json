@@ -65,6 +65,7 @@
         "crates/fetch-broker-wasm/src/host_effects.rs",
         "crates/fetch-broker-wasm/src/host_relay.rs",
         "crates/fetch-broker-wasm/src/host_transport.rs",
+        "crates/fetch-broker-wasm/src/host_transport/response.rs",
         "src/backends/wasm/dom_shell/caps.rs",
         "crates/fetch-broker-wasm/src/host_wire.rs",
         "crates/fetch-broker-wasm/src/dom_broker.rs",
