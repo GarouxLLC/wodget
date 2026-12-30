@@ -1637,6 +1637,7 @@ fn validate_effect_intent(
             if let Some(intents) = live {
                 intents.intents.push(Intent::Host {
                     local,
+                    op_kind,
                     op: op.to_owned(),
                     body: body.to_owned(),
                 });

@@ -1,6 +1,7 @@
 //! Effect identities for one WHST session. Never expose actor-local IDs to
 //! asynchronous resources. Publish a delta only with its owning DOM frame.
 use crate::host_session::Binding;
+use crate::host_transport::{Route, Transport};
 use crate::wire::ERR_LIMIT_EXCEEDED;
 use std::collections::BTreeMap;
 
@@ -15,6 +16,7 @@ pub(crate) struct Target {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    Network(Transport),
     Timer,
     Once,
     Watch,
@@ -24,6 +26,7 @@ pub(crate) enum Kind {
 pub(crate) enum Intent {
     Host {
         local: u32,
+        op_kind: u8,
         op: String,
         body: String,
     },
@@ -37,6 +40,7 @@ pub(crate) enum Intent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Host {
+        route: Option<Route>,
         handle: u32,
         op: String,
         body: String,
@@ -51,9 +55,11 @@ pub(crate) enum Command {
 #[derive(Default)]
 pub(crate) struct Effects {
     operations: BTreeMap<String, Kind>,
+    attempts: crate::host_transport::Attempts,
     issued: u32,
     live: BTreeMap<u32, Target>,
     handles: BTreeMap<Key, u32>,
+    readers: crate::host_transport::Readers,
 }
 
 #[derive(Default)]
@@ -65,6 +71,18 @@ pub(crate) struct Delta {
 }
 
 impl Effects {
+    pub fn routes(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        for (name, route) in crate::host_transport::read_routes(bytes)? {
+            if self
+                .operations
+                .insert(name, Kind::Network(Transport::new(route)))
+                .is_some()
+            {
+                return Err(crate::host_wire::ERR_PROTOCOL);
+            }
+        }
+        Ok(())
+    }
     pub fn register(&mut self, ops: &BTreeMap<usize, (u8, String)>) -> bool {
         for (class, name) in ops.values() {
             let kind = if *class == crate::unified::HOST_OP_REPLAY_HISTORY {
@@ -114,7 +132,9 @@ impl Effects {
                 let handle = delta.issued;
                 *active = Some(handle);
                 let (kind, cmd) = match intent {
-                    Intent::Host { op, body, .. } => {
+                    Intent::Host {
+                        op, body, op_kind, ..
+                    } => {
                         let kind = *self
                             .operations
                             .get(op)
@@ -122,6 +142,13 @@ impl Effects {
                         (
                             kind,
                             Command::Host {
+                                route: match kind {
+                                    Kind::Network(net) if net.route.kind != *op_kind => {
+                                        return Err((crate::host_wire::ERR_PROTOCOL, index as u32));
+                                    }
+                                    Kind::Network(net) => Some(net.route),
+                                    _ => None,
+                                },
                                 handle,
                                 op: op.clone(),
                                 body: body.clone(),
@@ -163,10 +190,56 @@ impl Effects {
         delta.commands
     }
 
-    pub fn observe(&mut self, handle: u32, event: u8) -> Option<Target> {
-        use wodget_dom_vocab::host::{HOST_FAILURE, HOST_LIVE, HOST_VALUE, OBSERVE_TIMER};
+    pub fn body(&mut self, id: u32, phase: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(Target {
+            kind: Kind::Network(net),
+            ..
+        }) = self.live.get(&id)
+        else {
+            return false;
+        };
+        if net.route.driver != 0 || !net.allows_delivery() || phase > 1 {
+            return false;
+        }
+        self.readers.observe(id, net.route, phase, data, out);
+        true
+    }
+
+    pub fn observe(&mut self, handle: u32, event: u8, attempt: u32) -> Option<Target> {
+        use wodget_dom_vocab::host::{
+            HOST_COMPLETE, HOST_FAILURE, HOST_LIVE, HOST_REFUSED, HOST_SEND, HOST_VALUE,
+            OBSERVE_TIMER,
+        };
         let target = *self.live.get(&handle)?;
         match (target.kind, event) {
+            (Kind::Network(_), HOST_SEND | HOST_REFUSED) => {
+                let entry = self.live.get_mut(&handle)?;
+                let Kind::Network(net) = &mut entry.kind else {
+                    return None;
+                };
+                let ok = if event == HOST_SEND {
+                    self.attempts.send(handle, net)
+                } else {
+                    self.attempts.refuse(handle, net, attempt)
+                };
+                ok.then_some(*entry)
+            }
+            (Kind::Network(_), HOST_LIVE) => Some(target),
+            (Kind::Network(net), HOST_VALUE) if net.allows_delivery() => {
+                if net.streaming() {
+                    (net.route.driver != 0 || self.readers.grant(handle, false)).then_some(target)
+                } else {
+                    self.consume(handle)
+                }
+            }
+            (Kind::Network(net), HOST_COMPLETE)
+                if net.streaming()
+                    && net.allows_delivery()
+                    && (net.route.driver != 0 || self.readers.grant(handle, true)) =>
+            {
+                self.consume(handle)
+            }
+            (Kind::Network(_), HOST_FAILURE) => self.consume(handle),
             (Kind::Timer, OBSERVE_TIMER)
             | (Kind::Once, HOST_VALUE)
             | (Kind::Once | Kind::Watch, HOST_FAILURE) => self.consume(handle),
@@ -177,12 +250,16 @@ impl Effects {
 
     fn consume(&mut self, handle: u32) -> Option<Target> {
         let row = self.live.remove(&handle)?;
+        self.attempts.release(handle);
+        self.readers.remove(handle);
         self.handles.remove(&(row.owner.actor, row.local));
         Some(row)
     }
 
     pub fn retire(&mut self, owner: Binding) {
         self.live.retain(|_, t| t.owner != owner);
+        self.attempts.retain(|h| self.live.contains_key(&h));
+        self.readers.retain(|h| self.live.contains_key(&h));
         self.handles.retain(|_, h| self.live.contains_key(h));
     }
 
@@ -249,6 +326,7 @@ mod tests {
         use wodget_dom_vocab::host::{HOST_FAILURE, HOST_VALUE, OBSERVE_TIMER};
         let mut book = Effects::default();
         let watch = Intent::Host {
+            op_kind: 2,
             local: 1,
             op: "watch".into(),
             body: "{}".into(),
@@ -259,12 +337,12 @@ mod tests {
             (crate::unified::HOST_OP_REPLAY_HISTORY, "watch".into())
         )])));
         book.commit(book.prepare(A, &[watch]).unwrap());
-        assert!(book.observe(1, OBSERVE_TIMER).is_none());
+        assert!(book.observe(1, OBSERVE_TIMER, 0).is_none());
         for _ in 0..2 {
-            assert_eq!(book.observe(1, HOST_VALUE).unwrap().owner, A);
+            assert_eq!(book.observe(1, HOST_VALUE, 0).unwrap().owner, A);
         }
-        assert_eq!(book.observe(1, HOST_FAILURE).unwrap().local, 1);
-        assert!(book.observe(1, HOST_VALUE).is_none());
+        assert_eq!(book.observe(1, HOST_FAILURE, 0).unwrap().local, 1);
+        assert!(book.observe(1, HOST_VALUE, 0).is_none());
         assert_eq!(book.len(), 0);
     }
 

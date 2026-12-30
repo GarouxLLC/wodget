@@ -52,7 +52,8 @@ pub(super) const SESSION: &str = r#"
     if(config.host_abi_version!==ABI || hostStep)throw Error('HOST_ABI_MISMATCH');
     const step=channel(brokerEx,hostMetrics);
     guard(!relayEnabled || relaySessionReady);
-    const [tag,r]=relayEnabled?step.bind(bytes,3,relayNames()):step.bind(bytes,2);
+    const [tag,r]=networkEnabled?step.bind(bytes,4,relayNames(),routeTable()):
+      relayEnabled?step.bind(bytes,3,relayNames()):step.bind(bytes,2);
     guard(tag===BOUND && r.u()===actorSlots.length);
     for(const slot of actorSlots){
       const owner=r.take(20).slice();
@@ -100,8 +101,134 @@ pub(super) const SESSION: &str = r#"
   }
 "#;
 
+pub(super) const NETWORK: &str = r#"
+  function routeTable(){
+    const w=new BW(256);
+    const entries=Object.entries(config.op_to_slot||{});
+    w.u32(entries.length);
+    for(const [op,slot] of entries){
+      const route=routes[slot],binding=config.op_to_binding?.[op];
+      guard(route?.slot===slot && route.operations.includes(op));
+      const approval=config.capabilities?.approved?.find(c=>
+        (binding && c.binding===binding) || c.operations?.includes(op));
+      const trust=approval?.trust??'direct_broker';
+      let driver=['direct_broker','confined_wasm','trusted_host'].indexOf(trust);
+      // A direct route can be served by an injected capability. Register
+      // its actual driver so each attempt uses the right lifecycle.
+      const cap=capabilities[op] || (binding?capabilities[binding]:null);
+      if(driver===0 && cap)driver=cap.kind==='wasm'?1:cap.kind==='js'?2:-1;
+      const kind=['query','mutation','stream'].indexOf(route.kind);
+      guard(driver>=0 && kind>=0);
+      w.str(op);w.u32(slot);w.u8(kind);w.u8(driver);
+      const limit=route.stream_limits||{};
+      const max=getRouteResponseLimit(route);
+      const bound=limit.max_bytes?Math.min(max??limit.max_bytes,limit.max_bytes):max;
+      for(const n of [bound,limit.staging_bytes,limit.max_chunk_bytes,limit.max_chunks,limit.max_items]){
+        guard(n==null || (Number.isInteger(n) && n>=0 && n<=0xffffffff));
+        w.u32(n??0);
+      }
+    }
+    return w.out();
+  }
+
+  function bodyObservation(id,bytes,eof){
+    if(bytes.length>maxHostFrame)throw Object.assign(Error('STREAM_STAGING_EXCEEDED'),{code:'budget'});
+    const [tag,r]=hostStep.body(id,eof,bytes);
+    guard(tag===WORK);
+    const stop=r.y(),count=r.u(),lines=[];
+    guard(stop<=6 && count<=bytes.length+1);
+    for(let i=0;i<count;i++)lines.push(r.s());
+    r.end();
+    // The next actor delivery can reenter the broker. Decode all lines first.
+    return {stop,lines};
+  }
+
+  async function readDirectStream(ef,ctrl,opened,resp,remainingBodyBytes,rawStreamChunks){
+    const reader=resp.body?.getReader?.();
+    let total=0,finished=false,buffered=false;
+    try{
+      while(isEffectLive(ef.id,ctrl)){
+        const {done,value}=reader?await reader.read():buffered?{done:true}:
+          {done:false,value:new Uint8Array(await resp.arrayBuffer())};
+        buffered=true;
+        if(!isEffectLive(ef.id,ctrl))break;
+        if(!done && value==null)continue;
+        const bytes=done?new Uint8Array():value instanceof Uint8Array?value:new Uint8Array(value);
+        total+=bytes.length;
+        if(remainingBodyBytes!==null && total>remainingBodyBytes)throw Error('RESPONSE_BUDGET_EXCEEDED');
+        const {lines,stop}=bodyObservation(ef.id,bytes,done);
+        if(rawStreamChunks && bytes.length)rawStreamChunks.push(bytes.slice());
+        for(const line of lines){
+          if(!isEffectLive(ef.id,ctrl))return null;
+          if(brokerDeliver(opened,[{tag:0}]).obs.t!==6){
+            stats.blockedAttacks++;
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id,'denied','broker Deliver denied');
+            return null;
+          }
+          stats.streamItems++;
+          if(!deliverJson(ef.id,line))throw Object.assign(Error('stream delivery failed'),{code:'protocol'});
+        }
+        if(stop){
+          const message=['','RESPONSE_BUDGET_EXCEEDED','STREAM_STAGING_EXCEEDED','STREAM_CHUNKS_EXCEEDED',
+            'STREAM_ITEMS_EXCEEDED','INVALID_UTF8_RESPONSE','invalid reader state'][stop];
+          throw Object.assign(Error(message),{code:stop<5?'budget':'protocol'});
+        }
+        if(done){finished=true;return total;}
+      }
+      return null;
+    }finally{
+      if(!finished && reader)try{await reader.cancel();}catch{}
+      if(reader)try{reader.releaseLock();}catch{}
+    }
+  }
+
+  async function startTransport(ef){
+    const {id,op,routeSlot,driver}=ef;
+    const route=routes[routeSlot],binding=config.op_to_binding?.[op];
+    const cap=capabilities[op] || (binding?capabilities[binding]:null);
+    const ctrl=new AbortController();
+    ef.send=()=>hostTarget(id,HOST_SEND)?.attempt;
+    ef.refused=attempt=>hostTarget(id,HOST_REFUSED,attempt);
+    inFlightCtrl.set(id,ctrl);
+    try{
+      if(!hostTarget(id,HOST_LIVE))return;
+      if(cap?.kind==='wasm' && driver===1 && typeof runWasmCapability==='function'){
+        await runWasmCapability(ef,binding,cap,route,ctrl);
+      }else if(cap?.kind==='js' && driver===2 && typeof runJsCapability==='function'){
+        await runJsCapability(ef,binding,cap,route,ctrl);
+      }else if(!cap && driver===0){
+        await runDirectBrokerFetch(ef,route,ctrl);
+      }else{
+        stats.blockedAttacks++;
+        deliverError(id,'denied','capability unavailable or incompatible with route');
+      }
+    }catch(err){
+      cancelBrokerEffect(id);
+      deliverError(id,'unavailable',String(err));
+    }finally{
+      inFlightCtrl.delete(id);
+    }
+  }
+
+  function deliverTaggedJson(id,variant,text){
+    return deliverHost(id,HOST_VALUE,String(variant??''),typeof text==='string'?text:JSON.stringify(text),true);
+  }
+
+  function resolveEffectTarget(id){
+    const target=hostTarget(id,HOST_COMPLETE);
+    return target?{actorIdx:target.slot.idx,localId:target.local,ex:target.slot.ex}:null;
+  }
+"#;
+
 pub(super) const EFFECTS: &str = r#"
-  function releaseResource(slot,id){
+  function releaseResource(slot,id,cancel=false){
+    if(cancel){
+      cancelBrokerEffect(id);
+      const ctrl=inFlightCtrl.get(id);
+      inFlightCtrl.delete(id);
+      if(ctrl)ctrl.abort();
+    }
     if(typeof historyWatchers!=='undefined')historyWatchers.delete(id);
     clearTimeout(timers.get(id));
     timers.delete(id);
@@ -110,7 +237,7 @@ pub(super) const EFFECTS: &str = r#"
 
   function clearActorEffects(actorIdx){
     const slot=actorSlots[actorIdx];
-    if(slot)for(const id of slot.resources)releaseResource(slot,id);
+    if(slot)for(const id of slot.resources)releaseResource(slot,id,true);
   }
 
   function clearAllEffects(){
@@ -152,17 +279,19 @@ pub(super) const EFFECTS: &str = r#"
     }catch(err){hostFrameFault(slot,err);}
   }
 
-  function hostTarget(id,event){
+  function hostTarget(id,event,serial=0){
     if(!hostStep || stats.disposed)return null;
     try{
-      const [tag,r]=hostStep.hostResult(id,event);
+      const [tag,r]=hostStep.hostResult(id,event,serial);
       if(tag===STALE)return null;
       const owner=r.take(20),local=r.u(),persistent=r.b();
+      const ambiguous=event===HOST_FAILURE && r.b();
+      const attempt=event===HOST_SEND?r.u():0;
       r.end();
       const slot=actorSlots[new DataView(owner.buffer,owner.byteOffset).getUint32(8,true)];
       guard(tag===WORK && slot.binding.every((value,i)=>owner[i]===value) && slot.resources.has(id));
-      if(!persistent && event!==HOST_LIVE)releaseResource(slot,id);
-      return {slot,local,persistent};
+      if(!persistent && (event===HOST_FAILURE || event===HOST_VALUE || event===HOST_COMPLETE))releaseResource(slot,id);
+      return {slot,local,persistent,ambiguous,attempt};
     }catch(err){hostFrameFault(null,err);return null;}
   }
 
@@ -170,18 +299,19 @@ pub(super) const EFFECTS: &str = r#"
     guard(hostTarget(id,HOST_LIVE)?.persistent);
   }
 
-  function deliverHost(id,event,value,message){
+  function deliverHost(id,event,value,message,tagged=false){
     const target=hostTarget(id,event);
     if(!target)return false;
     const {slot,local}=target;
     const error=event===HOST_FAILURE;
+    if(error && target.ambiguous)value='unknown_completion';
     if(error)recordError(value,message);
     try{
       const w=new BW(128);
       w.u32(local);
       w.str(value);
-      if(error)w.str(message);
-      const fn=error?'actor_deliver_error':'actor_deliver_response';
+      if(error||tagged)w.str(message);
+      const fn=error?'actor_deliver_error':tagged?'actor_deliver_tagged_response':'actor_deliver_response';
       const res=callWasm(slot.ex,'actor',fn,w.out());
       if(res.rc!==0)recordError(fn,String(res.rc));
       if(res.rc===0 || (!error && res.out.length>=8))applyFrame(res.out,null,false,slot.idx);
@@ -197,15 +327,17 @@ pub(super) const EFFECTS: &str = r#"
   function reserveResources(slot,effects){
     // Reserve handles before any hook can reenter and cancel them.
     for(const [kind,id] of effects){
-      if(kind===2)releaseResource(slot,id);
+      if(kind===2)releaseResource(slot,id,true);
       else slot.resources.add(id);
     }
   }
 
   function startResources(slot,effects,triggerEvent){
-    for(const [kind,id,arg,body] of effects){
+    for(const [kind,id,arg,body,routeSlot,opKind,driver] of effects){
       if(kind===2 || !slot.resources.has(id))continue;
-      if(kind===1){
+      if(kind===4){
+        void startTransport({id,actor:slot.idx,op:arg,body,routeSlot,opKind,driver});
+      }else if(kind===1){
         if(!brokerAdmitHostOp(slot.idx,arg) || !Object.hasOwn(config.host_ops,arg)){
           stats.blockedAttacks++;
           deliverError(id,'denied','host operation denied for actor');
@@ -228,7 +360,8 @@ pub(super) const EFFECTS: &str = r#"
 pub(super) const RELAYS: &str = r#"
   const relayCfg=config.relays;
   let relaySessionReady=false;
-  const relayEnabled=Boolean(relayCfg?.declared_writes?.length || relayCfg?.declared_invalidations?.length);
+  const networkEnabled=typeof routeTable==='function' && config.routes.length>0;
+  const relayEnabled=networkEnabled || Boolean(relayCfg?.declared_writes?.length || relayCfg?.declared_invalidations?.length);
 
   function relayNames(){
     const w=new BW(256);
@@ -253,8 +386,12 @@ pub(super) const RELAYS: &str = r#"
     guard(count<=limit);
     for(let i=0;i<count;i++){
       const kind=work.short(),len=work.u(),end=work.pos+len;
-      guard(kind>=1 && kind<=3);
-      if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
+      guard(kind>=1 && kind<=4);
+      if(kind===4){
+        const id=work.u(),slot=work.u(),opKind=work.y(),driver=work.y();
+        guard(networkEnabled && slot<routes.length && opKind<=2 && driver<=2);
+        effects.push([kind,id,work.s(),work.s(),slot,opKind,driver]);
+      }else if(kind===1)effects.push([kind,work.u(),work.s(),work.s()]);
       else effects.push([kind,work.u(),kind===3?work.u():0]);
       guard(work.pos===end);
     }

@@ -3835,7 +3835,6 @@ impl WasmBundle {
             .filter(|_| {
                 manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
                     && manifest.runtime.stream_swap.is_none()
-                    && manifest.routes.is_empty()
                     && manifest.relays.is_some()
             })
             .ok_or_else(|| {

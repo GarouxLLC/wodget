@@ -37,6 +37,11 @@ pub(super) fn codec() -> String {
     )
     .unwrap();
     writeln!(out, "const NEXT_RELAY={NEXT_RELAY};").unwrap();
+    writeln!(
+        out,
+        "const HOST_SEND={HOST_SEND},HOST_REFUSED={HOST_REFUSED},HOST_COMPLETE={HOST_COMPLETE},HOST_BODY={HOST_BODY};"
+    )
+    .unwrap();
     out.push_str(BRIDGE);
     out
 }
@@ -102,10 +107,11 @@ function channel(ex,metrics){
     return [result,r];
   }
   return {
-    bind(slots,profile=1,names=null){
-      return call(BIND,13+slots.length+(names?4+names.length:0),(v,a,p)=>{
+    bind(slots,profile=1,names=null,transport=null){
+      return call(BIND,13+slots.length+(names?4+names.length:0)+(transport?4+transport.length:0),(v,a,p)=>{
         v.setBigUint64(p,1n,true);a[p+8]=profile;
         if(names){v.setUint32(p+9,names.length,true);a.set(names,p+13);p+=4+names.length;}
+        if(transport){v.setUint32(p+9,transport.length,true);a.set(transport,p+13);p+=4+transport.length;}
         v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
       });
     },
@@ -127,8 +133,17 @@ function channel(ex,metrics){
     fire(handle){
       return call(OBSERVE,5,(v,a,p)=>{a[p]=OBSERVE_TIMER;v.setUint32(p+1,handle,true);});
     },
-    hostResult(id,event){
-      return call(OBSERVE,5,(v,a,p)=>{a[p]=event;v.setUint32(p+1,id,true);});
+    hostResult(id,event,attempt){
+      return call(OBSERVE,event===HOST_REFUSED?9:5,(v,a,p)=>{
+        a[p]=event;v.setUint32(p+1,id,true);
+        if(event===HOST_REFUSED)v.setUint32(p+5,attempt,true);
+      });
+    },
+    body(id,eof,bytes){
+      return call(OBSERVE,10+bytes.length,(v,a,p)=>{
+        a[p]=HOST_BODY;v.setUint32(p+1,id,true);a[p+5]=eof?1:0;
+        v.setUint32(p+6,bytes.length,true);a.set(bytes,p+10);
+      });
     },
     counts(){
       return call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});

@@ -157,14 +157,23 @@ impl Channel {
             let fixture = profile == 1;
             let drain = match profile {
                 1 | 2 => None,
-                3 if router.is_some() => {
+                3 | 4 if router.is_some() => {
                     let n = r.u32()? as usize;
                     Some(Drain::new(r.take(n)?)?)
                 }
                 _ => return Err(ERR_INVALID_TAG),
             };
+            let routes = if profile == 4 {
+                let n = r.u32()? as usize;
+                Some(r.take(n)?)
+            } else {
+                None
+            };
             let slots = decode_init_dom_slots(r.payload()?)?;
             let mut session = HostSession::bind(epoch, slots)?;
+            if let Some(routes) = routes {
+                session.register_routes(routes)?;
+            }
             if ops.is_some_and(|ops| !session.register_hosts(ops)) {
                 return Err(ERR_PROTOCOL);
             }
@@ -289,21 +298,47 @@ impl Channel {
         out: &mut Vec<u8>,
     ) -> Result<u16, i32> {
         match r.byte()? {
-            event @ (OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_LIVE) => {
+            event @ (OBSERVE_TIMER | HOST_VALUE | HOST_FAILURE | HOST_LIVE | HOST_SEND
+            | HOST_REFUSED | HOST_COMPLETE) => {
                 let handle = r.u32()?;
+                let attempt = if event == HOST_REFUSED { r.u32()? } else { 0 };
                 r.end()?;
-                match session.observe_effect(handle, event) {
+                match session.observe_effect(handle, event, attempt) {
                     Ok(t) => {
                         binding(out, t.owner);
                         out.extend(t.local.to_le_bytes());
                         if event != OBSERVE_TIMER {
+                            use crate::host_effects::Kind;
+                            let repeated = match t.kind {
+                                Kind::Watch => true,
+                                Kind::Network(net) => net.streaming(),
+                                _ => false,
+                            };
                             out.push(u8::from(
-                                t.kind == crate::host_effects::Kind::Watch && event != HOST_FAILURE,
+                                repeated && !matches!(event, HOST_COMPLETE | HOST_FAILURE),
                             ));
+                            if event == HOST_SEND {
+                                let Kind::Network(net) = t.kind else {
+                                    return Err(ERR_PROTOCOL);
+                                };
+                                out.extend(net.attempts.to_le_bytes());
+                            }
+                            if event == HOST_FAILURE {
+                                out.push(u8::from(
+                                    matches!(t.kind,Kind::Network(net) if net.unknown_completion()),
+                                ));
+                            }
                         }
                     }
                     Err(Fault::Stale) => return Ok(STALE),
                     Err(_) => return Err(ERR_PROTOCOL),
+                }
+            }
+            HOST_BODY => {
+                let id = r.u32()?;
+                let phase = r.byte()?;
+                if !session.body(id, phase, r.payload()?, out) {
+                    return Ok(STALE);
                 }
             }
             EFFECT_COUNTS => {
@@ -344,10 +379,24 @@ impl Channel {
         out.extend((commands.len() as u32).to_le_bytes());
         for cmd in commands {
             match cmd {
-                Command::Host { handle, op, body } => {
-                    out.extend(1u16.to_le_bytes());
-                    out.extend(((12 + op.len() + body.len()) as u32).to_le_bytes());
+                Command::Host {
+                    handle,
+                    op,
+                    body,
+                    route,
+                } => {
+                    let (kind, fixed) = if route.is_some() {
+                        (4u16, 18usize)
+                    } else {
+                        (1, 12)
+                    };
+                    out.extend(kind.to_le_bytes());
+                    out.extend(((fixed + op.len() + body.len()) as u32).to_le_bytes());
                     out.extend(handle.to_le_bytes());
+                    if let Some(route) = route {
+                        out.extend(route.slot.to_le_bytes());
+                        out.extend([route.kind, route.driver]);
+                    }
                     for s in [op, body] {
                         out.extend((s.len() as u32).to_le_bytes());
                         out.extend(s.as_bytes());

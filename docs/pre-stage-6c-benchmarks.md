@@ -106,6 +106,45 @@ The follow-up at `d8cb932` reused WASM memory views until growth, avoided array 
 
 The WASI broker measured 382,252 bytes (`8911c6fc64e5bb2910d94e12066767ec146973a9dd61cb317a3c73f608dd2dd0`). A native fixture exercises implicit grouping and explicit transaction 7, two writes to one field, recursive work, deferred timer cancellation, wrong cursors, and an empty final queue. The budget test covers exact and one-over counts and bytes. The initial browser run exposed a reserved dictionary tag and a reference-only cleanup call. After correction, Chromium delivered 40 transactions containing 80 writes. The synthetic actor trace was exactly 40 repetitions of writer 0 then readers 1 and 2. The first reader saw every combined result from dark1 through dark40, with no intermediate value. There were zero faults, terminal mappings or mounted children after cleanup. Snapshot eligibility during SSR recovery and dense fan-out costs remain open.
 
+At `5740973` all six staged Chromium cases passed. In 100 alternating
+pairs the reference and staged mounts took 21.06 / 38.57 and 21.30 /
+35.53 ms at p50 / p95. Click p50 / p95 / p99 were 55 / 195 / 310 and
+65 / 230 / 355 µs. The staged click tails missed both limits. The
+two-actor staged shell measured 225,136 raw and 121,954 minified bytes
+against 130,279 minified reference bytes.
+
+## 6C.4c transport candidate
+
+The candidate WASI broker measured 411,005 bytes
+(`4d9dbc8a0809d86e57436f03e0ecff27b271248a1389b4294b8f0ccc37bf8ab6`).
+Native tests cover out-of-order attempts, duplicate refusal, budget
+exhaustion, split UTF-8, incomplete tails and EOF credits. The browser
+uses synthetic responses and a locally built gateway capability. A
+direct query followed by a mutation sent two requests on success,
+refusal and lost reply. Disposing during the query sent one. The
+injected WASM query and JS mutation each sent once and classified a
+lost mutation reply as `unknown_completion`. With the chat policy and
+a minimal stream actor the item counts were 2 for split UTF-8, 0 for
+truncated UTF-8 and 1 for cancellation. All completed cases reported
+zero active or terminal mappings. The full chat example failed to
+compile at its dynamic attribute on line 41 and is outside that evidence.
+The capability drivers and neutral evaluator still assemble response
+metadata in JS. Their size and remaining decisions need review.
+
+The nine staged Chromium cases passed together. For the two-actor
+mask the staged raw / minified shell measured 226,714 / 122,876 bytes.
+In 100 alternating mount pairs p50 / p95 measured 15.57 / 28.875 ms
+reference and 15.54 / 25.785 ms staged. Ten clicks per mount yielded
+40 / 115 / 210 µs reference and 50 / 130 / 230 µs staged at p50 /
+p95 / p99. The p95 regression was 13%. In a separate sustained run
+of 100,000 updates per profile, alternating blocks of 1,000 clicks,
+the respective values were 15 / 30 / 85 and 15 / 30 / 75 µs.
+Both reached 100,002 frames with no unintended dispatches, live
+effect mappings or remaining mounted children. Sampled high-water
+WASM memory in each was 524,288 actor bytes and 131,072 broker bytes.
+This excludes native DOM and JS heap. Compilation was concurrent with
+the run. Repeat the short-mount comparison under quiet conditions.
+
 ## Promotion ledger
 
 | Increment | Status |
@@ -114,5 +153,5 @@ The WASI broker measured 382,252 bytes (`8911c6fc64e5bb2910d94e12066767ec146973a
 | 6C.1 | Native handoff and error parity cases passed. |
 | 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
 | 6C.3 | Integrated minimal isolated mask in progress. Broader event, surface, failure, size and timing gates remain open. |
-| 6C.4 | Effect identity candidate in progress. The click tail limits are open. |
+| 6C.4 | Timers, relay drain and transport tested in the candidate. Static evaluator registration, capability streaming and click tails remain open. |
 | 6C.5–6 | Pending. Retain the previous default until the gates in the specification are met. |

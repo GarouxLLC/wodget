@@ -1022,6 +1022,7 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if has_network_caps {
         out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
+        out.push_str(caps::IMMEDIATE_STREAM);
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
     }
     if features.has_wasm_caps {

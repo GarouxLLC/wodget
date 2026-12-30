@@ -161,6 +161,214 @@ fn cdp_staged_store_transactions() {
     }
 }
 
+#[test]
+#[ignore = "real Chromium and synthetic provider replies"]
+fn cdp_staged_transport() {
+    let policy = WodgetPolicy::from_json(TWO_ACTOR_SSR_POLICY).unwrap();
+    let source = TWO_ACTOR_SSR_SOURCE
+        .replace(
+            "action bump() {",
+            r#"action save() {
+      let res = await save_item(MutReq { v: "local" });
+      if (res.ok) { set clicks = clicks + 1; }
+    }
+    action bump() {"#,
+        )
+        .replace(
+            "<span class=\"alpha-clicks\">",
+            r#"<button class="save" on:click={save()}>Save</button>
+    <span class="alpha-clicks">"#,
+        );
+    let mut b = compile_wasm(
+        &source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: true,
+            enable_ssr: false,
+            minify_js: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    b.attach_staged_csr(&candidate_runtime(), false).unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &b);
+    routes.insert(
+        "/transport.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let cap = read_prebuilt_wasm(
+        "crates/gateway-capability-wasm",
+        "wasm32-wasip1",
+        "gateway_capability_wasm.wasm",
+    );
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(&cap));
+    routes.insert("/gateway.wasm".into(), ("application/wasm".into(), cap));
+    routes.insert(
+        "/gateway.digest".into(),
+        ("text/plain".into(), digest.into_bytes()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/transport.html", server.base_url));
+    let outcome=browser.cdp.eval_promise(r#"(async()=>{
+      const {mount}=await import('/dom-shell.mjs'), root=document.querySelector('main');
+      const pause=()=>new Promise(r=>setTimeout(r,10));
+      const summaries=[];
+      const bytes=new Uint8Array(await (await fetch('/gateway.wasm')).arrayBuffer());
+      const expectedDigest=await (await fetch('/gateway.digest')).text();
+      const plan={version:1,ops:[{op_id:0,kind:'http',origin_id:1,method:'POST',
+        credentials:0,path_template:'/api/load',fixed_headers:[['content-type','application/json']],
+        body_mode:'json_arg',max_body_bytes:65536,max_response_bytes:262144,response_unwrap:'data'}]};
+      for(const mode of ['ok','lost','refused','disposed','cap','cap-lost']){
+        const injected=mode.startsWith('cap');
+        const capabilities=injected?{
+          p_load:{kind:'wasm',bytes,plan,expectedDigest,opId:0},
+          p_save:{kind:'js',create(ctx){
+            return {async invoke(arg){
+              const res=await ctx.transport.fetch('/api/save',{method:'POST',
+                headers:{'content-type':'application/json'},body:JSON.stringify(arg)});
+              return res.json();
+            }};
+          }}
+        }:{};
+        let calls=[],release=null;
+        const fetcher=async(url,options)=>{
+          const path=new URL(url,location.href).pathname;
+          if(!path.startsWith('/api/'))return fetch(url,options);
+          calls.push(path);
+          if(path==='/api/load'){
+            if(mode==='disposed')await new Promise(resolve=>{release=resolve;});
+            return Response.json(injected?{data:{label:'loaded'}}:{label:'loaded'});
+          }
+          if(mode.endsWith('lost'))throw Error('synthetic transport error');
+          if(mode==='refused')return new Response(null,{status:403});
+          return Response.json({ok:true});
+        };
+        const app=await mount(root,{config:'/manifest.json',transport:{fetch:fetcher},capabilities});
+        if(mode==='disposed'){
+          for(let i=0;i<60 && !release;i++)await pause();
+          app.unmount();
+          release();
+          await pause();
+        }else{
+          for(let i=0;i<60 && root.querySelector('.alpha-label')?.textContent!=='loaded';i++)await pause();
+          if(root.querySelector('.alpha-label')?.textContent!=='loaded')throw Error(JSON.stringify(app.getStats()));
+          root.querySelector('.save').click();
+          for(let i=0;i<60 && app.getStats().activeEffectMappings;i++)await pause();
+        }
+        const s=app.getStats();
+        summaries.push({mode,calls,clicks:root.querySelector('.alpha-clicks')?.textContent,
+          active:s.activeEffectMappings,terminal:s.terminalEffectMappings,faults:s.isolatedActorFaults,
+          error:s.error,last:s.lastErrors,dispatches:s.dispatches});
+        app.unmount();
+      }
+      return summaries;
+    })()"#).unwrap();
+    println!("synthetic transport {outcome}");
+    for i in 0..6 {
+        let v = &outcome[i];
+        assert_eq!(v["active"], 0);
+        assert_eq!(v["terminal"], 0);
+        assert_eq!(v["faults"], 0);
+        if i == 3 {
+            assert_eq!(v["calls"], json!(["/api/load"]));
+        } else {
+            assert_eq!(v["calls"], json!(["/api/load", "/api/save"]));
+            assert_eq!(v["clicks"], if i == 0 || i == 4 { "1" } else { "0" });
+        }
+    }
+    assert!(outcome[1].to_string().contains("unknown_completion"));
+    assert!(outcome[5].to_string().contains("unknown_completion"));
+    assert!(!outcome[2].to_string().contains("unknown_completion"));
+}
+
+#[test]
+#[ignore = "real Chromium, synthetic split NDJSON"]
+fn cdp_staged_transport_stream() {
+    let policy =
+        WodgetPolicy::from_json(include_str!("../../../../examples/chat-policy.json")).unwrap();
+    let mut b = compile_wasm(
+        r#"app "Stream" {
+          layout conversation;
+          record Chunk { text: text; }
+          capability respond stream(text) -> Chunk;
+          actor conversation {
+            uses respond;
+            state answer: text = "";
+            resource reply: Chunk = respond("local") ready receive;
+            action receive(chunk: Chunk) { set answer = answer + chunk.text; }
+            action stop() { cancel reply; }
+            view { <p>{answer}</p><button on:click={stop()}>Stop</button> }
+          }
+        }"#,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            per_actor_isolation: true,
+            enable_ssr: false,
+            minify_js: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    b.attach_staged_csr(&candidate_runtime(), false).unwrap();
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &b);
+    routes.insert(
+        "/stream.html".into(),
+        ("text/html".into(), b"<!doctype html><main></main>".to_vec()),
+    );
+    let server = StaticServer::start(routes);
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{}/stream.html", server.base_url));
+    let outcome=browser.cdp.eval_promise(r#"(async()=>{
+      const {mount}=await import('/dom-shell.mjs'),root=document.querySelector('main');
+      const pause=()=>new Promise(r=>setTimeout(r,10));
+      const summaries=[];
+      for(const mode of ['split','bad','cancel']){
+        let calls=0,reader;
+        const fetcher=async(url,options)=>{
+          if(!new URL(url,location.href).pathname.endsWith('/chat'))return fetch(url,options);
+          calls++;
+          return new Response(new ReadableStream({start(c){
+            reader=c;
+            const data=new TextEncoder().encode('{"text":"🌱"}\n{"text":"x"}');
+            c.enqueue(data.slice(0,11));
+            if(mode==='bad'){c.close();return;}
+            c.enqueue(data.slice(11));
+            if(mode==='split')c.close();
+          }}));
+        };
+        const app=await mount(root,{config:'/manifest.json',transport:{fetch:fetcher}});
+        for(let i=0;i<100 && (!calls || (mode==='cancel'?app.getStats().streamItems<1:app.getStats().activeEffectMappings));i++)await pause();
+        if(mode==='cancel'){
+          root.querySelector('button').click();
+          try{reader.close();}catch{}
+          await pause();
+        }
+        const s=app.getStats();
+        summaries.push({mode,calls,items:s.streamItems,active:s.activeEffectMappings,terminal:s.terminalEffectMappings,
+          errors:s.lastErrors,faults:s.isolatedActorFaults,received:root.textContent.includes('🌱x')});
+        app.unmount();
+      }
+      return summaries;
+    })()"#).unwrap();
+    println!("stream {outcome}");
+    for i in 0..3 {
+        let v = &outcome[i];
+        assert_eq!(v["calls"], 1);
+        assert_eq!(v["items"], [2, 0, 1][i]);
+        assert_eq!(v["active"], 0);
+        assert_eq!(v["terminal"], 0);
+        assert_eq!(v["faults"], 0);
+    }
+    assert_eq!(outcome[0]["received"], true);
+    assert_eq!(outcome[1]["errors"][0]["code"], "protocol");
+}
+
 fn counter_bundle() -> wodget::wasm::WasmBundle {
     let policy = WodgetPolicy::from_json(
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},
@@ -193,9 +401,7 @@ fn counter_bundle() -> wodget::wasm::WasmBundle {
     .unwrap()
 }
 
-#[test]
-#[ignore = "paired local Chromium measurements using release WASI runtimes"]
-fn cdp_staged_measure_mounted() {
+fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
     let mut b = counter_bundle();
     b.attach_runtime_dir(&stage_runtime_dir()).unwrap();
     let mut routes = BTreeMap::new();
@@ -224,6 +430,64 @@ fn cdp_staged_measure_mounted() {
     let server = StaticServer::start(routes);
     let mut browser = BrowserSession::launch();
     browser.navigate(&format!("{}/perf.html", server.base_url));
+    (server, browser, [original_bytes, b.dom_shell_mjs.len()])
+}
+
+#[test]
+#[ignore = "paired sustained Chromium run, 100000 clicks per profile"]
+fn cdp_staged_sustained() {
+    let (_server, mut browser, _) = paired_counters();
+    let summaries=browser.cdp.eval_promise(r#"(async()=>{
+      if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
+      const mounts=[];
+      for(const k of [0,1]){
+        const root=document.createElement('main');
+        document.body.append(root);
+        const {mount}=await import(k?'/dom-shell.mjs':'/reference.mjs');
+        const app=await mount(root,{config:k?'/manifest.json':'/reference.json'});
+        const samples=new Float64Array(100000);
+        const button=root.querySelector('button');
+        mounts.push({app,root,button,samples,peak:0,actor:0});
+      }
+      for(let i=0;i<100;i++){
+        for(const k of [i%2,1-i%2]){
+          const row=mounts[k],{samples,button,app}=row;
+          for(let j=0;j<1000;j++){
+            const t=performance.now();
+            button.click();
+            samples[1000*i+j]=(performance.now()-t)*1000;
+          }
+          const stats=app.getStats();
+          if(button.textContent!==String(1000*(i+1)) || stats.activeEffectMappings || stats.terminalEffectMappings ||
+            stats.isolatedActorFaults || stats.dispatches || stats.frameApplyCount!==1000*(i+1)+2)
+            throw Error(JSON.stringify(stats));
+          row.peak=Math.max(row.peak,stats.brokerMemoryBytes);
+          row.actor=Math.max(row.actor,stats.actorMemoryBytes);
+        }
+        if(i%5===0)await new Promise(resolve=>setTimeout(resolve,0));
+      }
+      return mounts.map(({app,root,button,samples,peak,actor})=>{
+        const count=button.textContent;
+        const s=app.getStats();
+        app.unmount();
+        samples.sort();
+        return {count,live:root.childNodes.length,peak,actor,frames:s.frameApplyCount,
+          median:samples[49999],p95:samples[94999],p99:samples[98999],
+          mean:samples.reduce((acc,v)=>acc+v,0)/samples.length};
+      });
+    })()"#).unwrap();
+    println!("100000 sustained clicks, reference then candidate {summaries}");
+    for i in 0..2 {
+        assert_eq!(summaries[i]["count"], "100000");
+        assert_eq!(summaries[i]["live"], 0);
+        assert_eq!(summaries[i]["frames"], 100002);
+    }
+}
+
+#[test]
+#[ignore = "paired local Chromium measurements using release WASI runtimes"]
+fn cdp_staged_measure_mounted() {
+    let (_server, mut browser, bytes) = paired_counters();
     let mut rows = [Vec::new(), Vec::new()];
     let mut clicks = [Vec::new(), Vec::new()];
     for i in 0..100 {
@@ -255,12 +519,7 @@ fn cdp_staged_measure_mounted() {
         clicks[k].sort_by(f64::total_cmp);
         println!(
             "profile {k} js={} mount ms p50={} p95={} click us p50={} p95={} p99={}",
-            [original_bytes, b.dom_shell_mjs.len()][k],
-            rows[k][49],
-            rows[k][94],
-            clicks[k][499],
-            clicks[k][949],
-            clicks[k][989]
+            bytes[k], rows[k][49], rows[k][94], clicks[k][499], clicks[k][949], clicks[k][989]
         );
     }
 }

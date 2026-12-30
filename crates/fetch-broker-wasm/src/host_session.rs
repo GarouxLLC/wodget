@@ -213,17 +213,31 @@ impl HostSession {
         })
     }
 
+    pub(crate) fn register_routes(&mut self, bytes: &[u8]) -> Result<(), i32> {
+        self.effects.routes(bytes)
+    }
+
     pub(crate) fn register_hosts(
         &mut self,
         ops: &std::collections::BTreeMap<usize, (u8, String)>,
     ) -> bool {
         self.effects.register(ops)
     }
-    pub(crate) fn observe_effect(&mut self, handle: u32, event: u8) -> Result<Target, Fault> {
+    pub(crate) fn body(&mut self, id: u32, phase: u8, data: &[u8], out: &mut Vec<u8>) -> bool {
+        !self.pending() && self.effects.body(id, phase, data, out)
+    }
+    pub(crate) fn observe_effect(
+        &mut self,
+        handle: u32,
+        event: u8,
+        attempt: u32,
+    ) -> Result<Target, Fault> {
         if self.pending.is_some() {
             return Err(Fault::Busy);
         }
-        self.effects.observe(handle, event).ok_or(Fault::Stale)
+        self.effects
+            .observe(handle, event, attempt)
+            .ok_or(Fault::Stale)
     }
     pub(crate) fn effect_count(&self) -> usize {
         self.effects.len()

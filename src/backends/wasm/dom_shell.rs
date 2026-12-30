@@ -597,11 +597,7 @@ fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
 /// protocol before constructing a bundle. No fallback on failed activation.
 #[doc(hidden)]
 pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
-    if !features.has_per_actor_isolation
-        || features.has_hydration
-        || features.has_js_caps
-        || features.has_wasm_caps
-    {
+    if !features.has_per_actor_isolation || features.has_hydration {
         return None;
     }
     Some(emit_isolated_variant(
@@ -764,7 +760,13 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     // 6. Capabilities & direct brokered fetch
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if has_network_caps {
+        if staged {
+            out.push_str(staged::NETWORK);
+        }
         out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
+        if !staged {
+            out.push_str(caps::IMMEDIATE_STREAM);
+        }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
     }
     if features.has_wasm_caps {
@@ -867,7 +869,7 @@ mod tests {
         };
         let src = emit_staged_csr(isolated).unwrap();
         for mask in 0..1 << 14 {
-            if mask & 0x1e00 != 0x1000 {
+            if mask & 0x1800 != 0x1000 {
                 assert!(emit_staged_csr(DomShellFeatures::from_bitmask(mask)).is_none());
             }
         }

@@ -331,12 +331,11 @@ admission, including denying `print_page`):
   state and browser writes may already have advanced. Drop an uncertain mount
   without retrying. The CSR fixture accepts only root, element, text, listener,
   insert and removal commands plus timer intents for a recording sink.
-  The bind profile byte selects either that fixture (1) or isolated live
-  CSR (2). Only the development API `WasmBundle::attach_staged_csr` selects
-  the latter. It checks local broker signatures and the static ABI version,
+  The bind profile byte selects the fixture (1) or an isolated live
+  CSR profile (2–4). The development API `WasmBundle::attach_staged_csr`
+  checks local broker signatures and the static ABI version,
   then publishes `host_abi_version`, the shell and artifact digests together.
-  Profile 2 allows live DOM commands and rejects adoption. The emitter
-  excludes network routes and hydration at this increment. Profile 3
+  Profile 2 allows live DOM commands and rejects adoption. Profile 3
   adds static relay dictionaries and a continuation cursor. A single
   broker drain groups writes within each frame, calls the existing checked
   router, and releases ordered batches before deferred effects. The
@@ -345,6 +344,21 @@ admission, including denying `print_page`):
   repeated deliveries and deferred work. This charge bounds payloads,
   separately from allocator overhead and the router's pass limit.
   Overflow stops the mount. A stale cursor cannot consume another item.
+  Profile 4 registers the operation, slot, kind, driver and streaming
+  limits. Existing broker grant and call admissions still apply. Acquire
+  credentials before Issue, materialize outbound headers only on success
+  and recheck the handle immediately before calling the transport. Host
+  credential values stay in the browser. The broker assigns a serial per
+  dispatch within a handle, with at most 65,536 unresolved attempts per
+  mount. A refusal settles only that attempt. Failure with an unresolved
+  mutation reports `unknown_completion`. Abort does not establish a
+  remote outcome. A direct NDJSON stream receives delivery credits for
+  complete nonblank lines, including a valid final line at EOF. Chunks
+  fit the 16 MiB input limit. Pending lines are limited to 4 MiB and the
+  aggregate staging check uses 32 MiB. Release on cancel, retirement or
+  terminal delivery also drops reader storage and attempt IDs. The host
+  still supplies response metadata, performs the actual reader calls and
+  runs injected drivers. These remain explicit C1 dependencies.
   Existing host grants register operation names and history watches before
   binding. A bound session refuses grant and relay reinitialization.
   Every host call still requires cached broker admission before dispatch.
