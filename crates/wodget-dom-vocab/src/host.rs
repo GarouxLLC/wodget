@@ -36,6 +36,7 @@ pub const ADOPT: u16 = 6;
 /// Neither request publishes a namespace.
 pub const EARLY_SLOTS: u16 = 7;
 pub const EARLY_SWAP: u16 = 8;
+pub const NETWORK_PLAN: u16 = 9;
 
 pub const BOUND: u16 = 101;
 pub const APPLY: u16 = 102;
@@ -65,6 +66,9 @@ pub const CHECK_EDITS: u8 = 23;
 pub const INDEX_REPLAY: u8 = 24;
 pub const READ_REPLAY: u8 = 25;
 pub const CONTROL: u8 = 26;
+pub const PROVIDER_RESULT: u8 = 28;
+pub const PROVIDER_FAILURE: u8 = 29;
+pub const REQUEST_EXCEPTION: u8 = 30;
 pub const COUNTDOWN: u8 = 7;
 pub const ONCE_DELAY: u8 = 8;
 pub const CLOCK_INTERVAL: u8 = 9;

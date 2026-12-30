@@ -98,6 +98,8 @@
         "crates/fetch-broker-wasm/src/host_wire/routes.rs",
         "crates/fetch-broker-wasm/src/host_wire/services.rs",
         "crates/fetch-broker-wasm/src/host_wire/timed.rs",
+        "crates/fetch-broker-wasm/src/host_wire/network.rs",
+        "src/backends/wasm/dom_shell/assets/caps/response_headers.mjs",
         "src/backends/wasm/dom_shell/assets/staged/timed.mjs",
         "crates/wodget-dom-vocab/src/external.rs",
         "src/backends/wasm/dom_shell/assets/staged/routes.mjs",

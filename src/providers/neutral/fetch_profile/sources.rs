@@ -354,6 +354,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/host_wire/network.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/network.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/host_wire/range.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1266,6 +1274,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_response_default.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_response_default.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_response_limits.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_response_limits.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/caps/immediate_stream.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1359,6 +1383,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/caps/preload_hydrated.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/caps/response_headers.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/response_headers.mjs"
         )),
     ),
     (

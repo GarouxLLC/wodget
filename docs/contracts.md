@@ -376,6 +376,14 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  Before binding, `NETWORK_PLAN` compiles observed operation, capability
+  kind and route declarations into driver, limit and evaluator records.
+  It returns required header names and body-hash flags for collection.
+  The browser must submit those records unchanged to bind and provide the
+  real response facts. Planning has no authority to issue a request.
+  Provider result shapes, diagnostic precedence and exception classes
+  are read-only observations. The host retains the actual data-only value
+  and thrown error. Existing admission and result matching still apply.
   Read-only `SERVICE` decisions handle history parsing and formatting,
   typed query decoding with first-value precedence, activation eligibility
   and refusal codes, preference keys and byte budgets. The host reports

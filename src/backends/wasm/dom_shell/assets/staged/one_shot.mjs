@@ -23,11 +23,7 @@
   function requestException(call,err) {
     if (!call.live()) return stopRequest(call);
     const message=String(err?.message || err);
-    const budget=err?.code==='budget' || message.includes('CAP_INPUT_BUDGET_EXCEEDED') ||
-      message.includes('REQUEST_BUDGET_EXCEEDED') || message.includes('RESPONSE_BUDGET_EXCEEDED') ||
-      message.includes('STREAM_STAGING_EXCEEDED') || message.includes('STREAM_CHUNKS_EXCEEDED');
-    const protocol=err?.code==='protocol' || message.includes('INVALID_UTF8_RESPONSE');
-    return stopRequest(call,budget?'budget':protocol?'protocol':'unavailable',message);
+    return stopRequest(call,classifyException(false,false,err?.code,message),message);
   }
 
   // Return the original promises. An async wrapper would add microtasks
@@ -70,8 +66,7 @@
 
   function responseBudget(call,resp) {
     const {route}=call,limits=route.stream_limits;
-    const routeLimit=getRouteResponseLimit(route);
-    const max=limits?.max_bytes>0?Math.min(routeLimit??limits.max_bytes,limits.max_bytes):routeLimit;
+    const max=getRouteResponseLimit(route);
     const head=measureResponseHeaders(resp,route,max);
     return {...head,max,limits};
   }

@@ -69,7 +69,7 @@
     const step=new HostChannel(brokerEx,hostMetrics);
     guard(!relayEnabled || relaySessionReady);
     const flags=confirmReplay?STRICT:0;
-    const r=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable()):
+    const r=networkEnabled?step.bind(bytes,flags|4,relayNames(),routeTable(step)):
       relayEnabled?step.bind(bytes,flags|3,relayNames()):step.bind(bytes,flags|2);
     if(r.tag===REJECT){
       const duplicate=r.b();

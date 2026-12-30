@@ -2,15 +2,17 @@
   // correlates each attempt and classifies the final mutation outcome.
   function trustedCompletion(value,receipt) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {value};
-    const variant=receipt?.rule?.completion?.variant;
-    const keys=Object.keys(value);
-    if (value.tag==='ok' && variant!=='ok' && keys.length===2 && Object.hasOwn(value,'value')) {
-      return {value:value.value};
-    }
-    if (value.tag==='failed' && variant!=='failed' && typeof value.code==='string' && value.code &&
-        keys.every(key=>key==='tag' || key==='code' || key==='message')) {
-      return {code:value.code,message:typeof value.message==='string' && value.message || value.code};
-    }
+    const w=new BW(64),keys=Object.keys(value);
+    w.u8(PROVIDER_RESULT);
+    w.str(receipt?.rule?.completion?.variant);
+    w.str(typeof value.tag==='string'?value.tag:'');
+    w.str(typeof value.code==='string'?value.code:'');
+    w.u32(keys.length);
+    for(const key of keys)w.str(key);
+    const r=observeFacts(w),shape=r.y();
+    r.end();
+    if(shape===1)return {value:value.value};
+    if(shape===2)return {code:value.code,message:typeof value.message==='string' && value.message || value.code};
     return {value};
   }
 
@@ -26,16 +28,17 @@
       signal,route,!getDeclaredCredentialHeaders(route));
   }
 
-  function trustedBudgetError(message) {
-    return message.includes('RESPONSE_BUDGET_EXCEEDED') || message.includes('REQUEST_BUDGET_EXCEEDED') ||
-      message.includes('STREAM_STAGING_EXCEEDED') || message.includes('STREAM_CHUNKS_EXCEEDED');
-  }
-
   // Keep the first diagnostic at each stage even when a provider catches
   // the rejected fetch and later returns a value.
   function trustedFailure(call) {
-    const f=call.failures;
-    return f.denied || f.request || f.credentials || f.response || f.protocol || f.evaluator;
+    const keys=Object.keys(call.failures);
+    if(!keys.length || !hostStep || stats.disposed)return;
+    const w=new BW(64);
+    w.u8(PROVIDER_FAILURE);
+    for(const key of keys)w.str(key);
+    const r=observeFacts(w),stage=r.s();
+    r.end();
+    return call.failures[stage];
   }
 
   function rejectTrustedRequest(call,stage,code,message,blocked=true) {
@@ -74,7 +77,7 @@
       bytes=await readResponse(call,resp,headers,attempt);
     } catch (err) {
       const message=String(err?.message || err);
-      if (trustedBudgetError(message)) call.failures.response??={code:'budget',message};
+      if (live() && classifyException(true,false,'',message)==='budget') call.failures.response??={code:'budget',message};
       throw err;
     }
     if (!live()) throw Error('EFFECT_CANCELLED');
@@ -162,10 +165,10 @@
     cancelBrokerEffect(ef.id);
     if (receipt && code && confirmResponse(ef,receipt,'failed',code)) {
       reportResponseFailure(ef,receipt,message);
-    } else if (message.includes('WASM_BROKER_DENIED')) deliverError(ef.id,'denied',message);
-    else if (trustedBudgetError(message)) deliverError(ef.id,'budget',message);
-    else if (receipt) deliverError(ef.id,'protocol','JS capability threw after neutral HTTP response without matching failed rule: '+message);
-    else deliverError(ef.id,'unavailable',message);
+    } else {
+      const reason=classifyException(true,Boolean(receipt),code,message);
+      deliverError(ef.id,reason,reason==='protocol'?'JS capability threw after neutral HTTP response without matching failed rule: '+message:message);
+    }
   }
 
   async function runJsCapability(ef,bindingName,capSpec,route,ctrl) {

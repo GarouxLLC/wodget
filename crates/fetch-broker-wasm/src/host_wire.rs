@@ -12,6 +12,7 @@ use crate::{
 };
 use wodget_dom_vocab::host::*;
 mod controls;
+mod network;
 mod range;
 mod routes;
 mod scripts;
@@ -233,6 +234,9 @@ impl Channel {
         if r.u32()? as usize != r.0.len() {
             return Err(ERR_BAD_INPUT_LEN);
         }
+        if tag == NETWORK_PLAN && !self.is_bound() && !self.disposed {
+            return network::plan(r, out);
+        }
         if tag == BIND {
             self.end_early_swaps();
             return self.bind(r, out, access.operations(), router);
@@ -444,6 +448,10 @@ impl Channel {
             Some(CONTROL) => {
                 r.byte()?;
                 controls::decide(r, out)
+            }
+            Some(PROVIDER_RESULT | PROVIDER_FAILURE | REQUEST_EXCEPTION) => {
+                let kind = r.byte()?;
+                network::classify(kind, r, out)
             }
             Some(SERVICE) => {
                 r.byte()?;

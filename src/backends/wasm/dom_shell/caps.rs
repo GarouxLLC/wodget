@@ -48,7 +48,10 @@ pub(super) const MOUNT_RESPONSE_FORMATS: &str =
 pub(super) const IMMEDIATE_COMPLETE: &str = include_str!("assets/caps/immediate_complete.mjs");
 pub(super) const IMMEDIATE_HTTP: &str = include_str!("assets/caps/immediate_http.mjs");
 pub(super) const MOUNT_RESPONSE: &str = concat!(
+    include_str!("assets/caps/immediate_response_default.mjs"),
     include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/caps/immediate_response_limits.mjs"),
+    include_str!("assets/caps/response_headers.mjs"),
     include_str!("assets/caps/immediate_request_budget.mjs"),
     include_str!("assets/caps/immediate_credential_tokens.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
@@ -61,6 +64,7 @@ pub(super) const MOUNT_RESPONSE: &str = concat!(
 );
 pub(super) const STAGED_RESPONSE: &str = concat!(
     include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/caps/response_headers.mjs"),
     include_str!("assets/staged/request_budget.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
     include_str!("assets/caps/credential_wire.mjs"),
@@ -79,8 +83,6 @@ pub(super) fn staged_http() -> String {
         .collect();
     format!(
         include_str!("assets/staged/http.mjs"),
-        WIRE_TABLE = wodget_dom_vocab::host::WIRE_TABLE,
-        MAX_WIRE_RESPONSES = wodget_dom_vocab::host::MAX_WIRE_RESPONSES,
         CAP_PACKET = wodget_dom_vocab::host::CAP_PACKET,
         CAP_NEXT = wodget_dom_vocab::host::CAP_NEXT,
         CAP_EOF = wodget_dom_vocab::host::CAP_EOF,
