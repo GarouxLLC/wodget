@@ -6,6 +6,14 @@
   for(const mode of ['focus','nested','cancelable','captureError','recursiveCapture','limit','overflow','dispose','remount']){
     const commits=[];
     const app=await mount(root,{config:'/manifest.json',onFrameCommit:e=>commits.push(e.frameApplyCount)});
+    const initial=app.getStats();
+    function previousPublication() {
+      const current=app.getStats();
+      for(const name of ['vdomNodesLive','actionsTotal','rendersTotal','stateCommitsTotal']){
+        if(current[name]!==initial[name])throw Error(mode+' published pending '+name);
+      }
+      return current.frameApplyCount;
+    }
     const button=root.querySelector('button'),input=root.querySelector('input');
     const text=button.firstChild;
     let during=null,afterInput=null,seen=null,focus=0;
@@ -13,7 +21,7 @@
     Object.defineProperty(text,'nodeValue',{configurable:true,get:native.get,set(value){
       delete this.nodeValue;
       native.set.call(this,value);
-      during=app.getStats().frameApplyCount;
+      during=previousPublication();
       input.focus();
       seen=root.querySelector('.seen').textContent;
       if(mode==='nested')button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
@@ -35,7 +43,7 @@
         const count=mode==='limit'?256:257;
         for(let i=1;i<count;i++)input.dispatchEvent(new FocusEvent('focus'));
       }
-      afterInput=app.getStats().frameApplyCount;
+      afterInput=previousPublication();
       if(mode==='dispose')app.unmount();
     }});
     previous?.click();
@@ -45,6 +53,12 @@
       faults:stats.isolatedActorFaults,frames:stats.frameApplyCount,
       terminal:stats.terminalEffectMappings,commits};
     app.unmount();
+    if(stats.frameApplyCount===1){
+      const closed=app.getStats();
+      for(const name of ['actionsTotal','rendersTotal','stateCommitsTotal']){
+        if(closed[name]!==initial[name])throw Error(mode+' lost published '+name);
+      }
+    }
     previous=button;
     rows.push({...row,children:root.childNodes.length});
   }

@@ -322,8 +322,8 @@ zero live nodes. Replacement during hydration precedes publication.
 
 Live Finish Work carries patch count, seven raw actor counters and
 effect count as u32, then render and state commit deltas as u32, a u8
-with bits 0 and 1 for DOM commit and reconciliation, and four u64 totals
-in the order above. Allowed flag values are 0, 2 and 3. Relay-enabled
+with bits 0 and 1 for DOM commit and reconciliation. Allowed flag
+values are 0, 2 and 3. Relay-enabled
 profiles append their cursor before the counted resource list. The
 fixture timer sink uses the same profile 2 reply and records handles.
 The retired fixture-only profile 1 is rejected during binding. Require
@@ -331,7 +331,22 @@ matching pinned artifacts for the live experimental wire format.
 The browser reads the whole reply before updating the public snapshot
 or invoking the hook. Live stats retain the identity of the seven-word
 telemetry array across frames. Disposal returns detached snapshots.
-The browser retains the most recent totals for disposal.
+
+Observe EFFECT_COUNTS has no payload beyond the selector. Work returns
+the active effect count as u32 and the four published u64 totals in
+the order above. This read is available during hydration, a pending
+write and an issued delivery. It never acknowledges the pending turn
+or consumes a delivery. Before the first publication, replay can
+supply the initial telemetry. Mount Cleanup (scope byte 0) and nested
+input Reject carry the final four totals before Rust drops the session.
+The browser retains that snapshot even if nobody called getStats.
+Stale carries no counters. Actor-only cleanup leaves the session live.
+
+After successful Finish, publish the raw counters, capture the commit
+hook arguments and update all resource mappings before cancelling any
+physical request. Abort listeners can synchronously read stats or
+dispatch another event. Invoke the hook with its original snapshot
+after cancellation, then start only resources still owned by the actor.
 
 The host channel copies replies into exact-length readers. For a
 reply of at most 1,024 bytes, it may reuse a reader for the same

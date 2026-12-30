@@ -490,8 +490,8 @@ mod staged {
             assert_eq!(session.dom().node_count(), 3);
             let text = FrameBuilder::new().set_text(8, "next").build();
             let next = session.prepare(b, 2, &text).unwrap();
-            let publication = session.finish(next.ticket, success(1)).unwrap();
-            assert_eq!(publication.metrics.totals, [0; 4]);
+            session.finish(next.ticket, success(1)).unwrap();
+            assert_eq!(session.published_totals(), [0; 4]);
         }
     }
 

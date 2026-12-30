@@ -2590,6 +2590,157 @@ and 30 µs. Mean time rose from 10.48 to 11.16 µs. Each profile reached
 group passed and the fresh group missed both tails. Keep the immediate
 default and the prior application and rendering misses open.
 
+## Read aggregate counters on demand after `8be7133`
+
+### Publication and cancellation
+
+Rust still computes all four aggregate totals at Finish. Transfer them
+on the existing effect-count read and on final teardown. For a live
+turn with no relay cursor or resource commands the Finish reply shrank
+from 93 to 61 bytes including its header. The read reply grew from 16
+to 48 bytes. Neither operation adds a broker call. The change trades
+32 bytes per frame for 32 bytes per stats query and one final snapshot.
+A client polling after every frame should expect no transfer saving.
+
+The first browser run exposed five failures in the strict release path.
+Confirmation still expected a four-byte count body. All callers now use
+the same exact-length reader. Another test read stats synchronously
+from an abort listener. It saw frame 2 during cancellation and frame 3
+when the handler returned. This was a real ordering difference. The
+shell now publishes the frame and unlinks every cancelled handle before
+calling abort. Hook arguments are captured before reentry. Both direct
+and confined cancellation checks passed after the change.
+
+### Diagnostic before the cancellation fix
+
+For the faster 900 of 1,000 counter samples by rank, the mean rose from
+33.64 to 42.90 µs, including 3.14 µs for Finish. The remaining 6.12 µs
+spans input (+1.01), actor (+1.94), Prepare (+1.24) and browser execution
+and publication (+1.93). These are instrumented bands over independent
+samples. They include warmup and code outside WASM. The paired fresh
+counter p95/p99 rose from 80/120 to 90/160 µs. An immediate vs immediate
+control recorded 85/160 and 85/170 µs. Sustained p95/p99 went from
+15/35 to 20/35 µs. These runs provide no evidence that reducing the
+reply by 32 bytes closed the latency gap.
+
+### Artifacts after the cancellation fix
+
+The candidate WASI broker is 349,088 bytes (126,849 gzip),
+SHA-256 `346f583af03f977afe8a6f842683b7427973a038ce7d55793b669d9f1264977c`.
+The import-free build is 330,315 bytes (119,121 gzip),
+SHA-256 `d12079bdc0f85c9eed061d43a61fe1d030324f19ef63e1e11adccdf0f54fee48`.
+All 12 immediate reference digests matched. Nine of 477 inventory pins
+changed. The minimal union contains 5,928 handwritten lines.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 171581 | 89869 | 30619 | 4010 | `e06304ac1baae517a7af3741f11f6b16877a97b5413376612ea33c40e2cd2138` |
+| 1800 | 251024 | 129368 | 41606 | 5923 | `ed86a4dc9a7f795e935a72d83b81beb443f37b4c4d9c10cfa4d8c80e975ae370` |
+| 17e0 | 304362 | 156687 | 51080 | 7058 | `ae1990545ee764eb821e46b3a71b74929c49cac9b6c211ebe1c9105e79c39cd4` |
+| 1fe0 | 383825 | 196222 | 62508 | 8971 | `99cd2f0de2f27899506ee50d0943906790d673021f9b78452e81dc6aa6040f2c` |
+
+The hot controls on this build took 3.80 ns for the version export,
+6.30 ns for output length and 85.40 ns for a full count observation
+(medians). Each measures a tight loop with the same initialized
+instance. The extra acknowledgement also validates the pending ticket,
+publishes state and hands the result back to browser code. The control
+costs cannot be substituted for its cost on a real click.
+
+### What the boundary contributes
+
+The same diagnostic can select by turn instead of ranking by duration.
+These means cover all 900 clicks after the first click on each of 100
+fresh mounts. The acknowledgement adds 3.60 µs of the observed 10.73 µs
+difference. Only 2.24 µs lies inside the Finish export interval. The
+1.36 µs includes input buffer acquisition, encoding, export wrappers and
+reading output metadata. Apply and publication include the reply copy,
+decoding and JS work. Clock reads and instrumentation add overhead.
+
+| Interval in µs | Immediate | Staged |
+| --- | ---: | ---: |
+| Input and handoff | 5.43 | 6.56 |
+| Actor | 21.26 | 23.77 |
+| Prepare IO | 1.16 | 1.67 |
+| Prepare export | 2.33 | 3.24 |
+| Apply and publication | 5.92 | 7.98 |
+| Finish IO | 0 | 1.36 |
+| Finish export | 0 | 2.24 |
+| Whole click | 36.10 | 46.83 |
+
+The actor binary is identical. The 2.51 µs difference there is a reason
+to avoid attributing every change to the new broker. Dropping Finish
+would also drop the point where a failed DOM write prevents publication.
+Keep the acknowledgement when comparing implementations.
+
+### Compatibility checks
+
+All 120 selected native broker tests, 45 compiler tests and two
+artifact audits passed, including parity across 8,192 masks. The 19
+selected Chromium cases passed. With the matched WASI broker, all
+seven adapter and two target browser tests also passed. The snapshot
+fixtures exercise a pending write, an issued delivery, reset and wide
+counters, a stale read, synchronous abort, interrupted input and
+disposal without an earlier stats query.
+
+### Enforced paired gates after the publication fix
+
+Ran the same nine groups with `WODGET_ENFORCE_6C_GATES=1`, the local
+6B reference, the candidate broker above and one test thread. All
+seven applications passed in this sample. Canvas Board remained about
+185 bytes below its cold transfer limit. Retain the earlier misses in
+the record because these timings vary across runs.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 517484 | 33.6 → 35.4 | 55.7 → 54.4 | -2.33% | 5696 → 5760 |
+| crm-board | 415480 → 433265 | 18.9 → 19.5 | 35.8 → 35.1 | -1.96% | 576 → 576 |
+| interactive-map | 416870 → 434657 | 19.3 → 19.6 | 39.7 → 39.3 | -1.01% | 768 → 768 |
+| plan-review | 418481 → 433990 | 18.1 → 18.4 | 35.2 → 38.2 | +8.52% | 768 → 768 |
+| ui-controls | 391873 → 409725 | 15.8 → 16.2 | 31.0 → 33.4 | +7.74% | 448 → 448 |
+| canvas-board | 403050 → 423018 | 18.8 → 19.0 | 35.6 → 37.9 | +6.46% | 576 → 576 |
+| viz-force-graph | 422019 → 439805 | 19.7 → 19.7 | 39.8 → 36.3 | -8.79% | 1024 → 1024 |
+
+| Interaction | Mount p95, ms | Interaction p95, µs | Interaction p99, µs |
+| --- | ---: | ---: | ---: |
+| Two actors | 32.365 → 31.075 | **85 → 90** | 125 → 135 |
+| One actor | 32.755 → 30.735 | **90 → 100** | **160 → 210** |
+| Eight actors | **31.125 → 35.655** | **75 → 80** | 145 → 115 |
+| 32 actors | 55.080 → 57.755 | **85 → 100** | **115 → 130** |
+| 64 actors | 129.675 → 129.500 | **105 → 115** | 215 → 155 |
+| 32 actors, dense | 59.855 → 61.990 | 1095 → 870 | 1350 → 1180 |
+| 100,000 sustained clicks | — | 15 → 15 | 35 → 30 |
+
+Bold entries missed the thresholds. The sustained mean rose from
+10.76 to 11.25 µs (+4.6%). Both profiles ended at 100,002 frames,
+640 KiB peak WASM memory and zero active mappings. For two actors the
+first click p95 rose from 125 to 135 µs and later clicks measured
+65 and 60 µs. Those distributions overlap. Their percentiles cannot
+be added to predict the whole sample.
+
+| Fixture | Median, ms | p95, ms | p99, ms | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Grid 1,000 | 2.935 → 2.910 | 4.055 → 3.800 | 6.275 → 4.310 | 2624 → 2752 |
+| List 100 | 1.205 → 1.225 | 1.760 → 1.745 | 3.200 → 2.565 | 640 → 640 |
+| List 500 | 5.405 → 5.505 | 6.715 → 6.740 | 7.800 → 7.850 | 1600 → 1664 |
+| List 2,000 | 22.795 → 23.070 | 27.215 → 25.980 | 32.435 → 30.195 | 5312 → 5568 |
+
+The renderer trace measured click to first Paint end at 404/760/901
+and 418/787/968 µs for median/p95/p99. Compile and attach median/p95
+in ms went from 14.027/15.802 to 14.087/15.979 for CSR and from
+16.702/17.758 to 16.856/18.502 for SSR. All three comparisons passed.
+
+| Startup | Median, ms | p95, ms | Cold gzip, bytes | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: |
+| CSR | 15.7 → 16.1 | 38.3 → 34.0 | 390794 → 408647 | 640 → 640 |
+| SSR | 15.9 → 16.6 | 34.2 → 36.1 | 427232 → 439862 | 640 → 640 |
+| Site | 56.6 → 56.9 | 80.0 → 82.6 | 651858 → 665478 | 1984 → 1984 |
+
+Seven groups passed and two failed (fresh clicks and actor scaling).
+The suite returned status 101. Keep the immediate bundle as default.
+The most repeatable remaining interaction cost is on the short,
+sparse traces. Profile the Prepare and Finish transactions there
+without adding a warmup loop to the acceptance fixture.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

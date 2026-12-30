@@ -77,7 +77,6 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
       const intents=work.u();
       work.take(8);
       guard([0,2,3].includes(work.y()));
-      for(let i=0;i<4;i++)work.total();
       const count=work.u(),timers=[];
       guard(count===intents);
       for(let j=0;j<count;j++){

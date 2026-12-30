@@ -42,6 +42,11 @@ class Read {
     guard(high<=0x1fffff);
     return low+high*4294967296;
   }
+  totals(){
+    const values=[this.total(),this.total(),this.total(),this.total()];
+    this.end();
+    return values;
+  }
   u(){const n=this.view.getUint32(this.pos,true);this.pos+=4;return n;}
   short(){const n=this.view.getUint16(this.pos,true);this.pos+=2;return n;}
   y(){return this.view.getUint8(this.pos++);}
@@ -206,11 +211,12 @@ class HostChannel {
       a[p+65]=cancelable?1:0;
       a.set(bytes,p+66);
     });
-    r.end();
-    return r.tag===WORK;
+    return r;
   }
   counts(){
-    return this.#call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
+    const r=this.#call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
+    guard(r.tag===WORK);
+    return {pending:r.u(),totals:r.totals()};
   }
   retire(owner){
     return this.#call(DISPOSE,25,(v,a,p)=>{a[p]=1;a.set(owner,p+1);v.setUint32(p+21,0,true);});

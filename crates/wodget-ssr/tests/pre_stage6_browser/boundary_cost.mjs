@@ -19,7 +19,7 @@
   try {
     // WHST v1 Observe(EFFECT_COUNTS). The counters have no live effects.
     const request = new Uint8Array([87,72,83,84,1,0,4,0,1,0,0,0,2]);
-    const reply = new Uint8Array(16);
+    const reply = new Uint8Array(48);
     const view = new DataView(reply.buffer);
     const input = ex.broker_host_input_ptr, step = ex.broker_host_step;
     const offset = ex.broker_output_ptr, length = ex.broker_output_len;
@@ -34,15 +34,15 @@
       const start = offset();
       reply.set(bytes.subarray(start, start + reply.length));
       if (view.getUint32(0,true) !== 0x54534857 || view.getUint16(4,true) !== 1 ||
-          view.getUint16(6,true) !== 104 || view.getUint32(8,true) !== 4 ||
+          view.getUint16(6,true) !== 104 || view.getUint32(8,true) !== 36 ||
           view.getUint32(12,true) !== 0) throw Error('unexpected effect count');
       return reply.length;
     }
     effectCounts();
     const controls = [
       ['version', ex.broker_host_abi_version, 1],
-      ['outputLength', length, 16],
-      ['effectCounts', effectCounts, 16],
+      ['outputLength', length, reply.length],
+      ['effectCounts', effectCounts, reply.length],
     ];
     const times = {version:[], outputLength:[], effectCounts:[]};
     // Time batches to avoid quantizing individual calls to the browser clock.

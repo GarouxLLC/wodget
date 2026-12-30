@@ -1,7 +1,10 @@
 
-  function releaseResource(slot,id,cancel=false){
+  function unlinkResource(slot,id){
     slot.resources.delete(id);
     if(hostStep)hostStep.release(id);
+  }
+
+  function cleanupResource(id,cancel){
     if(cancel){
       cancelBrokerEffect(id);
       const ctrl=inFlightCtrl.get(id);
@@ -13,6 +16,11 @@
     timers.delete(id);
   }
 
+  function releaseResource(slot,id,cancel=false){
+    unlinkResource(slot,id);
+    cleanupResource(id,cancel);
+  }
+
   function clearActorEffects(actorIdx){
     const slot=actorSlots[actorIdx];
     if(slot)for(const id of slot.resources)releaseResource(slot,id,true);
@@ -22,14 +30,7 @@
     for(const slot of actorSlots)clearActorEffects(slot.idx);
   }
 
-  function effectStats(disposed){
-    let n=0;
-    if(!disposed && hostStep){
-      const r=hostStep.counts();
-      guard(r.tag===WORK);
-      n=r.u();
-      r.end();
-    }
+  function effectStats(disposed,n){
     const live=disposed?0:actorSlots.reduce((sum,s)=>sum+s.resources.size,0);
     return {activeEffectMappings:n,localToShellMappings:n,persistentEffectMappings:n,
       terminalEffectMappings:Math.max(0,n-live),orphanedLocalMappings:Math.max(0,live-n)};
@@ -88,11 +89,12 @@
   function deliverError(id,code,message){return deliverHost(id,HOST_FAILURE,code,message);}
 
   function reserveResources(slot,effects){
-    // Reserve handles before any hook can reenter and cancel them.
+    // Publish every mapping before a synchronous abort can reenter.
     for(const [kind,id] of effects){
-      if(kind===2)releaseResource(slot,id,true);
+      if(kind===2)unlinkResource(slot,id);
       else {hostStep.reserve(id);slot.resources.add(id);}
     }
+    for(const [kind,id] of effects)if(kind===2)cleanupResource(id,true);
   }
 
   function startResources(slot,effects,triggerEvent){

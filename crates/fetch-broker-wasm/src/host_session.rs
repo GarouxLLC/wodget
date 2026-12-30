@@ -61,7 +61,6 @@ pub struct FrameMetrics {
     pub commit_delta: u32,
     pub dom_commit: bool,
     pub reconcile: bool,
-    pub totals: [u64; 4],
 }
 
 impl FrameMetrics {
@@ -89,7 +88,6 @@ impl FrameMetrics {
                 || frame.effect_count != 0
                 || render_delta != 0
                 || commit_delta != 0,
-            totals: *totals,
         }
     }
 }
@@ -368,6 +366,12 @@ impl HostSession {
     }
     pub(crate) fn effect_count(&self) -> usize {
         self.effects.len()
+    }
+
+    /// The last published counters, even during a pending write or
+    /// after an individual actor retires. A read never advances a turn.
+    pub fn published_totals(&self) -> [u64; 4] {
+        self.totals
     }
 
     pub(crate) fn applying(&self, ticket: Ticket) -> bool {

@@ -2,6 +2,7 @@
   let hostStep=null, frameActive=false, maxHostFrame=0, maxHostCommands=0;
   const hostMetrics={calls:0,copied:0};
   const observations=[];
+  let closedTotals=null;
   // Nested native input is queued until acknowledgement, so this belongs
   // exclusively to the active frame and can be cleared at either exit.
   const frameSync=new Map();
@@ -20,7 +21,10 @@
     try{
       const slot=actorSlots[actor],owner=slot.binding,listener=slot.listeners.get(key);
       const type=within===null?name:'focuswithin';
-      if(!hostStep.nested(activeTicket,owner,lid,observations.length,event?.cancelable,type)){
+      const r=hostStep.nested(activeTicket,owner,lid,observations.length,event?.cancelable,type);
+      if(r.tag===REJECT)closedTotals=r.totals();
+      else r.end();
+      if(r.tag!==WORK){
         interrupted=true;
         return true;
       }
@@ -102,7 +106,15 @@
     observations.length=0;
     const step=hostStep;
     hostStep=null;
-    if(step)step.dispose();
+    if(!step)return;
+    const r=step.dispose();
+    if(r.tag===CLEANUP){
+      guard(r.y()===0);
+      closedTotals=r.totals();
+    }else{
+      guard(r.tag===STALE);
+      r.end();
+    }
   }
 
   function canClearFaultRoot(root,actor){
@@ -146,9 +158,7 @@
     }
     // A lost acknowledgement or ambiguous live ownership fences the
     // entire session before any disposal callback can reenter it.
-    const step=hostStep;
-    hostStep=null;
-    try{if(step)step.dispose();}catch{}
+    try{disposeFrameSession();}catch{}
     for(const other of actorSlots){
       try{quarantineActor(other,err);}catch(failure){recordError('quarantine',String(failure));}
     }

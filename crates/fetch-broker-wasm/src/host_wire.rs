@@ -257,13 +257,23 @@ impl Channel {
                     out.push(1);
                     binding(out, owner);
                 } else {
-                    self.dispose();
                     out.push(0);
+                    Self::totals(session, out);
+                    self.dispose();
                 }
                 Ok(CLEANUP)
             }
             _ => Err(ERR_INVALID_TAG),
         }
+    }
+
+    fn totals(session: &HostSession, out: &mut Vec<u8>) {
+        out.extend_from_slice(
+            session
+                .published_totals()
+                .map(u64::to_le_bytes)
+                .as_flattened(),
+        );
     }
 
     fn dispose(&mut self) {
@@ -354,6 +364,15 @@ impl Channel {
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
+            // The same read-only snapshot is available during hydration,
+            // a pending DOM write and an outstanding actor delivery.
+            Some(EFFECT_COUNTS) => {
+                r.byte()?;
+                r.end()?;
+                out.extend((session.effect_count() as u32).to_le_bytes());
+                Self::totals(session, out);
+                Ok(WORK)
+            }
             Some(NESTED_INPUT) if !session.holding() => {
                 r.byte()?;
                 let ticket = r.ticket()?;
@@ -374,6 +393,7 @@ impl Channel {
                 }
                 // No subsequent FINISH may publish the interrupted frame,
                 // even if the browser drops the rejection.
+                Self::totals(session, out);
                 self.dispose();
                 Ok(REJECT)
             }
@@ -528,11 +548,6 @@ impl Channel {
                     },
                 )
             }
-            EFFECT_COUNTS => {
-                r.end()?;
-                out.extend((session.effect_count() as u32).to_le_bytes());
-                Ok(WORK)
-            }
             _ => Err(ERR_PROTOCOL),
         }
     }
@@ -649,7 +664,7 @@ impl Channel {
         issued: &mut Option<DeliveryKey>,
         serial: &mut u64,
     ) -> Result<u16, i32> {
-        if issued.is_some() && r.0.first() != Some(&EFFECT_COUNTS) {
+        if issued.is_some() {
             return Ok(STALE);
         }
         match r.byte()? {
@@ -730,10 +745,6 @@ impl Channel {
                 if !session.body(id, seq, phase, r.payload()?, out)? {
                     return Ok(STALE);
                 }
-            }
-            EFFECT_COUNTS => {
-                r.end()?;
-                out.extend((session.effect_count() as u32).to_le_bytes());
             }
             _ => return Err(ERR_INVALID_TAG),
         }
@@ -830,7 +841,6 @@ impl Channel {
                 out.extend(m.render_delta.to_le_bytes());
                 out.extend(m.commit_delta.to_le_bytes());
                 out.push(u8::from(m.dom_commit) | (u8::from(m.reconcile) << 1));
-                out.extend_from_slice(m.totals.map(u64::to_le_bytes).as_flattened());
                 if let Some((drain, router)) = relay {
                     let cursor = drain.enqueue(
                         ticket.binding,

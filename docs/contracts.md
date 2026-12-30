@@ -381,8 +381,12 @@ admission, including denying `print_page`):
   keeping intents and telemetry private. Only the exact pending ticket and
   full applied count publish ownership. Rust computes per-actor counter
   deltas, reconciliation and DOM commit flags, and the four cross-actor
-  totals at that same transition. The browser publishes a fully decoded
-  reply and invokes the existing commit hook once. A WFRM suffix
+  totals at that same transition. A stats read observes the published
+  totals and active effects together, even during a pending write.
+  Session disposal and nested rejection preserve the last totals.
+  The browser publishes the decoded counters and resource mappings
+  before synchronous abort callbacks and invokes the existing commit
+  hook once with the captured frame values. A WFRM suffix
   must contain exactly seven complete little-endian words. No prefix
   or trailing bytes can publish it. Every byte of the 36-byte ticket
   participates in the acknowledgement. The browser snapshots each

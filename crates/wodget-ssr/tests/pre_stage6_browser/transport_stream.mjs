@@ -25,10 +25,13 @@
       route.neutral_responses=[{status:200,headers:{'x-test':'local'},
         verdict:'applied',completion:{tag:'end'}}];
     }
-    let calls=0,reader,cancels=0;
+    let calls=0,reader,cancels=0,atAbort;
     const fetcher=async(url,options)=>{
       if(!new URL(url,location.href).pathname.endsWith('/chat'))return fetch(url,options);
       calls++;
+      if(mode==='cancel')options.signal.addEventListener('abort',()=>{
+        atAbort=app.getStats();
+      },{once:true});
       return new Response(new ReadableStream({start(c){
         reader=c;
         const data=new TextEncoder().encode('{"text":"🌱"}\n{"text":"x"}');
@@ -53,6 +56,12 @@
       await pause();
     }
     const s=app.getStats();
+    if(mode==='cancel'){
+      for(const key of ['frameApplyCount','patchTotal','actionsTotal','rendersTotal','stateCommitsTotal',
+        'activeEffectMappings','terminalEffectMappings','orphanedLocalMappings']){
+        if(atAbort?.[key]!==s[key])throw Error('inconsistent abort snapshot '+key+': '+atAbort?.[key]+' vs '+s[key]);
+      }
+    }
     summaries.push({mode,confined,calls,cancels,items:s.streamItems,active:s.activeEffectMappings,terminal:s.terminalEffectMappings,
       errors:s.lastErrors,completed:s.wasmCapCalls,faults:s.isolatedActorFaults,received:root.textContent.includes('🌱x')});
     app.unmount();

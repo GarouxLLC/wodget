@@ -166,10 +166,7 @@
 
   async function confirmHydration(prefix,consumed,savedFocus){
     const step=hostStep;
-    const r=step.counts();
-    guard(r.tag===WORK);
-    const pending=r.u();
-    r.end();
+    const {pending}=step.counts();
     assertStrictQueueWithinBounds();
     const receipt=Object.freeze({version:1,prefix,consumed:Object.freeze(consumed),pending});
     if(confirmReplay(receipt)!==true)throw Error('SSR replay not confirmed');

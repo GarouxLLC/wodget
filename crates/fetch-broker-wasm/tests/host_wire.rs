@@ -17,6 +17,13 @@ fn counted(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
+fn check_counts(b: &mut Broker, effects: u32, totals: [u64; 4]) {
+    let mut body = effects.to_le_bytes().to_vec();
+    body.extend(totals.into_iter().flat_map(u64::to_le_bytes));
+    assert_eq!(b.host_step_bytes(&envelope(4, &[2])), 1);
+    assert_eq!(b.output(), envelope(104, &body));
+}
+
 fn push_name(dst: &mut Vec<u8>, name: &str, id: u32) {
     dst.extend(1u32.to_le_bytes());
     dst.extend(counted(name.as_bytes()));
@@ -113,8 +120,8 @@ fn commit_frame(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) {
 }
 fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) -> u64 {
     commit_frame(b, owner, turn, intents);
-    assert_eq!(&b.output()[97..], &[0; 4]);
-    u64::from_le_bytes(b.output()[89..97].try_into().unwrap())
+    assert_eq!(&b.output()[65..], &[0; 4]);
+    u64::from_le_bytes(b.output()[57..65].try_into().unwrap())
 }
 
 fn write(tx: u32, value: &str) -> Vec<u8> {
@@ -236,8 +243,7 @@ fn recursive_relay_keeps_atomic_batches_and_cancels_deferred_timer() {
         assert_eq!(b.host_step_bytes(&next_relay(cursor)), 1);
         assert_eq!(&b.output()[28..], &[0; 8]);
         assert_eq!(b.host_step_bytes(&next_relay(cursor)), ERR_PROTOCOL);
-        assert_eq!(b.host_step_bytes(&envelope(4, &[2])), 1);
-        assert_eq!(b.output(), envelope(104, &[0; 4]));
+        check_counts(&mut b, 0, [0; 4]);
     }
 }
 
@@ -310,12 +316,20 @@ fn work_prefix_preserves_every_counter_after_a_truncated_finish() {
     expected.extend(1u32.to_le_bytes());
     expected.extend_from_slice(&counters[20..28]);
     expected.push(3);
-    for start in [0, 16, 20, 24] {
-        expected.extend_from_slice(&counters[start..start + 4]);
-        expected.extend([0; 4]);
-    }
     expected.extend([1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]);
     assert_eq!(b.output(), envelope(104, &expected));
+    let totals = [0, 16, 20, 24].map(|start| {
+        u64::from(u32::from_le_bytes(
+            counters[start..start + 4].try_into().unwrap(),
+        ))
+    });
+    check_counts(&mut b, 1, totals);
+    let mut detached = vec![0];
+    detached.extend(totals.into_iter().flat_map(u64::to_le_bytes));
+    assert_eq!(b.host_step_bytes(&envelope(5, &[0; 5])), 1);
+    assert_eq!(b.output(), envelope(108, &detached));
+    assert_eq!(b.host_step_bytes(&envelope(4, &[2])), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
 }
 
 #[test]
@@ -344,7 +358,7 @@ fn timer_disclosed_only_on_matching_finish() {
     assert_eq!(b.dom_state().unwrap().node_count(), 1);
     assert_eq!(b.output()[6], 104);
     assert_eq!(
-        &b.output()[89..],
+        &b.output()[57..],
         &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
     );
     assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
@@ -454,6 +468,7 @@ fn range_keeps_the_validated_attribute_name_and_host_listener() {
 fn published_counters_are_actor_local_and_reset_without_losing_the_sibling() {
     let (mut b, owner) = relay_session();
     let sibling = b.output()[16..36].to_vec();
+    let mut previous = [0; 4];
     let mut publish =
         |binding: &[u8], turn: u64, counters: [u32; 7], expected: [u32; 3], totals: [u64; 4]| {
             let mut frame = b"MRFW".to_vec();
@@ -466,6 +481,7 @@ fn published_counters_are_actor_local_and_reset_without_losing_the_sibling() {
             assert_eq!(b.host_step_bytes(&envelope(2, &input)), 1);
             assert_eq!(b.output()[6], 102);
             let mut ack = b.output()[12..48].to_vec();
+            check_counts(&mut b, 0, previous);
             ack.extend([0; 5]);
             let valid = envelope(3, &ack);
             ack[28] ^= 1;
@@ -478,11 +494,12 @@ fn published_counters_are_actor_local_and_reset_without_losing_the_sibling() {
             work.extend(expected[0].to_le_bytes());
             work.extend(expected[1].to_le_bytes());
             work.push(expected[2] as u8);
-            work.extend(totals.into_iter().flat_map(u64::to_le_bytes));
             work.extend([0; 12]);
             assert_eq!(b.output(), envelope(104, &work));
             assert_eq!(b.host_step_bytes(&valid), 1);
             assert_eq!(b.output(), envelope(106, &[]));
+            check_counts(&mut b, 0, totals);
+            previous = totals;
         };
     let max = u64::from(u32::MAX);
     publish(
@@ -591,7 +608,7 @@ fn interrupted_writes_cannot_publish_even_if_the_rejection_is_ignored() {
         input.push(cancelable);
         input.extend(name.as_bytes());
         assert_eq!(b.host_step_bytes(&envelope(4, &input)), 1);
-        assert_eq!(b.output(), envelope(107, &[]));
+        assert_eq!(b.output(), envelope(107, &[0; 32]));
         finish.extend([1, 0, 0, 0, 0]);
         assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
         assert_eq!(b.output(), envelope(106, &[]));
@@ -615,7 +632,7 @@ fn live_csr_empty_frame_and_rejected_rebind() {
     let mut finish = broker.output()[12..48].to_vec();
     finish.extend([0; 5]);
     assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
-    assert_eq!(broker.output(), envelope(104, &[0; 81]));
+    assert_eq!(broker.output(), envelope(104, &[0; 49]));
     assert_eq!(broker.host_step_bytes(&envelope(2, &body)), 1);
     assert_eq!(broker.output(), envelope(106, &[]));
 }
@@ -627,7 +644,6 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     assert_eq!(broker.host_step_bytes(&request), 1);
     let owner = broker.output()[16..36].to_vec();
     let fire = envelope(4, &[1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    let counts = envelope(4, &[2]);
     assert_eq!(
         broker.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
         1
@@ -638,11 +654,10 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
     assert_eq!(broker.output()[56], 3, "patch commits and reconciles");
     assert_eq!(
-        &broker.output()[89..],
+        &broker.output()[57..],
         &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
     );
-    assert_eq!(broker.host_step_bytes(&counts), 1);
-    assert_eq!(broker.output(), envelope(104, &[1, 0, 0, 0]));
+    check_counts(&mut broker, 1, [0; 4]);
     let mut gap = fire.clone();
     gap[17] = 2;
     assert_eq!(broker.host_step_bytes(&gap), ERR_PROTOCOL);
@@ -661,8 +676,7 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     );
     assert_eq!(broker.host_step_bytes(&fire), 1);
     assert_eq!(broker.output(), envelope(106, &[]));
-    assert_eq!(broker.host_step_bytes(&counts), 1);
-    assert_eq!(broker.output(), envelope(104, &[0; 4]));
+    check_counts(&mut broker, 0, [0; 4]);
 
     // No unkeyed event, relay reply or other ordinal can consume this grant.
     let mut body = owner.clone();
@@ -863,7 +877,7 @@ fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirm
         assert!(b.hydration_mark_actor_bound(0) < 0);
         assert_eq!(b.host_step_bytes(&envelope(3, &ack)), 1);
         assert_eq!(b.dom_state().unwrap().node_count(), 1);
-        assert_eq!(&b.output()[89..], &[0; 4]);
+        assert_eq!(&b.output()[57..], &[0; 4]);
         assert_eq!(b.hydration_mark_actor_bound(0), 1);
         assert_eq!(b.host_step_bytes(&held), 1);
         assert_eq!(b.output(), envelope(106, &[]));
@@ -1263,7 +1277,7 @@ fn session_with_table(driver: u8, kind: u8, table: &[u8]) -> Broker {
     effect.extend(counted(b"save"));
     effect.extend(counted(b"{}"));
     commit_frame(&mut b, &owner, 1, &[effect]);
-    assert_eq!(&b.output()[97..107], &[1, 0, 0, 0, 4, 0, 24, 0, 0, 0]);
+    assert_eq!(&b.output()[65..75], &[1, 0, 0, 0, 4, 0, 24, 0, 0, 0]);
     b
 }
 

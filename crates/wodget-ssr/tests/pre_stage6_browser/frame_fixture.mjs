@@ -9,23 +9,23 @@ function checkReplyLifetime(){
     broker_host_abi_version:()=>ABI,
     broker_host_input_ptr:()=>32,
     broker_host_step(){
-      const view=new DataView(memory.buffer,base,16);
+      const view=new DataView(memory.buffer,base,48);
       view.setUint32(0,0x54534857,true);
       view.setUint16(4,ABI,true);
       view.setUint16(6,kind,true);
-      view.setUint32(8,4,true);
+      view.setUint32(8,kind===WORK?36:4,true);
       view.setUint32(12,value,true);
+      if(kind===WORK)view.setUint32(20,1,true);
       return 1;
     },
     broker_output_ptr:()=>base,
-    broker_output_len:()=>16,
+    broker_output_len:()=>kind===WORK?48:16,
   },metrics);
   const prepare=()=>channel.prepare(new Uint8Array(20),1n,new Uint8Array());
   const pending=prepare();
   kind=WORK;value=2;
   const observed=channel.counts();
-  guard(observed.tag===WORK && observed.u()===2);
-  observed.end();
+  guard(observed.pending===2 && observed.totals[0]===4294967296);
   guard(pending.tag===APPLY && pending.u()===1);
   pending.end();
   for(const change of ['same','move','grow']){
