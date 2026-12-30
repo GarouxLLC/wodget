@@ -362,11 +362,23 @@ struct WasmServeActorModule {
 }
 
 #[derive(serde::Deserialize)]
+struct WasmServeAdapterModule {
+    #[serde(default)]
+    module: String,
+    #[serde(default)]
+    bytes: usize,
+    #[serde(default)]
+    sha256: String,
+}
+
+#[derive(serde::Deserialize)]
 struct WasmServeRuntime {
     #[serde(default)]
     wir: Option<String>,
     #[serde(default)]
     actor_modules: Option<Vec<WasmServeActorModule>>,
+    #[serde(default)]
+    adapters: BTreeMap<String, WasmServeAdapterModule>,
 }
 
 #[derive(serde::Deserialize)]
@@ -403,6 +415,7 @@ struct WasmGenerationMeta {
     routes: Vec<crate::web::navigation::Plan>,
     wasm_csp: String,
     wir_files: Option<BTreeSet<String>>,
+    adapter_files: BTreeMap<String, (usize, String)>,
     published_files: BTreeSet<String>,
     asset_paths: Vec<String>,
     asset_index: BTreeMap<String, IndexedAssetEntry>,
@@ -572,6 +585,23 @@ fn build_wasm_generation_meta(
         };
 
     let wir_files = parsed_manifest.as_ref().map(extract_manifest_wir_files);
+    let mut adapter_files: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    if let Some(rt) = parsed_manifest.as_ref().and_then(|m| m.runtime.as_ref()) {
+        for adapter in rt.adapters.values() {
+            let cleaned = adapter.module.trim_start_matches("./");
+            if crate::artifacts::portable_path(cleaned)
+                && cleaned.ends_with(".mjs")
+                && adapter.bytes > 0
+                && adapter.sha256.len() == 64
+                && adapter
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            {
+                adapter_files.insert(cleaned.to_owned(), (adapter.bytes, adapter.sha256.clone()));
+            }
+        }
+    }
     let published_files: BTreeSet<String> = parsed_manifest
         .as_ref()
         .map(|m| m.published_files.iter().cloned().collect())
@@ -593,6 +623,7 @@ fn build_wasm_generation_meta(
         routes,
         wasm_csp,
         wir_files,
+        adapter_files,
         published_files,
         asset_paths,
         asset_index,
@@ -1035,6 +1066,18 @@ fn resolve_wasm_resource_locked(
             return Some(("application/json; charset=utf-8".to_owned(), body));
         }
         _ => {}
+    }
+
+    // 3b. Manifest-declared lazy adapter ES modules (e.g. `adapters/*.mjs`),
+    //     verified against manifest byte length and SHA-256 digest.
+    if let Some((expected_bytes, expected_sha)) = meta.adapter_files.get(rel_path) {
+        let body = source
+            .read_entry(rel_path, MAX_TEXT_BYTES, Some(diag))
+            .ok()??;
+        if body.len() != *expected_bytes || crate::artifacts::digest(&body) != *expected_sha {
+            return None;
+        }
+        return Some(("text/javascript; charset=utf-8".to_owned(), body));
     }
 
     // 4. Cached-index single-asset read + single-asset integrity verification (Finding 8):

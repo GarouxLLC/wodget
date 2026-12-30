@@ -183,11 +183,16 @@ fn stage_runtime_dir() -> PathBuf {
                 "wasm32-wasip1",
                 "actor_wasm_runtime.wasm",
             );
-            let broker = read_prebuilt_wasm(
-                "crates/fetch-broker-wasm",
-                "wasm32-wasip1",
-                "fetch_broker_wasm.wasm",
-            );
+            let broker = if env::var_os("WODGET_TEST_STAGED_HOST").is_some() {
+                fs::read(env::var_os("WODGET_BROKER_WASM").expect("staged broker path"))
+                    .expect("read staged broker")
+            } else {
+                read_prebuilt_wasm(
+                    "crates/fetch-broker-wasm",
+                    "wasm32-wasip1",
+                    "fetch_broker_wasm.wasm",
+                )
+            };
             fs::write(dir.join("actor_wasm_runtime.wasm"), &actor).unwrap();
             fs::write(dir.join("fetch_broker_wasm.wasm"), &broker).unwrap();
             dir
@@ -204,6 +209,7 @@ fn compile_scoped_ssr_bundle() -> wodget::wasm::WasmBundle {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: false,
             ..WasmEmitOptions::default()
         },
@@ -1010,9 +1016,26 @@ fn serve_csr_wasm_bundle(
 ) -> BTreeMap<String, (String, Vec<u8>)> {
     let mut routes: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
     // As in the SSR fixtures, validate and pin the exact local binaries served below.
-    bundle
-        .attach_runtime_dir(&stage_runtime_dir())
-        .expect("attach local CSR runtimes");
+    if env::var_os("WODGET_TEST_STAGED_HOST").is_some()
+        && !bundle.manifest.dom_shell_features.has_per_actor_isolation
+    {
+        let dir = unique_temp_dir("shared");
+        for (name, krate) in [
+            ("actor_wasm_runtime.wasm", "actor-wasm-runtime"),
+            ("fetch_broker_wasm.wasm", "fetch-broker-wasm"),
+        ] {
+            fs::write(
+                dir.join(name),
+                read_prebuilt_wasm(&format!("crates/{krate}"), "wasm32-wasip1", name),
+            )
+            .unwrap();
+        }
+        bundle.attach_runtime_dir(&dir).expect("shared runtime");
+    } else {
+        bundle
+            .attach_runtime_dir(&stage_runtime_dir())
+            .expect("attach local CSR runtimes");
+    }
 
     let index_html = format!(
         r#"<!DOCTYPE html>
@@ -1247,6 +1270,7 @@ app "NamedAndMultiSurfaceCsr" {
         &WasmEmitOptions {
             enable_ssr: false,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: true,
             ..WasmEmitOptions::default()
         },
@@ -1261,6 +1285,7 @@ app "NamedAndMultiSurfaceCsr" {
         &WasmEmitOptions {
             enable_ssr: false,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: false,
             ..WasmEmitOptions::default()
         },
@@ -1289,6 +1314,7 @@ app "NamedAndMultiSurfaceCsr" {
         &WasmEmitOptions {
             enable_ssr: false,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: true,
             ..WasmEmitOptions::default()
         },
@@ -1303,6 +1329,7 @@ app "NamedAndMultiSurfaceCsr" {
         &WasmEmitOptions {
             enable_ssr: false,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: true,
             ..WasmEmitOptions::default()
         },
@@ -1740,6 +1767,7 @@ app "DeferredLiveReplay" {
         &WasmEmitOptions {
             enable_ssr: true,
             per_actor_isolation: true,
+            staged_isolation: env::var_os("WODGET_TEST_STAGED_HOST").is_some(),
             minify_js: false,
             ..WasmEmitOptions::default()
         },
@@ -1868,6 +1896,17 @@ app "DeferredLiveReplay" {
                     plain[k] = (...args) => { counters.singleStoreUpdates += 1; return val(...args); };
                   } else if (typeof val === 'function' && k === 'broker_validate_frame') {
                     plain[k] = (...args) => { counters.validatedFrames += 1; return val(...args); };
+                  } else if (typeof val === 'function' && k === 'broker_host_step') {
+                    plain[k] = (...args) => {
+                      const rc = val(...args);
+                      // Count WHST APPLY replies, never requests or unrelated broker work.
+                      if (rc === 1 && exportsObj.broker_output_len() >= 12) {
+                        const header = new DataView(exportsObj.memory.buffer, exportsObj.broker_output_ptr(), 12);
+                        if (header.getUint32(0, true) === 0x54534857 && header.getUint16(6, true) === 102)
+                          counters.validatedFrames += 1;
+                      }
+                      return rc;
+                    };
                   } else {
                     plain[k] = val;
                   }
@@ -1876,6 +1915,7 @@ app "DeferredLiveReplay" {
               };
 
               const origInst = WebAssembly.instantiate;
+              let stagedHost = false;
               const runBlockedScenario = async (omitBatch) => {
                 const root = cloneSsr();
                 tamperSlot(root, 'live_slot');
@@ -1891,7 +1931,9 @@ app "DeferredLiveReplay" {
                 WebAssembly.instantiate = async function(modOrBytes, imports) {
                   const res = await origInst.call(WebAssembly, modOrBytes, imports);
                   const inst = res.instance || res;
-                  if (inst.exports && typeof inst.exports.broker_validate_frame === 'function') {
+                  if (inst.exports && (typeof inst.exports.broker_validate_frame === 'function' ||
+                      typeof inst.exports.broker_host_step === 'function')) {
+                    stagedHost = typeof inst.exports.broker_host_step === 'function';
                     const plainBroker = wrapExports(inst.exports, counters, false);
                     return res.instance ? { module: res.module, instance: { exports: plainBroker } } : { exports: plainBroker };
                   }
@@ -1925,8 +1967,20 @@ app "DeferredLiveReplay" {
                 };
                 try {
                   const mountProm = mount(root, { config: '/manifest.json' });
-                  for (let i = 0; i < 150 && !gatePaused; i++) await sleep(20);
+                  // WHST restores a transaction in one batch. An incomplete
+                  // actor must fail before the next actor or any single writes.
+                  let failed = false;
+                  mountProm.catch(() => { failed = true; });
+                  for (let i = 0; i < 150 && !gatePaused && !failed; i++) await sleep(20);
                   releaseGate();
+                  if (omitBatch && stagedHost) {
+                    try { (await mountProm).unmount(); }
+                    catch (err) {
+                      return { rejected: true, gatePaused, actorMounts, counters,
+                        announced: Boolean(root.querySelector('.new-live-root')), error: String(err) };
+                    }
+                    throw new Error('staged recovery accepted a missing batch export');
+                  }
                   const handle = await mountProm;
                   const liveSlotEl = root.querySelector('[data-wodget-slot="live_slot"]');
                   const liveSnap = {
@@ -2047,6 +2101,7 @@ app "DeferredLiveReplay" {
               return {
                 batched,
                 multiFrame,
+                stagedHost,
                 subtest2: {
                   rejectThrew,
                   confirmCalls,
@@ -2078,13 +2133,22 @@ app "DeferredLiveReplay" {
     ];
     expected_all_live_slot.extend(expected_bulk_with_tail.iter().cloned());
 
-    // Verify BOTH Subtest 1A (standard batched production path) AND Subtest 1B (genuine 7-frame
-    // single-update path on ALREADY-CONNECTED `live_slot` with 85 pending siblings, cross-frame
-    // `beforeIsPending`, detached-subtree child `OP_REMOVE_NODE`, and pending-parent teardown!):
-    for (label, data, exp_batch, exp_single) in [
-        ("batched", &result["batched"], 1i64, 0i64),
-        ("multiFrame", &result["multiFrame"], 0i64, 7i64),
-    ] {
+    let staged = env::var_os("WODGET_TEST_STAGED_HOST").is_some();
+    assert_eq!(result["stagedHost"], staged);
+    let mut cases = vec![("batched", &result["batched"], 1i64, 0i64)];
+    if staged {
+        let missing = &result["multiFrame"];
+        assert_eq!(missing["rejected"], true, "{missing}");
+        assert_eq!(missing["actorMounts"], 4);
+        assert_eq!(missing["gatePaused"], false);
+        assert_eq!(missing["announced"], false);
+        assert_eq!(missing["counters"]["singleStoreUpdates"], 0);
+        assert_eq!(missing["counters"]["batchStoreUpdates"], 0);
+    } else {
+        // Immediate recovery alone supports the seven single-update fallback.
+        cases.push(("multiFrame", &result["multiFrame"], 0i64, 7i64));
+    }
+    for (label, data, exp_batch, exp_single) in cases {
         assert_eq!(data["gatePaused"], true, "{label}: {data}");
         assert_eq!(data["fallback"], true, "{label}: {data}");
         assert_eq!(

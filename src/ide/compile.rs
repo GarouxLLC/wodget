@@ -189,6 +189,7 @@ pub fn compile_summary(
             CompileTarget::Wasm => {
                 let options = WasmEmitOptions {
                     per_actor_isolation,
+                    staged_isolation: true,
                     ..WasmEmitOptions::default()
                 };
                 let bundle =

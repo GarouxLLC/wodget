@@ -56,6 +56,9 @@ use wodget::{
     web::profile::Profile,
 };
 
+#[path = "support/wasm_host.rs"]
+mod wasm_host;
+
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -86,6 +89,21 @@ fn unminified_options() -> WasmEmitOptions {
     WasmEmitOptions {
         minify_js: false,
         ..WasmEmitOptions::default()
+    }
+}
+
+// Always validate and bind the exact local bytes served by the CDP fixture.
+// Select the experimental pair before publishing any URLs to the browser.
+fn attach_browser_runtime(bundle: &mut wodget::wasm::WasmBundle, dir: &Path) {
+    let features = bundle.manifest.dom_shell_features;
+    if features.has_per_actor_isolation && std::env::var_os("WODGET_TEST_STAGED_HOST").is_some() {
+        if features.has_hydration {
+            bundle.attach_staged_ssr(dir, true).unwrap();
+        } else {
+            bundle.attach_staged_csr(dir, true).unwrap();
+        }
+    } else {
+        bundle.attach_runtime_dir(dir).unwrap();
     }
 }
 
@@ -450,6 +468,11 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             serde_json::from_str(&manifest_text).expect("valid WasmManifest");
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.target, "wasm-standalone");
+        assert_eq!(manifest.host_abi_version, Some(1), "{name}: isolated CLI");
+        let staged = wodget::wasm::RuntimeCatalog::staged().broker.unwrap();
+        let pin = &manifest.artifacts["fetch_broker_wasm.wasm"];
+        assert_eq!(pin.sha256, staged.sha256);
+        assert_eq!(pin.bytes, staged.bytes);
         assert_eq!(
             manifest.actor_isolation,
             Some(wodget::wasm::ActorIsolationMode::PerActor)
@@ -476,15 +499,28 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
         let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         let shell_code = strip_js_comments(&shell);
         assert!(shell_code.contains("export async function mount("));
+        assert!(
+            !shell_code.contains("lab-drag-overlay"),
+            "{name}: dom-shell.mjs must keep drag overlay code out of the fixed kernel"
+        );
         if manifest.dom_shell_features.has_drag {
-            assert!(shell_code.contains("data-drag-over"));
-            assert!(shell_code.contains("data-dragging"));
-            assert!(shell_code.contains("lab-drag-overlay"));
-            assert!(shell_code.contains("setPointerCapture"));
+            let drag_ref = manifest
+                .runtime
+                .adapters
+                .get("drag")
+                .expect("has_drag bundle must declare runtime.adapters.drag");
+            assert_eq!(drag_ref.module, "./adapters/drag.mjs");
+            let drag_js =
+                fs::read_to_string(out_dir.join("adapters/drag.mjs")).expect("adapters/drag.mjs");
+            assert!(drag_js.contains("data-drag-over"));
+            assert!(drag_js.contains("data-dragging"));
+            assert!(drag_js.contains("lab-drag-overlay"));
+            assert!(drag_js.contains("setPointerCapture"));
         } else {
             assert!(
-                !shell_code.contains("lab-drag-overlay"),
-                "{name}: tree-shaken dom-shell.mjs must omit unused drag overlay code"
+                !manifest.runtime.adapters.contains_key("drag")
+                    && !out_dir.join("adapters/drag.mjs").exists(),
+                "{name}: bundle without drag must emit 0 drag adapter files"
             );
         }
         for forbidden in [
@@ -598,6 +634,9 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     let compile_app = |name: &str, src: &str, pol: &str, profile: Option<&str>, use_root: bool| {
         let out_dir = out_base.join(name);
         let mut cmd = ProcessCommand::new(&wodget_bin);
+        // This test compares the CLI byte-for-byte with the immediate
+        // emitter below. Keep that rollback path independently exercised.
+        cmd.arg("--immediate-shell");
         cmd.current_dir(&repo_root);
         if let Some(p) = profile {
             cmd.arg(format!("--profile={p}"));
@@ -618,6 +657,7 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         let manifest: WasmManifest =
             serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
                 .expect("valid WasmManifest");
+        assert_eq!(manifest.host_abi_version, None);
         let wir = fs::read(out_dir.join("actor-0.wir")).expect("actor-0.wir");
         let total_wir_bytes: usize = (0..manifest.actor_count)
             .map(|i| {
@@ -710,19 +750,28 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         );
     }
 
-    // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
+    // 3. Tree-shaking & lazy-adapter assertions on emitted `dom-shell.mjs`.
     let full_shell = wodget::wasm::dom_shell::emit_all();
+    let all_lazy_bytes: usize = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    )
+    .iter()
+    .map(|a| a.source.len())
+    .sum();
     assert!(
-        ui_shell.len() * 10 < full_shell.len() * 4,
-        "ui-controls per-actor dom-shell.mjs ({} B) should be <40% of full shell ({} B)",
+        ui_shell.len() * 10 < (full_shell.len() + all_lazy_bytes) * 4,
+        "ui-controls per-actor dom-shell.mjs ({} B) should be <40% of full shell + lazy adapters ({} B)",
         ui_shell.len(),
-        full_shell.len()
+        full_shell.len() + all_lazy_bytes
+    );
+    assert!(
+        ui_manifest.runtime.adapters.is_empty(),
+        "ui-controls must declare 0 lazy adapters"
     );
     for omitted in [
-        "document_editor",
         "document_reader",
         "actor_doc_call",
-        "canvas_points",
         "lab-drag-overlay",
         "history_watch",
         "verifyWasmCapability",
@@ -735,24 +784,53 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
     }
 
     assert!(map_manifest.dom_shell_features.has_canvas);
-    assert!(map_shell.contains("canvas_points"));
-    assert!(!map_shell.contains("document_editor"));
-    assert!(!map_shell.contains("lab-drag-overlay"));
+    assert!(map_manifest.runtime.adapters.contains_key("canvas_points"));
+    assert!(
+        !map_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(!map_manifest.runtime.adapters.contains_key("drag"));
+    assert_eq!(
+        map_shell,
+        wodget::wasm::dom_shell::emit_for(map_manifest.dom_shell_features.without_lazy_adapters()),
+        "rich canvas_points app must pay 0 extra bytes in dom-shell.mjs"
+    );
 
     assert!(board_manifest.dom_shell_features.has_drag);
-    assert!(board_shell.contains("lab-drag-overlay"));
-    assert!(!board_shell.contains("document_editor"));
-    assert!(!board_shell.contains("canvas_points"));
+    assert!(board_manifest.runtime.adapters.contains_key("drag"));
+    assert!(
+        !board_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(
+        !board_manifest
+            .runtime
+            .adapters
+            .contains_key("canvas_points")
+    );
+    assert!(!board_shell.contains("lab-drag-overlay"));
+    let board_drag = fs::read_to_string(out_base.join("crm-board/adapters/drag.mjs"))
+        .expect("crm-board adapters/drag.mjs");
+    assert!(board_drag.contains("lab-drag-overlay"));
 
     assert!(crm_manifest.dom_shell_features.has_history);
     assert!(crm_shell.contains("history_watch"));
-    assert!(!crm_shell.contains("document_editor"));
-    assert!(!crm_shell.contains("canvas_points"));
+    assert!(
+        !crm_manifest
+            .runtime
+            .adapters
+            .contains_key("document_editor")
+    );
+    assert!(!crm_manifest.runtime.adapters.contains_key("canvas_points"));
 
     assert!(!pr_manifest.dom_shell_features.has_document_editor);
     assert!(!pr_shell.contains("document_reader"));
-    assert!(!pr_shell.contains("document_editor"));
-    assert!(!pr_shell.contains("canvas_points"));
+    assert!(!pr_manifest.runtime.adapters.contains_key("document_editor"));
+    assert!(!pr_manifest.runtime.adapters.contains_key("canvas_points"));
     assert!(!pr_shell.contains("lab-drag-overlay"));
 
     let _ = fs::remove_dir_all(&out_base);
@@ -1712,10 +1790,10 @@ app "Wire Query Param" {
             .any(|p| p.location == "query" && p.field == "filter" && p.name == "q")
     );
 
-    // 4. Verify dom-shell.mjs handles Wire lowering without sending `{}` on GET.
+    // 4. Verify dom-shell.mjs delegates Wire lowering to fetch-broker-wasm without sending `{}` on GET.
     let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
     assert!(shell_code.contains("buildDirectCanonicalRequest("));
-    assert!(shell_code.contains("isSafeWirePathSegment("));
+    assert!(shell_code.contains("broker_lower_transport_request"));
     assert!(shell_code.contains("wirePlan.body.field"));
     assert!(shell_code.contains("new Uint8Array(0)"));
 }
@@ -2477,12 +2555,19 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(
         shell_code.contains("resolveResourceUrl(overrideWasm, assetBase, allowedAssetOrigins)")
     );
-    assert!(shell_code.contains("const actorWasmRef = snapHostActorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
-    assert!(shell_code.contains(
-        "const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);"
-    ));
     assert!(shell_code.contains("resolveResourceUrl(snapHostBrokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
     assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase, allowedAssetOrigins)"));
+    // Legacy shared-VM shell still resolves actorWasmRef via assetBase.
+    let legacy_shell = strip_js_comments(&wodget::wasm::dom_shell::emit_for_unminified(
+        wodget::wasm::dom_shell::DomShellFeatures {
+            has_per_actor_isolation: false,
+            ..iso_bundle.manifest.dom_shell_features
+        },
+    ));
+    assert!(legacy_shell.contains("const actorWasmRef = snapHostActorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';"));
+    assert!(legacy_shell.contains(
+        "const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);"
+    ));
 }
 
 // ============================================================================
@@ -3251,19 +3336,17 @@ fn pass2_finding_4_mediated_js_fetch_single_absolute_url_and_strict_path_segment
         .expect("buildWireReq after buildCanonicalFetchRequest");
     let fn_body = &shell_code[fn_start..fn_start + fn_end];
 
-    // Must reject scheme-relative //evil.com/path, empty segments, dot segments, backslashes,
-    // NEVER drop empty segments with .filter(Boolean), and ALWAYS emit absolute parsed.href!
-    assert!(fn_body.contains("noFragQuery.startsWith('//')"));
-    assert!(fn_body.contains("s === '' || s === '.' || s === '..' || s.includes('\\\\')"));
+    // Must delegate URL/path/query/header canonicalization to broker_lower_transport_request
+    // and NEVER drop empty segments with .filter(Boolean) or fall back to pathname+search.
+    assert!(fn_body.contains("broker_lower_transport_request"));
+    assert!(fn_body.contains("decodeLoweredTransportResult("));
     assert!(
         !fn_body.contains(".filter(Boolean)"),
         "buildCanonicalFetchRequest must NOT drop empty path segments with .filter(Boolean)"
     );
-    assert!(fn_body.contains("resolveOriginId(parsed.origin, route)"));
-    assert!(fn_body.contains("const canonicalUrl = parsed ? parsed.href : '';"));
     assert!(
         !fn_body.contains("parsed.pathname + parsed.search"),
-        "buildCanonicalFetchRequest must emit ONE validated absolute URL (parsed.href)"
+        "buildCanonicalFetchRequest must emit ONE validated absolute URL from the broker"
     );
 }
 
@@ -3701,12 +3784,11 @@ app "Pass3 Finding1 Neutral Query" {
         .find("function buildCanonicalCapRequest(")
         .expect("buildCanonicalCapRequest");
     let cap_req_body = &n_shell[cap_req_start..(cap_req_start + 3500).min(n_shell.len())];
-    assert!(cap_req_body.contains("if (qSpec.required)"));
-    assert!(cap_req_body.contains("missing required query parameter"));
-    assert!(cap_req_body.contains(
-        "canonicalQuery.push({ name: qk, present: true, strVal: sv, fieldValue: enc.encode(sv) })"
-    ));
-    assert!(cap_req_body.contains("if (q.present) qsParams.append(q.name, q.strVal);"));
+    assert!(cap_req_body.contains("writeBrokerRouteMeta(w, route, deferBudget);"));
+    assert!(
+        cap_req_body.contains("callBrokerTransport('broker_lower_transport_request', w.out())")
+    );
+    assert!(cap_req_body.contains("decodeLoweredTransportResult(res, body, signal, !deferBudget)"));
 
     // 2. Wire optional query params are `required: false`, broker `FieldRule.max_bytes = 1 + max_bytes`,
     //    and absent (`b"-"`) vs present-empty (`b"="`) vs present (`b"=val"`) are distinct in broker!
@@ -3875,10 +3957,13 @@ app "Pass3 Finding1 Wire Optional Query" {
     assert_eq!(report.observations[14], Observation::Denied);
 
     let w_shell = strip_js_comments(&wire_bundle.dom_shell_mjs);
-    assert!(w_shell.contains("const QUERY_OPT_ABSENT_PREFIX = 0x2d;"));
-    assert!(w_shell.contains("const QUERY_OPT_PRESENT_PREFIX = 0x3d;"));
-    assert!(w_shell.contains("function encodeOptionalQueryValue("));
-    assert!(w_shell.contains("const encodedOpt = encodeOptionalQueryValue(rawVal);"));
+    assert!(w_shell.contains("broker_lower_transport_request"));
+    assert!(w_shell.contains("broker_check_request_budget"));
+    assert!(w_shell.contains("buildCanonicalCapRequest("));
+    assert!(
+        !w_shell.contains("function encodeOptionalQueryValue("),
+        "optional query encoding must live in fetch-broker-wasm, not dom-shell.mjs"
+    );
 }
 
 #[test]
@@ -4070,14 +4155,16 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("matched 0 approved evaluator rules"));
     assert!(shell_code.contains("ambiguous evaluator rules"));
     assert!(shell_code.contains("await sha256Hex(rawBytes)"));
-    assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
+    assert!(shell_code.contains("broker_match_stream_start"));
+    assert!(shell_code.contains("broker_measure_response_headers"));
     assert!(shell_code.contains("function matchesNeutralCompletion(rule, kind, payloadOrCode)"));
     assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_STAGING_EXCEEDED"));
     assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
-    assert!(shell_code.contains(
-        "deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason)"
-    ));
+    assert!(
+        shell_code.contains("code:mutation?'unknown_completion':'protocol',message:result.reason")
+    );
+    assert!(shell_code.contains("deliverError(ef.id,receipt.error.code,receipt.error.message)"));
 }
 
 #[test]
@@ -5002,7 +5089,8 @@ app "Pass4 Item3 Wire Required And Optional Query" {
     ));
 
     let shell = strip_js_comments(&bundle.dom_shell_mjs);
-    assert!(shell.contains("missing required wire query parameter"));
+    assert!(shell.contains("broker_lower_transport_request"));
+    assert!(shell.contains("buildDirectCanonicalRequest("));
 }
 
 #[test]
@@ -5166,16 +5254,16 @@ app "Pass4 Item5 Neutral Stream Hash And Typed Completion" {
         .find("const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);")
         .expect("cap_on_response call");
     let eval_ok_pos = shell[cap_on_resp_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'ok', outText)")
+        .find("decideResponse(ef,route,resp,rawBuf,'ok',outText)")
         .expect("evaluateNeutralResponse for ok after cap_on_response");
     let eval_failed_pos = shell[cap_on_resp_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode)")
+        .find("decideResponse(ef,route,resp,rawBuf,'failed',capCode)")
         .expect("evaluateNeutralResponse for failed after cap_on_response");
     assert!(eval_ok_pos > 0 && eval_failed_pos > eval_ok_pos);
 
     // Stream EOF evaluation MUST evaluate `body_sha256` + `'end'` BEFORE brokerReturn + completeStream!
     let eof_eval_pos = shell
-        .find("const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');")
+        .find("const receipt=await decideResponse(ef,route,resp,allStreamBytes,'end');")
         .expect("stream EOF evaluateNeutralResponse");
     let complete_pos = shell[eof_eval_pos..]
         .find("completeStream(ef.id);")
@@ -5290,10 +5378,9 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
     );
 
     let full_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
-    // Request byte budget charges serialized absolute URL + headers + body across all 3 paths.
+    // Request byte budget delegates to fetch-broker-wasm (`broker_check_request_budget`, value-oblivious).
     assert!(full_shell.contains("function checkRequestByteBudget(canonical, route)"));
-    assert!(full_shell.contains("enc.encode(canonical.url).byteLength"));
-    assert!(full_shell.contains("if (urlBytes + headerBytes + bodyBytes > route.request_bytes)"));
+    assert!(full_shell.contains("callBrokerTransport('broker_check_request_budget'"));
     assert_eq!(
         full_shell
             .matches("!checkRequestByteBudget(canonical, route)")
@@ -5306,20 +5393,12 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
         "legacy wireReq-only request budget call must be removed"
     );
 
-    // Response header count + header byte accounting + remainingBodyBytes subtraction.
+    // Response header count + header byte accounting + remainingBodyBytes subtraction delegated to fetch-broker-wasm.
     assert!(full_shell.contains("const DEFAULT_MAX_RESPONSE_HEADERS = 1024;"));
     assert!(full_shell.contains(
         "function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route))"
     ));
-    assert!(full_shell.contains("if (k === 'set-cookie') continue;"));
-    assert!(full_shell.contains("if (headerCount > maxHeaders)"));
-    assert!(
-        full_shell.contains("headerBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;")
-    );
-    assert!(
-        full_shell
-            .contains("remainingBodyBytes: hasByteLimit ? (maxRespBytes - headerBytes) : null")
-    );
+    assert!(full_shell.contains("callBrokerTransport('broker_measure_response_headers'"));
     assert!(
         full_shell
             .matches("measureResponseHeaders(resp, route, maxRespBytes)")
@@ -5422,8 +5501,20 @@ app "Pass5 Finding2 Stream EOF And Staging Splitting" {
         shell.contains("capability ended stream before browser EOF with unread bytes remaining")
     );
     assert!(shell.contains("STREAM_STAGING_EXCEEDED"));
-    assert!(shell.contains("u8.subarray(off, nextOff)"));
-    assert!(shell.contains("rawBuf.subarray(off, nextOff)"));
+    // Both browser input kinds pass through one slice loop. The browser
+    // fixture checks identical results over the two physical transports.
+    let stream = shell
+        .split_once("async function readWasmStream(")
+        .unwrap()
+        .1;
+    let reader = stream
+        .split_once("async function runWasmSingle(")
+        .unwrap()
+        .0;
+    assert!(reader.contains("await reader.read()"));
+    assert!(reader.contains("await readBoundedResponseBytes(resp, remainingBodyBytes)"));
+    assert!(reader.contains("bytes.subarray(off, end)"));
+    assert!(reader.contains("reader.releaseLock()"));
 }
 
 #[test]
@@ -5441,7 +5532,7 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
         .find("const decoded = decodeStrictCapFailure(onErrResp.out);")
         .expect("stream err decodeStrictCapFailure");
     let err_eval_pos = shell[err_decode_pos..]
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .expect("stream err evaluateNeutralResponse after strict decode");
     assert!(
         shell[err_decode_pos..err_decode_pos + err_eval_pos]
@@ -5452,12 +5543,28 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
         .find("const decoded = decodeStrictCapFailure(onResp.out);")
         .expect("buffered decodeStrictCapFailure");
     let buf_eval_pos = shell[buf_decode_pos..]
-        .find("evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode)")
+        .find("decideResponse(ef,route,resp,rawBuf,'failed',capCode)")
         .expect("buffered evaluateNeutralResponse after strict decode");
     assert!(
         shell[buf_decode_pos..buf_decode_pos + buf_eval_pos]
             .contains("malformed capability failure payload")
     );
+}
+
+fn wasm_stream_error_branch(shell: &str) -> &str {
+    let (_, stream) = shell.split_once("async function runWasmStream(").unwrap();
+    let (dispatch, handler) = stream
+        .split_once("async function handleWasmStreamError(")
+        .unwrap();
+    let reject = dispatch
+        .find("if (!resp.ok) return handleWasmStreamError(call, capEx, response)")
+        .unwrap();
+    assert!(reject < dispatch.find("evaluateNeutralStreamStart(").unwrap());
+    let (failure, _) = handler
+        .split_once("async function readWasmStream(")
+        .unwrap();
+    assert!(failure.contains("if (neutralEval) {"));
+    failure
 }
 
 #[test]
@@ -5466,13 +5573,7 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
 
     // 1. WASM stream non-2xx neutral path must NOT synthesize httpRefusalCode/unavailable
     //    and MUST fail closed immediately if cap_on_response is not a function.
-    let stream_err_start = shell
-        .find("if (!resp.ok) {\n            if (neutralEval) {")
-        .expect("WASM stream non-2xx neutral branch");
-    let stream_err_end = shell[stream_err_start..]
-        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
-        .expect("end of WASM stream non-2xx branch");
-    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    let stream_err_block = wasm_stream_error_branch(&shell);
     assert!(
         !stream_err_block.contains("let compPayload = httpRefusalCode(resp.status)"),
         "WASM stream non-2xx neutral path must never synthesize httpRefusalCode fallback"
@@ -5490,7 +5591,7 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
         .find("if (typeof capEx.cap_on_response !== 'function')")
         .unwrap();
     let eval_pos = stream_err_block
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .unwrap();
     assert!(
         missing_guard_pos < eval_pos,
@@ -5500,13 +5601,11 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
     // 2. Trusted-host JS exception path MUST require explicit non-null errCode matching
     //    the approved neutral completion rule (never accept errCode === null as refused).
     assert!(
-        !shell.contains("errCode === null || matchesNeutralCompletion("),
+        !shell.contains("errCode===null || confirmResponse("),
         "trusted-host JS catch block must never treat codeless exceptions as refused"
     );
     assert!(
-        shell.contains(
-            "errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)"
-        ),
+        shell.contains("errCode!==null && confirmResponse(ef,lastNeutralEval,'failed',errCode)"),
         "trusted-host JS catch block must require explicit non-null matching errCode"
     );
 }
@@ -5535,13 +5634,7 @@ fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
     assert!(helper_body.contains("resp.arrayBuffer()"));
 
     // Non-2xx neutral stream branch must read via readBoundedStreamBytes BEFORE cap_on_response & evaluateNeutralResponse.
-    let stream_err_start = shell
-        .find("if (!resp.ok) {\n            if (neutralEval) {")
-        .expect("WASM stream non-2xx neutral branch");
-    let stream_err_end = shell[stream_err_start..]
-        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
-        .expect("end of WASM stream non-2xx branch");
-    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    let stream_err_block = wasm_stream_error_branch(&shell);
     let bounded_pos = stream_err_block
         .find("await readBoundedStreamBytes(")
         .expect("readBoundedStreamBytes call in non-2xx neutral stream branch");
@@ -5549,7 +5642,7 @@ fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
         .find("callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf)")
         .expect("cap_on_response after readBoundedStreamBytes");
     let eval_pos = stream_err_block
-        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .find("decideResponse(ef,route,resp,errBuf,compKind,compPayload)")
         .expect("evaluateNeutralResponse after cap_on_response");
     assert!(bounded_pos < cap_resp_pos && cap_resp_pos < eval_pos);
 
@@ -5993,14 +6086,11 @@ app "Pass6 Neutral V2 Uncapped" {
         v2_report.observations
     );
 
-    // 3. dom-shell.mjs Wire accounting & rev-2 neutral zero-uncapped checks.
+    // 3. dom-shell.mjs delegates Wire/Neutral request & response budget accounting to fetch-broker-wasm
+    //    while retaining rev-2 neutral zero-uncapped response limit calculation.
     let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
-    assert!(shell.contains("const WIRE_MAX_ROUTE_URL_BYTES = 8192;"));
-    assert!(shell.contains("if (route.transport === 'wire') {"));
-    assert!(shell.contains("parsedUrl.pathname + parsedUrl.search"));
-    assert!(shell.contains("return relUrlBytes + bodyBytes <= route.request_bytes;"));
-    assert!(shell.contains("if (route && route.transport === 'wire') {"));
-    assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.request_bytes === 0"));
+    assert!(shell.contains("callBrokerTransport('broker_check_request_budget'"));
+    assert!(shell.contains("callBrokerTransport('broker_measure_response_headers'"));
     assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0"));
 }
 
@@ -6273,7 +6363,7 @@ app "Pass7 Credential Headers Reject" {
         (
             "runJsCapability",
             "async function runJsCapability(",
-            "function encodeOptionalQueryValue(",
+            "function buildCanonicalCapRequest(",
         ),
         (
             "runDirectBrokerFetch",
@@ -7197,8 +7287,7 @@ app "Pass8 Stream Transport Separation" {
         "single-result streaming transport must NEVER call brokerDeliver mid-stream"
     );
     assert!(
-        single_branch
-            .contains("evaluateNeutralResponse(route, resp, fullBytes, 'ok', singlePayload)"),
+        single_branch.contains("decideResponse(ef,route,resp,fullBytes,'ok',singlePayload)"),
         "cap_on_chunk-only single-result streaming transport must validate 'ok' receipt after EOF"
     );
 
@@ -7787,11 +7876,16 @@ fn real_chromium_wasm_target_dual_wasm_and_js_capabilities_without_ses() {
 
     // Compile the REAL multi-capability Wodget app using the first-class compiler API!
     let policy = WodgetPolicy::from_json(DUAL_CAP_POLICY).unwrap();
-    let bundle = compile_wasm_embed(DUAL_CAP_SOURCE, &policy, Profile::Legacy)
+    let runtime_stage = unique_temp_dir("dual-runtimes");
+    fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+    fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+    let mut bundle = compile_wasm_embed(DUAL_CAP_SOURCE, &policy, Profile::Legacy)
         .expect("compile_wasm_embed must succeed");
     let drag_policy = WodgetPolicy::from_json(DRAG_BOARD_POLICY).unwrap();
-    let drag_bundle = compile_wasm_embed(DRAG_BOARD_SOURCE, &drag_policy, Profile::Legacy)
+    let mut drag_bundle = compile_wasm_embed(DRAG_BOARD_SOURCE, &drag_policy, Profile::Legacy)
         .expect("compile drag board to WASM embed");
+    attach_browser_runtime(&mut bundle, &runtime_stage);
+    attach_browser_runtime(&mut drag_bundle, &runtime_stage);
 
     // Host page mounts the real compiled bundle via dom-shell.mjs with BOTH:
     //  - Injected WASM capability (`catalog_wasm`) using gateway_capability_wasm.wasm
@@ -7875,7 +7969,6 @@ const jsCap = {{
 
 const mainHandle = await mount(document.getElementById('app'), {{
   config: '/bundle/manifest.json',
-  wir: '/bundle/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   capabilities: {{
@@ -7919,7 +8012,6 @@ async function runSecuritySuite() {{
   document.body.appendChild(scratch1);
   const badCallableHandle = await mount(scratch1, {{
     config: '/bundle/manifest.json',
-    wir: '/bundle/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -7949,9 +8041,10 @@ async function runSecuritySuite() {{
   const scratch2 = document.createElement('div');
   scratch2.hidden = true;
   document.body.appendChild(scratch2);
-  const advHandle = await mount(scratch2, {{
+  // A denial is sticky within an invocation. Exercise one-shot consumption
+  // on a separate grant so its first request really reaches the test server.
+  const startProbe = (unauthorized) => mount(scratch2, {{
     config: '/bundle/manifest.json',
-    wir: '/bundle/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -7960,10 +8053,13 @@ async function runSecuritySuite() {{
         create(ctx) {{
           return {{
             async invoke() {{
-              try {{
-                await ctx.transport.fetch('/admin/secret', {{ method: 'GET' }});
-              }} catch (e) {{
-                unauthCapError = String(e.message || e);
+              if (unauthorized) {{
+                try {{
+                  await ctx.transport.fetch('/admin/secret', {{ method: 'GET' }});
+                }} catch (e) {{
+                  unauthCapError = String(e.message || e);
+                }}
+                return [];
               }}
               // Valid first fetch consumes the one-shot grant:
               const okResp = await ctx.transport.fetch('/api/catalog/list', {{
@@ -7990,8 +8086,12 @@ async function runSecuritySuite() {{
       mutator_js: jsCap,
     }},
   }});
-  await new Promise((r) => setTimeout(r, 120));
-  advHandle.unmount();
+  for (const unauthorized of [true,false]) {{
+    const probe = await startProbe(unauthorized);
+    for (let i=0; i<200 && !(unauthorized ? unauthCapError : replayCapError); i++)
+      await new Promise((r) => setTimeout(r, 10));
+    probe.unmount();
+  }}
   scratch2.remove();
   results.jsCapUnauthDenied = unauthCapError.includes('WASM_BROKER_DENIED');
   results.jsCapReplayDenied = replayCapError.includes('WASM_BROKER_DENIED');
@@ -8035,7 +8135,6 @@ async function mountDragBoard() {{
   document.body.appendChild(el);
   const h = await mountDrag(el, {{
     config: '/drag/manifest.json',
-    wir: '/drag/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   }});
@@ -8123,6 +8222,14 @@ document.documentElement.dataset.ready = 'true';
             drag_bundle.dom_shell_mjs.as_bytes().to_vec(),
         ),
     );
+    for (name, text) in &drag_bundle.extra_text_files {
+        if name.ends_with(".mjs") {
+            static_files.insert(
+                format!("/drag/{name}"),
+                ("text/javascript; charset=utf-8", text.as_bytes().to_vec()),
+            );
+        }
+    }
     static_files.insert(
         "/drag/manifest.json".to_owned(),
         (
@@ -8224,8 +8331,8 @@ document.documentElement.dataset.ready = 'true';
         assert!(
             res_arr
                 .iter()
-                .any(|e| e["name"].as_str().unwrap_or("").ends_with("app.wir")),
-            "expected app.wir to be loaded"
+                .any(|e| e["name"].as_str().unwrap_or("").ends_with(".wir")),
+            "expected the manifest's actor WIR to be loaded"
         );
 
         // 2. Verify initial query executed through the injected WASM capability!
@@ -8419,11 +8526,23 @@ document.documentElement.dataset.ready = 'true';
             after_stats["actorMemoryBytes"],
             after_stats["brokerMemoryBytes"]
         );
+        let _ = cdp.call("Browser.close", json!({}));
         Ok(())
     })();
 
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     if let Err(err) = test_res {
         panic!("real Chromium WASM target test failed: {err}");
@@ -8468,7 +8587,7 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
         &fs::read_to_string(repo_root.join("examples/p4-company-policy.json")).unwrap(),
     )
     .unwrap();
-    let p4_bundle = compile_wasm_embed(&p4_source, &p4_policy, Profile::Legacy)
+    let mut p4_bundle = compile_wasm_embed(&p4_source, &p4_policy, Profile::Legacy)
         .expect("compile p4-company to WASM embed");
 
     // ------------------------------------------------------------------------
@@ -8792,7 +8911,7 @@ app "Live Remediation Suite" {
 }"#,
     )
     .expect("parse multi remediation policy");
-    let multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Uix1)
+    let mut multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Uix1)
         .expect("compile multi remediation bundle");
 
     // ------------------------------------------------------------------------
@@ -9400,13 +9519,26 @@ app "Neutral Subpath App" {
     let runtime_stage = unique_temp_dir("rem-runtimes");
     fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
     fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+    let catalog = wasm_host::catalog(&runtime_stage);
+    // Shared WIR override controls deliberately use the immediate ABI.
+    let (shared_dir, shared_broker) = if catalog.is_some() {
+        let dir = unique_temp_dir("rem-shared");
+        let image = repo_root
+            .join("crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm");
+        let bytes = fs::read(image).expect("build the immediate WASI broker as well");
+        fs::write(dir.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+        fs::write(dir.join("fetch_broker_wasm.wasm"), &bytes).unwrap();
+        (dir, bytes)
+    } else {
+        (runtime_stage.clone(), broker_wasm.clone())
+    };
 
     let all_neutral_plans = BTreeMap::from([
         (neutral_plan_digest.clone(), checked_neutral_plan.clone()),
         (search_plan_digest, checked_search_plan),
         (mutate_plan_digest, checked_mutate_plan),
     ]);
-    let neutral_bundle = compile_wasm_neutral(
+    let mut neutral_bundle = compile_wasm_neutral(
         neutral_source,
         &neutral_pol,
         Profile::Legacy,
@@ -9415,6 +9547,7 @@ app "Neutral Subpath App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: all_neutral_plans.clone(),
             ..WasmEmitOptions::default()
         },
@@ -9503,7 +9636,7 @@ app "Pass4 Wire Query App" {
 }"#,
     )
     .unwrap();
-    let wire_q_bundle = compile_wasm_embed(wire_q_src, &wire_q_pol, Profile::Legacy)
+    let mut wire_q_bundle = compile_wasm_embed(wire_q_src, &wire_q_pol, Profile::Legacy)
         .expect("compile pass4 wire_q_bundle");
 
     let stream_p4_src = r#"
@@ -9683,7 +9816,7 @@ app "Pass4 Neutral Stream App" {
         }
     }))
     .unwrap();
-    let stream_p4_bundle = compile_wasm_neutral(
+    let mut stream_p4_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -9692,6 +9825,7 @@ app "Pass4 Neutral Stream App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(stream_p4_plan_digest, checked_stream_p4_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -9928,7 +10062,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_budget_bundle = compile_wasm_neutral(
+    let mut p5_budget_bundle = compile_wasm_neutral(
         p5_budget_src,
         &p5_budget_pol,
         Profile::Legacy,
@@ -9937,6 +10071,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([
                 (p5_search_digest, checked_p5_search_plan),
                 (p5_mut_budget_digest, checked_p5_mut_budget_plan),
@@ -10055,7 +10190,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_stream_bundle = compile_wasm_neutral(
+    let mut p5_stream_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -10064,6 +10199,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_stream_plan_digest, checked_p5_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10193,7 +10329,7 @@ app "Pass5 Budget App" {
         }
     }))
     .unwrap();
-    let p5_early_eof_bundle = compile_wasm_neutral(
+    let mut p5_early_eof_bundle = compile_wasm_neutral(
         stream_p4_src,
         &stream_p4_pol,
         Profile::Legacy,
@@ -10202,6 +10338,7 @@ app "Pass5 Budget App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_early_eof_plan_digest, checked_p5_early_eof_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10434,7 +10571,7 @@ app "Pass5 Strict Cap Failure App" {
         }
     }))
     .unwrap();
-    let p5_strict_err_bundle = compile_wasm_neutral(
+    let mut p5_strict_err_bundle = compile_wasm_neutral(
         p5_strict_err_src,
         &p5_strict_pol,
         Profile::Legacy,
@@ -10443,6 +10580,7 @@ app "Pass5 Strict Cap Failure App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p5_strict_plan_digest, checked_p5_strict_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10723,7 +10861,7 @@ app "Pass6 Stream Non2xx App" {
         }
     }))
     .unwrap();
-    let p6_stream_bundle = compile_wasm_neutral(
+    let mut p6_stream_bundle = compile_wasm_neutral(
         p6_stream_src,
         &p6_stream_pol,
         Profile::Legacy,
@@ -10732,6 +10870,7 @@ app "Pass6 Stream Non2xx App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p6_stream_plan_digest, checked_p6_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -10892,7 +11031,10 @@ app "Pass6 TrustedHost JS Exception App" {
     .unwrap();
     let js_options = WasmEmitOptions {
         embed: true,
-        runtime_dir: Some(runtime_stage.clone()),
+        // The profile mismatch and truncation controls supply an aggregate
+        // WIR override. Only the shared ABI accepts that input.
+        per_actor_isolation: false,
+        runtime_dir: Some(shared_dir),
         neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
         ..WasmEmitOptions::default()
     };
@@ -11009,7 +11151,7 @@ app "Pass6 Wire Tight Budget App" {
 }"#,
     )
     .unwrap();
-    let p6_wire_bundle = compile_wasm_embed(p6_wire_src, &p6_wire_pol, Profile::Legacy)
+    let mut p6_wire_bundle = compile_wasm_embed(p6_wire_src, &p6_wire_pol, Profile::Legacy)
         .expect("compile pass6 p6_wire_bundle");
 
     // Pass 6 #3b: Neutral rev-2 buffered plan with uncapped request_bytes=0 & response_bytes=0
@@ -11163,7 +11305,7 @@ app "Pass6 Neutral V2 Uncapped App" {
         }
     }))
     .unwrap();
-    let p6_v2_bundle = compile_wasm_neutral(
+    let mut p6_v2_bundle = compile_wasm_neutral(
         p6_v2_src,
         &p6_v2_pol,
         Profile::Legacy,
@@ -11172,6 +11314,7 @@ app "Pass6 Neutral V2 Uncapped App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p6_v2_plan_digest, checked_p6_v2_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -11380,7 +11523,7 @@ app "Pass7 WASM Stream Missing CapOnChunk" {
         }
     }))
     .unwrap();
-    let p7_wasm_stream_bundle = compile_wasm_neutral(
+    let mut p7_wasm_stream_bundle = compile_wasm_neutral(
         p7_wasm_stream_src,
         &p7_wasm_pol,
         Profile::Legacy,
@@ -11389,6 +11532,7 @@ app "Pass7 WASM Stream Missing CapOnChunk" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(
                 p7_wasm_stream_plan_digest,
                 checked_p7_wasm_stream_plan,
@@ -11522,7 +11666,7 @@ app "Pass7 TrustedHost JS Stream Bounds" {
         }
     }))
     .unwrap();
-    let p7_js_stream_bundle = compile_wasm_neutral(
+    let mut p7_js_stream_bundle = compile_wasm_neutral(
         p7_js_stream_src,
         &p7_js_stream_pol,
         Profile::Legacy,
@@ -11531,6 +11675,7 @@ app "Pass7 TrustedHost JS Stream Bounds" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p7_stream_plan_digest, checked_p7_stream_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -11601,7 +11746,7 @@ app "Pass7 Wire Long Seg Query" {{
 }"#,
     )
     .unwrap();
-    let p7_wire_long_bundle =
+    let mut p7_wire_long_bundle =
         compile_wasm_embed(&p7_wire_long_src, &p7_wire_long_pol, Profile::Legacy)
             .expect("compile pass7 p7_wire_long_bundle");
 
@@ -11818,7 +11963,7 @@ app "Pass8 Stream Query Receipt App" {
         }
     }))
     .unwrap();
-    let p8_stream_query_bundle = compile_wasm_neutral(
+    let mut p8_stream_query_bundle = compile_wasm_neutral(
         p8_stream_query_src,
         &p8_sq_pol,
         Profile::Legacy,
@@ -11827,6 +11972,7 @@ app "Pass8 Stream Query Receipt App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p8_sq_plan_digest, checked_p8_sq_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -12054,7 +12200,7 @@ app "Pass8 Neutral Path Cap App" {
         }
     }))
     .unwrap();
-    let p8_path_cap_bundle = compile_wasm_neutral(
+    let mut p8_path_cap_bundle = compile_wasm_neutral(
         p8_path_cap_src,
         &p8_path_pol,
         Profile::Legacy,
@@ -12063,6 +12209,7 @@ app "Pass8 Neutral Path Cap App" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(p8_path_plan_digest, checked_p8_path_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -12136,7 +12283,7 @@ app "Served Standalone WASM" {
         }
     }))
     .unwrap();
-    let standalone_bundle = compile_wasm_neutral(
+    let mut standalone_bundle = compile_wasm_neutral(
         standalone_src,
         &standalone_pol,
         Profile::Legacy,
@@ -12145,6 +12292,7 @@ app "Served Standalone WASM" {
         &WasmEmitOptions {
             embed: false,
             runtime_dir: Some(runtime_stage.clone()),
+            runtime_catalog: catalog.clone(),
             neutral_plans: BTreeMap::from([(neutral_plan_digest, checked_neutral_plan)]),
             ..WasmEmitOptions::default()
         },
@@ -12157,6 +12305,7 @@ app "Served Standalone WASM" {
             .contains_key(&neutral_origin),
         "standalone served bundle must record approved third-party origin"
     );
+    attach_browser_runtime(&mut standalone_bundle, &runtime_stage);
     standalone_bundle.write_to(&standalone_dir).unwrap();
     fs::write(
         standalone_dir.join("gateway_capability_wasm.wasm"),
@@ -12233,8 +12382,30 @@ app "Actor Scoped Doc Links" {
 }"#,
     )
     .expect("parse doc_iso policy");
-    let doc_iso_bundle = compile_wasm_embed(doc_iso_source, &doc_iso_policy, Profile::Uix1)
+    let mut doc_iso_bundle = compile_wasm_embed(doc_iso_source, &doc_iso_policy, Profile::Uix1)
         .expect("compile actor-scoped doc links bundle");
+    for bundle in [
+        &mut p4_bundle,
+        &mut multi_bundle,
+        &mut wire_q_bundle,
+        &mut p6_wire_bundle,
+        &mut doc_iso_bundle,
+        &mut p7_wire_long_bundle,
+        &mut neutral_bundle,
+        &mut stream_p4_bundle,
+        &mut p5_budget_bundle,
+        &mut p5_stream_bundle,
+        &mut p5_early_eof_bundle,
+        &mut p5_strict_err_bundle,
+        &mut p6_stream_bundle,
+        &mut p6_v2_bundle,
+        &mut p7_wasm_stream_bundle,
+        &mut p7_js_stream_bundle,
+        &mut p8_stream_query_bundle,
+        &mut p8_path_cap_bundle,
+    ] {
+        attach_browser_runtime(bundle, &runtime_stage);
+    }
 
     // ------------------------------------------------------------------------
     // Dynamic loopback server for Findings #1..#8 and #10!
@@ -12303,7 +12474,6 @@ import {{ mount as mountP8PathCap }} from '/p8-path-cap/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
-  wir: '/p4/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
 }});
@@ -12313,7 +12483,6 @@ let schemeRelError = '';
 let querySpoofError = '';
 const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
   config: '/multi/manifest.json',
-  wir: '/multi/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
 }});
@@ -12321,7 +12490,6 @@ const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
 const docIsoOpened = [];
 const docIsoHandle = await mountDocIso(document.getElementById('doc-iso-root'), {{
   config: '/doc-iso/manifest.json',
-  wir: '/doc-iso/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   externalOpen: (href) => {{ docIsoOpened.push(href); }},
@@ -12392,7 +12560,6 @@ async function runHeaderSpoofAndPinChecks() {{
   document.body.appendChild(s1);
   const spoofHandle = await mountMulti(s1, {{
     config: '/multi/manifest.json',
-    wir: '/multi/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{
@@ -12723,7 +12890,6 @@ async function runPass4LiveChecks() {{
   document.body.appendChild(p4Host2);
   const disposeHandle = await mountMulti(p4Host2, {{
     config: '/multi/manifest.json',
-    wir: '/multi/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12762,7 +12928,6 @@ async function runPass4LiveChecks() {{
   const wireQHandle = await mountWireQ(p4Host3, {{
     config: wireQManifest,
     assetBase: new URL('/wire-q/', location.href).href,
-    wir: '/wire-q/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12797,7 +12962,6 @@ async function runPass4LiveChecks() {{
   const missingReqHandle = await mountWireQ(p4Host3b, {{
     config: missingReqManifest,
     assetBase: new URL('/wire-q/', location.href).href,
-    wir: '/wire-q/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -12828,7 +12992,7 @@ async function runPass4LiveChecks() {{
   document.body.appendChild(p4Host4);
   const emptyGrantsHandle = await mountMulti(p4Host4, {{
     config: emptyGrantsManifest,
-    wir: '/multi/app.wir',
+    assetBase: new URL('/multi/', location.href).href,
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -13022,7 +13186,7 @@ async function runPass5LiveChecks() {{
     document.body.appendChild(host);
     const h = await mountP5Budget(host, {{
       config: manifestOverride || '/p5-budget/manifest.json',
-      wir: '/p5-budget/app.wir',
+      assetBase: new URL('/p5-budget/', location.href).href,
       actorWasm: '/p5-budget/actor_wasm_runtime.wasm',
       brokerWasm: '/p5-budget/fetch_broker_wasm.wasm',
       transport: {{
@@ -13125,7 +13289,7 @@ async function runPass5LiveChecks() {{
       max_response_bytes: 256,
     }}],
   }};
-  const runP5Stream = async (chunksList) => {{
+  const runP5Stream = async (chunksList, buffered = false) => {{
     const host = document.createElement('div');
     host.hidden = true;
     document.body.appendChild(host);
@@ -13134,6 +13298,11 @@ async function runPass5LiveChecks() {{
       transport: {{
         fetch: async (url, init) => {{
           if (String(url).includes('/api/p5/stream')) {{
+            if (buffered) {{
+              const data = encUtf8.encode(chunksList.join(''));
+              return {{ status:200, ok:true, headers:new Headers({{'content-type':'application/x-ndjson'}}),
+                body:null, arrayBuffer:async () => data.buffer }};
+            }}
             const body = new ReadableStream({{
               start(controller) {{
                 for (const chunkStr of chunksList) controller.enqueue(encUtf8.encode(chunkStr));
@@ -13172,6 +13341,12 @@ async function runPass5LiveChecks() {{
   const p5SplitOk = await runP5Stream([
     '{{"id":"s1","body":"One"}}\n{{"id":"s2","body":"Two"}}\n',
   ]);
+  const bufferedSplit = await runP5Stream([
+    '{{"id":"s1","body":"One"}}\n{{"id":"s2","body":"Two"}}\n',
+  ], true);
+  if (bufferedSplit.status !== 'ready' || bufferedSplit.items !== p5SplitOk.items ||
+      bufferedSplit.stats.wasmCapCalls !== 1 || bufferedSplit.stats.inFlight !== 0)
+    throw Error('buffered stream diverged from reader '+JSON.stringify(bufferedSplit));
   // #2b: Single 120-byte native chunk > staging_bytes (96) fails with STREAM_STAGING_EXCEEDED!
   const p5StagingErr = await runP5Stream([
     '{{"id":"s1","body":"' + 'S'.repeat(100) + '"}}\n',
@@ -13188,6 +13363,9 @@ async function runPass5LiveChecks() {{
           const body = new ReadableStream({{
             start(controller) {{
               controller.enqueue(encUtf8.encode('{{"id":"s1","body":"Prefix"}}\n'));
+              // Empty chunks after capability EOF still count against the
+              // transport limit. They cannot hide a later data packet.
+              controller.enqueue(new Uint8Array(0));
               controller.enqueue(encUtf8.encode('{{"id":"s2","body":"TrailingUnread"}}\n'));
               controller.close();
             }},
@@ -13374,7 +13552,7 @@ async function runPass6LiveChecks() {{
     config,
     wir: config.replace('manifest.json', 'app.wir'),
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
-    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
         if (String(url).includes('/api/p6/js')) {{
@@ -13450,7 +13628,7 @@ async function runPass6LiveChecks() {{
   try {{
     const unexpected = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: '/complete-js/app.wir',
-      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     }});
     unexpected.unmount();
   }} catch (e) {{
@@ -13460,7 +13638,7 @@ async function runPass6LiveChecks() {{
   try {{
     const trunc = await mountP6Js(jHost, {{
       config: '/p6-js/manifest.json', wir: new Uint8Array([0x57, 0x49, 0x52, 0x31, 6, 0, 0, 0]),
-      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+      actorWasm: '/runtime/actor_wasm_runtime.wasm', brokerWasm: '/p6-js/fetch_broker_wasm.wasm',
     }});
     trunc.unmount();
   }} catch (e) {{
@@ -13483,7 +13661,6 @@ async function runPass6LiveChecks() {{
   document.body.appendChild(wHost);
   const wH = await mountP6Wire(wHost, {{
     config: '/p6-wire/manifest.json',
-    wir: '/p6-wire/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -13763,7 +13940,6 @@ async function runPass7LiveChecks() {{
   document.body.appendChild(lwHost);
   const lwH = await mountP7WireLong(lwHost, {{
     config: '/p7-wire-long/manifest.json',
-    wir: '/p7-wire-long/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
@@ -14283,7 +14459,7 @@ document.documentElement.dataset.ready = 'true';
     );
     static_files.insert(
         "/p6-js/fetch_broker_wasm.wasm".to_owned(),
-        ("application/wasm", broker_wasm.clone()),
+        ("application/wasm", shared_broker),
     );
     insert_wir(&mut static_files, "/p6-wire", &p6_wire_bundle);
     static_files.insert(
@@ -16005,15 +16181,20 @@ document.documentElement.dataset.ready = 'true';
         // manifest-approved third-party origin succeeds via confined WASM capability!
         let serve_third_party = cdp.eval_promise(&format!(
             r#"(async () => {{
-              const {{ mount }} = await import('./dom-shell.mjs');
+              // Reuse the exact generation which snapshotted the transport
+              // before standalone boot disabled ambient fetch.
+              const shell = document.querySelector('script[type=module][src$="dom-shell.mjs"]');
+              const {{ mount }} = await import(shell.src);
               const host = document.createElement('div');
               document.body.appendChild(host);
               const h = await mount(host, {{
-                config: './manifest.json',
+                config: document.documentElement.dataset.wodgetManifest,
                 capabilities: {{
                   'notes.wasm_cap': {{
                     kind: 'wasm',
-                    url: './gateway_capability_wasm.wasm',
+                    // This host-supplied module is served at the bundle root,
+                    // outside the immutable compiler generation.
+                    url: '/gateway_capability_wasm.wasm',
                     plan: {{
                       version: 1,
                       ops: [{{
@@ -16038,9 +16219,10 @@ document.documentElement.dataset.ready = 'true';
               while (Date.now() - t0 < 5000) {{
                 const txt = host.querySelector('.serve-fetched')?.textContent || '';
                 if (txt !== 'idle') {{
+                  const errors = h.getStats().lastErrors;
                   h.unmount();
                   host.remove();
-                  return {{ fetched: txt }};
+                  return {{ fetched: txt, errors }};
                 }}
                 await new Promise((r) => setTimeout(r, 25));
               }}
@@ -16086,7 +16268,12 @@ document.documentElement.dataset.ready = 'true';
     let _ = TcpStream::connect(api_addr);
     let _ = api_thread.join();
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     let _ = fs::remove_dir_all(&runtime_stage);
     let _ = fs::remove_dir_all(&standalone_dir);
@@ -16621,20 +16808,14 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("async function runWasmCapability(")
         .expect("end of runDirectBrokerFetch");
     let direct = &shell[direct_start..direct_start + direct_end];
-    assert!(
-        direct.contains("evalRes.evalTag === 1")
-            && direct.contains("if (isMutation && evalIndeterminate)"),
-        "direct fetch must restrict unconditional indeterminate abort to mutations and honor broker evalTag === 1"
-    );
-    assert!(
-        direct.contains("if (evalVerdict === 'applied')"),
-        "direct fetch must still reject applied + failed as protocol"
-    );
-    assert!(
-        !direct.contains("if (rule.verdict === 'indeterminate') {")
-            && !direct.contains("if (evalIndeterminate) {"),
-        "direct fetch must not unconditionally reject query indeterminate verdicts"
-    );
+    // The seven-byte compatibility result has one decision point for
+    // every driver. The staged path receives a broker action directly.
+    assert!(shell.contains("const uncertain=result.evalTag===1 || verdict==='indeterminate'"));
+    assert!(shell.contains("if(mutation && (uncertain ||"));
+    assert!(shell.contains("if(failed && verdict==='applied')"));
+    assert!(direct.contains("confirmResponse(ef,receipt,'ok',text)"));
+    assert!(direct.contains("reportResponseFailure(ef,route,receipt,"));
+    assert!(!direct.contains("rule.verdict"));
 
     // 2. Confined WASM capability: indeterminate on ok completion rejects only mutations,
     //    and indeterminate on failed completion delivers rule.completion.code for queries.
@@ -16645,15 +16826,10 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("function brokerCheckData(")
         .expect("end of runWasmCapability");
     let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
-    assert!(
-        wasm_body.contains("evalRes.evalTag === 1")
-            && wasm_body.contains("if (isMutation && evalIndeterminate)"),
-        "WASM capability must preserve query indeterminate ok completions while keeping mutation unknown_completion"
-    );
-    assert!(
-        wasm_body.contains("matchedNeutralRule.completion.code || capCode"),
-        "WASM capability must deliver rule.completion.code for query indeterminate failures"
-    );
+    assert!(wasm_body.contains("acceptResponse(ef,route,receipt,'ok')"));
+    assert!(wasm_body.contains("reportResponseFailure(ef,route,receipt,capMessage)"));
+    assert!(shell.contains("const code=completion.code || httpRefusalCode(resp.status)"));
+    assert!(!wasm_body.contains("rule.verdict"));
 
     // 3. Trusted-host JS capability: supports ctx.fetch, { tag: 'ok', value } / { tag: 'failed', code }
     //    envelopes and raw values, preserving query indeterminate & not_applied typed ok variants.
@@ -16661,7 +16837,7 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .find("async function runJsCapability(")
         .expect("runJsCapability");
     let js_end = shell[js_start..]
-        .find("function encodeOptionalQueryValue(")
+        .find("function buildCanonicalCapRequest(")
         .unwrap_or(shell.len() - js_start);
     let js_body = &shell[js_start..js_start + js_end];
     assert!(
@@ -16672,11 +16848,9 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         js_body.contains("function unwrapJsProviderCompletion("),
         "trusted-host JS must unwrap provider-neutral ok/failed completion envelopes"
     );
-    assert!(
-        js_body.contains("lastNeutralEval.evalTag === 1")
-            && js_body.contains("if (isMutation && evalIndeterminate)"),
-        "trusted-host JS must allow query indeterminate ok variants while rejecting mutations as unknown_completion"
-    );
+    assert!(js_body.contains("confirmResponse(ef,lastNeutralEval,'ok',completion.value)"));
+    assert!(js_body.contains("confirmResponse(ef,lastNeutralEval,'failed',completion.code)"));
+    assert!(!js_body.contains("rule.verdict"));
 }
 
 #[test]
@@ -16925,7 +17099,14 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .expect("end of runDirectBrokerFetch");
     let direct_body = &shell[direct_start..direct_start + direct_end];
     assert!(direct_body.contains("rawText = decFatal.decode(rawBytes);"));
-    assert!(direct_body.contains("new TextDecoder('utf-8', { fatal: true })"));
+    assert!(direct_body.contains("await readDirectStream("));
+    let stream = shell
+        .split_once("async function readDirectStream(")
+        .expect("direct stream reader")
+        .1;
+    let stream = stream.split_once("\n  }").expect("end of stream reader").0;
+    assert!(stream.contains("new TextDecoder('utf-8', { fatal: true })"));
+    assert!(stream.contains("streamDec.decode()"));
     assert!(direct_body.contains("decodeUtf8Strict(rawBytes, 'response body')"));
 
     // 6. P3 polish: strict validateContext === true & rootEl.replaceChildren() on stale abort,
@@ -16972,9 +17153,8 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .find("function decodeStrictCapFailure(")
         .expect("end of measureResponseHeaders");
     let measure_fn = &shell[measure_start..measure_start + measure_end];
-    assert!(measure_fn.contains("const seen = new Set();"));
-    assert!(measure_fn.contains("trimHttpWhitespace(rawV)"));
-    assert!(measure_fn.contains("headerBytes += 2 + enc.encode(v).byteLength;"));
+    assert!(measure_fn.contains("callBrokerTransport('broker_measure_response_headers'"));
+    assert!(measure_fn.contains("extractRawHeaderPairs(resp.headers)"));
 }
 
 #[test]
@@ -16985,32 +17165,47 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
     let minified = wodget::backends::wasm::dom_shell::emit_all();
     assert!(!minified.is_empty());
 
-    // 1. P1-2: hydration replay historyWatchers registration requires entry.kind === 'ok',
-    //    own-property lookup on config.host_ops, and actorAllowedHostOps(ef.actor).
+    // 1. P1-2: hydration replay historyWatchers registration uses brokerAdmitReplayEffect in per-actor
+    //    mode (and own-property + brokerAdmitHostOp in legacy shared-VM mode).
     let hydrate_start = shell
-        .find("async function hydrateSsr()")
-        .expect("hydrateSsr");
+        .find("async function hydrateSsrPerActor()")
+        .expect("hydrateSsrPerActor");
     let hydrate_end = shell[hydrate_start..]
-        .find("function mountCsrFallback(")
-        .expect("end of hydrateSsr");
+        .find("const hydrateSsr = hydrateSsrPerActor;")
+        .expect("end of hydrateSsrPerActor");
     let hydrate_body = &shell[hydrate_start..hydrate_start + hydrate_end];
     assert!(
-        hydrate_body.contains("Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)"),
-        "hydration replay must use own-property lookup on config.host_ops"
+        hydrate_body.contains("brokerAdmitReplayEffect(r, ef, entry)"),
+        "per-actor hydration replay must mediate entries through brokerAdmitReplayEffect"
+    );
+    let legacy_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_for_unminified(
+        wodget::backends::wasm::dom_shell::DomShellFeatures {
+            has_hydration: true,
+            has_history: true,
+            has_per_actor_isolation: false,
+            ..wodget::backends::wasm::dom_shell::DomShellFeatures::default()
+        },
+    ));
+    let leg_h_start = legacy_shell
+        .find("async function hydrateSsr()")
+        .expect("legacy hydrateSsr");
+    let leg_h_end = legacy_shell[leg_h_start..]
+        .find("function mountCsrFallback(")
+        .expect("end of legacy hydrateSsr");
+    let leg_h_body = &legacy_shell[leg_h_start..leg_h_start + leg_h_end];
+    assert!(
+        leg_h_body.contains("Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)"),
+        "legacy hydration replay must use own-property lookup on config.host_ops"
     );
     assert!(
-        !hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "hydration replay must fail closed when actor_host_ops is absent"
+        leg_h_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
+        "legacy hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
     );
     assert!(
-        hydrate_body.contains("brokerAdmitHostOp(ef.actor, ef.op)"),
-        "hydration replay must check brokerAdmitHostOp(ef.actor, ef.op) before registering historyWatchers"
-    );
-    assert!(
-        hydrate_body.contains(
+        leg_h_body.contains(
             "if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed)"
         ),
-        "hydration replay must only register historyWatchers when entry.kind === 'ok' and op is allowed"
+        "legacy hydration replay must only register historyWatchers when entry.kind === 'ok' and op is allowed"
     );
 
     // 2. P2-2: runJsCapability sticky brokerDenied and requestBudgetDenied flags enforced before rawResult.
@@ -17126,25 +17321,22 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "startRes.rc === 3 must not swallow malformed failure payloads into 'unavailable'"
     );
 
-    // 5. P2-5: neutralHeadersMatch rejects set-cookie across all branches and passes excludeSetCookie = true.
-    let nhm_start = shell
-        .find("function neutralHeadersMatch(ruleHeaders, respHeaders)")
-        .expect("neutralHeadersMatch");
-    let nhm_end = shell[nhm_start..]
-        .find("async function evaluateNeutralResponse(")
-        .expect("end of neutralHeadersMatch");
-    let nhm_fn = &shell[nhm_start..nhm_start + nhm_end];
+    // 5. P2-5: stream-start rule matching (including set-cookie exclusion) is delegated to
+    //    fetch-broker-wasm (`broker_match_stream_start`), with zero JS neutralHeadersMatch fallback.
+    let ssr_start = shell
+        .find("function evaluateNeutralStreamStart(route, resp)")
+        .expect("evaluateNeutralStreamStart");
+    let ssr_end = shell[ssr_start..]
+        .find("function matchesNeutralCompletion(")
+        .expect("end of evaluateNeutralStreamStart");
+    let ssr_fn = &shell[ssr_start..ssr_start + ssr_end];
     assert!(
-        nhm_fn.contains("if (String(hk).toLowerCase() === 'set-cookie') return false;"),
-        "neutralHeadersMatch must reject set-cookie rules across all branches"
+        ssr_fn.contains("broker_match_stream_start"),
+        "evaluateNeutralStreamStart must delegate to broker_match_stream_start"
     );
     assert!(
-        nhm_fn.contains("normalizeResponseHeaders(respHeaders, true)"),
-        "neutralHeadersMatch must pass excludeSetCookie = true to normalizeResponseHeaders"
-    );
-    assert!(
-        !nhm_fn.contains("normalizeResponseHeaders(respHeaders, false)"),
-        "neutralHeadersMatch must never pass excludeSetCookie = false"
+        !shell.contains("function neutralHeadersMatch("),
+        "JS neutralHeadersMatch fallback must be removed in favor of fetch-broker-wasm"
     );
 
     // 6. P3: uppercase credential_headers rejected, direct ERR_LIMIT_EXCEEDED mapped to 'budget',
@@ -17258,7 +17450,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "mediatedFetch must NOT eagerly call decFatal.decode(rawU8) before evaluateNeutralResponse"
     );
     let eval_pos = mf_body
-        .find("lastNeutralEval = await evaluateNeutralResponse(route, resp, rawU8);")
+        .find("lastNeutralEval = await decideResponse(ef,route,resp,rawU8,null,null,attempt);")
         .expect("evaluateNeutralResponse on rawU8");
     let lazy_dec_pos = mf_body
         .find("decodedText = decodeUtf8Strict(rawU8);")
@@ -17268,7 +17460,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "evaluateNeutralResponse must run on rawU8 before lazy UTF-8 decoding"
     );
     assert!(
-        mf_body.contains("if (!evalIndeterminate && evalVerdict === 'not_applied')"),
+        mf_body.contains("refused=lastNeutralEval.refused && !hadPriorNonRefusedDispatch"),
         "mediatedFetch must mark refused on matched neutral not_applied verdict"
     );
     assert!(
@@ -17284,7 +17476,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "resp.arrayBuffer() must return raw bytes without UTF-8 decoding"
     );
 
-    // 2. P2 #2: buildCanonicalFetchRequest rejects URL userinfo (raw authority '@' AND parsed.username/password).
+    // 2. P2 #2: buildCanonicalFetchRequest delegates URL/userinfo validation to broker_lower_transport_request.
     let canon_start = shell
         .find("function buildCanonicalFetchRequest(")
         .expect("buildCanonicalFetchRequest");
@@ -17293,20 +17485,9 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         .expect("end of buildCanonicalFetchRequest");
     let canon_body = &shell[canon_start..canon_start + canon_end];
     assert!(
-        canon_body.contains("if (rawAuthority.includes('@'))"),
-        "buildCanonicalFetchRequest must reject '@' in raw URL authority segment (catches empty userinfo like https://@host)"
-    );
-    assert!(
-        canon_body
-            .contains("if (!invalidReason && parsed && (parsed.username || parsed.password))"),
-        "buildCanonicalFetchRequest must reject parsed.username || parsed.password"
-    );
-    assert_eq!(
-        canon_body
-            .matches("invalidReason = 'userinfo not permitted in fetch URL';")
-            .count(),
-        2,
-        "both raw authority '@' and parsed userinfo checks must set the canonical userinfo invalidReason"
+        canon_body.contains("callBrokerTransport('broker_lower_transport_request'")
+            && canon_body.contains("decodeLoweredTransportResult("),
+        "buildCanonicalFetchRequest must delegate URL/userinfo validation to fetch-broker-wasm"
     );
 
     // 3. P2 #4: mediatedFetch short-circuits immediately on any sticky denial BEFORE brokerIssue,
@@ -17315,8 +17496,11 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         .find("const priorFailure = brokerDenied")
         .expect("sticky priorFailure check at start of mediatedFetch");
     let broker_issue_pos = mf_body
-        .find("const issued = brokerIssue(opened, canonical.wireReq);")
-        .expect("brokerIssue");
+        .find("if (!stagedIssue && !brokerIssue(opened, canonical.wireReq).ok)")
+        .expect("immediate brokerIssue");
+    let staged_issue_pos = mf_body
+        .find("if (stagedIssue && !brokerIssue(opened, canonical.wireReq).ok)")
+        .expect("staged brokerIssue");
     let cred_inject_pos = mf_body
         .find("const credInjected = await resolveAndInjectCredentialHeaders(")
         .expect("resolveAndInjectCredentialHeaders");
@@ -17326,7 +17510,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     assert!(
         prior_check_pos < broker_issue_pos
             && broker_issue_pos < cred_inject_pos
-            && cred_inject_pos < base_fetch_pos,
+            && cred_inject_pos < staged_issue_pos
+            && staged_issue_pos < base_fetch_pos,
         "sticky denial guard must execute at start of mediatedFetch before brokerIssue, credential injection, and baseFetch"
     );
     for flag in [
@@ -17467,10 +17652,8 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
     let minified = wodget::backends::wasm::dom_shell::emit_all();
     assert!(!minified.is_empty());
 
-    // 1. P1 #1: buildCanonicalFetchRequest rejects '%' in path segments (parity with
-    //    is_safe_wire_path_segment) AND checks parsedSegs for empty/dot segments and
-    //    exact segment-by-segment equality so WHATWG normalization (e.g. /v1/%2e -> /v1/)
-    //    cannot smuggle past a GET /v1/{id} broker rule.
+    // 1. P1 #1: buildCanonicalFetchRequest delegates canonical URL/path/query/header validation
+    //    (rejecting empty, dot, backslash, and '%' segments) to broker_lower_transport_request.
     let canon_start = shell
         .find("function buildCanonicalFetchRequest(")
         .expect("buildCanonicalFetchRequest");
@@ -17479,19 +17662,9 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .expect("end of buildCanonicalFetchRequest");
     let canon_body = &shell[canon_start..canon_start + canon_end];
     assert!(
-        canon_body.contains(
-            "s === '' || s === '.' || s === '..' || s.includes('\\\\') || s.includes('%')"
-        ),
-        "buildCanonicalFetchRequest must reject empty, dot, backslash, and '%' path segments"
-    );
-    assert!(
-        canon_body.contains("parsedSegs.length !== segs.length"),
-        "buildCanonicalFetchRequest must compare parsedSegs.length against segs.length"
-    );
-    assert!(
-        canon_body
-            .contains("parsedSegs.some((s, i) => !s || s === '.' || s === '..' || s !== segs[i])"),
-        "buildCanonicalFetchRequest must reject empty/dot segments and any segment-by-segment divergence in parsedSegs"
+        canon_body.contains("callBrokerTransport('broker_lower_transport_request'")
+            && canon_body.contains("decodeLoweredTransportResult("),
+        "buildCanonicalFetchRequest must delegate canonicalization to broker_lower_transport_request"
     );
 
     // 2. P2 #1: syncExternalLink aligns both click and sync call sites with syncHostView,
@@ -17500,7 +17673,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function syncExternalLink(el)")
         .expect("syncExternalLink");
     let ext_end = shell[ext_start..]
-        .find("let dragSession = null;")
+        .find("const LAZY_ADAPTER_FEATURES = Object.freeze({")
         .expect("end of syncExternalLink");
     let ext_fn = &shell[ext_start..ext_start + ext_end];
     assert!(
@@ -17557,7 +17730,7 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("function clearSwapTemplates(domPrefix)")
         .expect("clearSwapTemplates");
     let clear_swap_end = shell[clear_swap_start..]
-        .find("function collectReplayEntries(domPrefix, preIndexedScripts = null)")
+        .find("function deliverReplayEntryForActor(")
         .expect("end of clearSwapTemplates");
     let clear_swap_fn = &shell[clear_swap_start..clear_swap_start + clear_swap_end];
     assert!(
@@ -17753,44 +17926,75 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         !shell.contains("rule.completion.code || httpRefusalCode(resp.status) || 'unavailable'"),
         "dom-shell.mjs must never settle codeless mutation failures directly to 'unavailable'"
     );
-    assert!(
-        shell.matches(".evalTag === 1").count() >= 11,
-        "all downstream neutral evaluation consumers (WASM cap, JS cap, direct broker, stream EOF) must check evalTag === 1"
-    );
-    assert!(
-        shell.contains("eofEval.settledOutcome === 2"),
-        "stream EOF neutral evaluation must honor broker settledOutcome === 2 for mutations"
-    );
-    let direct_start = shell
-        .find("async function runDirectBrokerFetch(")
-        .expect("runDirectBrokerFetch");
-    let direct_section = &shell[direct_start..];
+    // The immediate interpreter has one settlement policy. The staged
+    // drivers must never reinterpret its verdict or synthesize a refusal.
+    assert!(shell.contains("uncertain=result.evalTag===1"));
+    assert!(shell.contains("failed && (result.settledOutcome===2 || !code)"));
+    assert!(shell.contains("kind==='end' && result.settledOutcome===2"));
+    assert!(shell.contains(
+        "verdict==='not_applied' && (completion.tag==='ok' || result.settledOutcome!==2)"
+    ));
+    let staged = wodget::backends::wasm::dom_shell::emit_staged_csr(
+        wodget::backends::wasm::dom_shell::DomShellFeatures::from_bitmask(0x17e0),
+    )
+    .unwrap();
+    assert!(staged.contains("responseStep(ef,HOST_EVALUATE,attempt,"));
+    assert!(staged.contains("responseStep(ef,HOST_MATCH,receipt.attempt,"));
+    for duplicate in [
+        ".settledOutcome",
+        ".evalTag",
+        "matchesNeutralCompletion(",
+        "evaluateNeutralResponseViaBroker(",
+    ] {
+        assert!(
+            !staged.contains(duplicate),
+            "duplicate browser policy {duplicate}"
+        );
+    }
+    for path in [
+        "rawU8)",
+        "errRead.bytes)",
+        "allStreamBytes,'end')",
+        "errBuf,compKind,compPayload)",
+        "rawBuf,'failed',capCode)",
+        "rawBuf,'ok',outText)",
+        "fullBytes,'failed',capCode)",
+        "fullBytes,'ok',singlePayload)",
+        "rawU8,null,null,attempt)",
+    ] {
+        assert!(
+            shell.contains(&format!("decideResponse(ef,route,resp,{path}")),
+            "missing immediate settlement for {path}"
+        );
+    }
+    // The staged drivers share stream completion and pass confined
+    // success and failure through the same settlement point.
+    let staged_paths = [
+        "ef,route,resp,bytes)",
+        "ef,route,resp,bytes,null,null,attempt)",
+        "call.ef,call.route,resp,bytes,'end')",
+        "call.ef,call.route,resp,bytes,kind,payload)",
+    ];
+    for path in staged_paths {
+        assert!(
+            staged.contains(&format!("await decideResponse({path}")),
+            "missing staged settlement for {path}"
+        );
+    }
     assert_eq!(
-        direct_section
-            .matches("(isMutation && (evalRes.settledOutcome === 2 || !refusalCode))")
-            .count(),
-        2,
-        "both non-stream and stream non-2xx direct broker fetch paths must settle mutations to unknown_completion when settledOutcome === 2 or !refusalCode"
-    );
-    assert!(
-        shell.contains("evalRes.settledOutcome === 2 || !compPayload")
-            && shell.contains("evalRes.settledOutcome === 2 || !capCode")
-            && shell
-                .matches("lastNeutralEval.settledOutcome === 2 || !refusalCode")
-                .count()
-                >= 2,
-        "WASM and JS capability mutation failure paths (including JS thrown-error path) must honor verified settledOutcome === 2"
+        staged.matches("await decideResponse(").count(),
+        staged_paths.len()
     );
 
     // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
-    // Rust Option<String>::is_some()), never ignored via truthiness checks.
+    // Rust Option<String>::is_some()), never ignored via truthiness checks (and stream-start
+    // delegates to broker_match_stream_start).
     assert!(
         broker_eval_section.contains("const hasRuleHash = typeof r.body_sha256 === 'string';")
             && eval_fallback_section
                 .contains("rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'))")
-            && stream_start_section.contains(
-                "const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"
-            ),
+            && stream_start_section.contains("callBrokerTransport('broker_match_stream_start'")
+            && stream_start_section.contains("typeof r.body_sha256 === 'string'"),
         "neutral response evaluation and stream start must use typeof r.body_sha256 === 'string' for Rust parity"
     );
     assert!(

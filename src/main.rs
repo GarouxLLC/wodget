@@ -241,6 +241,12 @@ fn run_with_args(
         return Err("--per-actor-isolation and --no-per-actor-isolation cannot be combined".into());
     }
     let per_actor_isolation = !no_per_actor_isolation_flag;
+    let immediate_shell = if let Some(index) = args.iter().position(|a| a == "--immediate-shell") {
+        args.remove(index);
+        true
+    } else {
+        false
+    };
     let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
     {
         let option = args.remove(index);
@@ -316,6 +322,9 @@ fn run_with_args(
     }
     if enable_ssr && !is_wasm_command {
         return Err("--enable-ssr requires a WASM compile target".into());
+    }
+    if immediate_shell && (!is_wasm_command || !per_actor_isolation) {
+        return Err("--immediate-shell requires an isolated WASM target".into());
     }
     if (minify_js_flag || no_minify_js_flag) && !is_wasm_command {
         return Err("--minify-js and --no-minify-js require a WASM compile target".into());
@@ -471,6 +480,7 @@ fn run_with_args(
                 enable_ssr,
                 minify_js,
                 per_actor_isolation,
+                staged_isolation: !immediate_shell,
                 strict_css,
                 require_wcag_aa: deferred_require_wcag_aa,
                 ..wodget::wasm::WasmEmitOptions::default()
@@ -655,6 +665,7 @@ fn run_with_args(
                 enable_ssr,
                 minify_js,
                 per_actor_isolation,
+                staged_isolation: !immediate_shell,
                 strict_css,
                 require_wcag_aa: deferred_require_wcag_aa,
                 ..wodget::wasm::WasmEmitOptions::default()
@@ -787,7 +798,7 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--strict-css] [--require-wcag-aa] [--a11y-report=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | lsp [--workspace DIR] | mcp --workspace DIR [--policy FILE] [--flow-contract FILE] [--readonly] [--enable-browser-preview] | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--immediate-shell] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--strict-css] [--require-wcag-aa] [--a11y-report=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | lsp [--workspace DIR] | mcp --workspace DIR [--policy FILE] [--flow-contract FILE] [--readonly] [--enable-browser-preview] | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }

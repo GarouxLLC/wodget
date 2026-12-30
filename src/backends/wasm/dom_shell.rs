@@ -9,22 +9,34 @@
 //!
 //! Contains ZERO `app.js`, ZERO `ses.js`, ZERO `eval`/`Function`/`innerHTML`.
 
+#[cfg(all(test, feature = "minify-js"))]
+mod audit;
 mod canvas;
 mod canvas_board;
 mod caps;
 mod core;
 mod documents;
 mod drag;
+mod events;
 mod force_graph;
 mod history;
+#[doc(hidden)]
+pub mod host;
 mod hydrate;
+mod legacy;
+mod lifecycle;
+mod loader;
 #[cfg(feature = "minify-js")]
 mod precomputed;
+mod registration;
 mod services;
+mod staged;
+mod staged_hydration;
 mod stream_swap;
 mod tile_map;
 mod timers;
 
+pub(crate) use stream_swap::staged_swap;
 pub use stream_swap::{
     emit_stream_swap_mjs, emit_stream_swap_mjs_unminified, emit_stream_swap_mjs_with_options,
 };
@@ -137,6 +149,27 @@ impl DomShellFeatures {
     /// serves all actors (built-in `doc_engine` is retired).
     pub const fn runtime_profile(self) -> &'static str {
         "core"
+    }
+
+    /// Clears the six lazy-loaded rich host-view and drag adapter feature flags
+    /// so immediate `dom-shell.mjs` stays byte-identical (0 extra bytes) whether or not an
+    /// application declares rich adapters in `manifest.dom_shell_features`.
+    pub const fn without_lazy_adapters(mut self) -> Self {
+        self.has_drag = false;
+        self.has_canvas = false;
+        self.has_canvas_board = false;
+        self.has_force_graph = false;
+        self.has_tile_map = false;
+        self.has_document_editor = false;
+        self
+    }
+
+    #[cfg(all(feature = "wasm-validate", feature = "minify-js"))]
+    /// WHST needs only two loader shapes. All rich adapter combinations
+    /// share a cache entry. A shell without adapters excludes the loader.
+    fn staged_cache_key(self) -> u16 {
+        let core = self.without_lazy_adapters();
+        core.bitmask() | u16::from(core != self)
     }
 
     /// Computes the exact minimal [`DomShellFeatures`] required by `checked`
@@ -255,9 +288,24 @@ pub const JS_MINIFICATION_AVAILABLE: bool = cfg!(feature = "minify-js");
 /// `wodget-wasm` compiler), returns `source` unchanged.
 #[cfg(feature = "minify-js")]
 pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
+    minify_source(source, is_module, false)
+}
+
+#[cfg(feature = "minify-js")]
+fn minifier_options(staged: bool) -> oxc_minifier::MinifierOptions {
+    let mut options = oxc_minifier::MinifierOptions::default();
+    // Only the module exports are public. Preserve immediate cache identities.
+    if let Some(mangle) = &mut options.mangle {
+        mangle.top_level = staged;
+    }
+    options
+}
+
+#[cfg(feature = "minify-js")]
+fn minify_source(source: &str, is_module: bool, staged: bool) -> String {
     use oxc_allocator::Allocator;
     use oxc_codegen::{Codegen, CodegenOptions};
-    use oxc_minifier::{Minifier, MinifierOptions};
+    use oxc_minifier::Minifier;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
@@ -277,7 +325,7 @@ pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
         return source.to_owned();
     }
     let mut program = parsed.program;
-    let ret = Minifier::new(MinifierOptions::default()).build(&allocator, &mut program);
+    let ret = Minifier::new(minifier_options(staged)).build(&allocator, &mut program);
     Codegen::new()
         .with_options(CodegenOptions::minify())
         .with_scoping(ret.scoping)
@@ -292,20 +340,155 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     emit_for_with_options(features, true)
 }
 
+/// Standalone lazy-loaded ES adapter module emitted into a compiled WASM bundle
+/// alongside `dom-shell.mjs` when declared by `manifest.dom_shell_features`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmittedAdapterModule {
+    /// Closed adapter key recorded in `manifest.runtime.adapters` (e.g. `"tile_map"`, `"drag"`).
+    pub key: &'static str,
+    /// Corresponding boolean field name in `manifest.dom_shell_features`.
+    pub feature: &'static str,
+    /// Portable bundle-relative path (e.g. `"adapters/tile-map.mjs"`).
+    pub path: &'static str,
+    /// Deterministic ES module JavaScript source (minified when `minify` is enabled).
+    pub source: String,
+}
+
+struct LazyAdapterSpec {
+    key: &'static str,
+    feature: &'static str,
+    path: &'static str,
+    raw_source: &'static str,
+    staged_source: &'static str,
+    enabled: fn(DomShellFeatures) -> bool,
+}
+
+const LAZY_ADAPTER_SPECS: &[LazyAdapterSpec] = &[
+    LazyAdapterSpec {
+        key: "document_editor",
+        feature: "has_document_editor",
+        path: "adapters/documents.mjs",
+        raw_source: documents::ADAPTER_MODULE_JS,
+        staged_source: documents::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_document_editor,
+    },
+    LazyAdapterSpec {
+        key: "canvas_points",
+        feature: "has_canvas",
+        path: "adapters/canvas.mjs",
+        raw_source: canvas::ADAPTER_MODULE_JS,
+        staged_source: canvas::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_canvas,
+    },
+    LazyAdapterSpec {
+        key: "canvas_board",
+        feature: "has_canvas_board",
+        path: "adapters/canvas-board.mjs",
+        raw_source: canvas_board::ADAPTER_MODULE_JS,
+        staged_source: canvas_board::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_canvas_board,
+    },
+    LazyAdapterSpec {
+        key: "force_graph",
+        feature: "has_force_graph",
+        path: "adapters/force-graph.mjs",
+        raw_source: force_graph::ADAPTER_MODULE_JS,
+        staged_source: force_graph::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_force_graph,
+    },
+    LazyAdapterSpec {
+        key: "tile_map",
+        feature: "has_tile_map",
+        path: "adapters/tile-map.mjs",
+        raw_source: tile_map::ADAPTER_MODULE_JS,
+        staged_source: tile_map::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_tile_map,
+    },
+    LazyAdapterSpec {
+        key: "drag",
+        feature: "has_drag",
+        path: "adapters/drag.mjs",
+        raw_source: drag::ADAPTER_MODULE_JS,
+        staged_source: drag::STAGED_ADAPTER_MODULE_JS,
+        enabled: |f| f.has_drag,
+    },
+];
+
+/// Emits one standalone lazy adapter ES module by closed adapter key.
+pub fn emit_adapter_module_by_key(key: &str, minify: bool) -> Option<String> {
+    let spec = LAZY_ADAPTER_SPECS.iter().find(|s| s.key == key)?;
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(spec.key)
+        {
+            return Some(cached.clone());
+        }
+        let minified = minify_js(spec.raw_source, true);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(spec.key, minified.clone());
+        }
+        return Some(minified);
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    Some(spec.raw_source.to_owned())
+}
+
+/// Emits standalone lazy ES adapter modules for ONLY the rich host-view / drag
+/// features declared in `features`. Returns an empty vector when none are used.
+pub fn emit_adapter_modules(features: DomShellFeatures, minify: bool) -> Vec<EmittedAdapterModule> {
+    adapter_modules(features, minify, false)
+}
+
+pub(super) fn adapter_modules(
+    features: DomShellFeatures,
+    minify: bool,
+    staged: bool,
+) -> Vec<EmittedAdapterModule> {
+    let mut out = Vec::new();
+    for spec in LAZY_ADAPTER_SPECS {
+        if (spec.enabled)(features) {
+            let source = if staged {
+                #[cfg(feature = "minify-js")]
+                if minify {
+                    minify_js(spec.staged_source, true)
+                } else {
+                    spec.staged_source.to_owned()
+                }
+                #[cfg(not(feature = "minify-js"))]
+                spec.staged_source.to_owned()
+            } else {
+                emit_adapter_module_by_key(spec.key, minify).expect("known adapter")
+            };
+            out.push(EmittedAdapterModule {
+                key: spec.key,
+                feature: spec.feature,
+                path: spec.path,
+                source,
+            });
+        }
+    }
+    out
+}
+
 /// Emits the deterministic ES module source for `dom-shell.mjs` containing
 /// ONLY the adapter chunks enabled in `features`, optionally minified.
 pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String {
+    let core_features = features.without_lazy_adapters();
     #[cfg(feature = "minify-js")]
     if minify {
         static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, String>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
-            && let Some(cached) = guard.get(&features)
+            && let Some(cached) = guard.get(&core_features)
         {
             return cached.clone();
         }
-        let raw = emit_for_unminified(features);
-        let mask = features.bitmask();
+        let raw = emit_for_unminified(core_features);
+        let mask = core_features.bitmask();
         if let Some(entry) = precomputed::PRECOMPUTED_SHELL_VARIANTS
             .iter()
             .find(|v| v.bitmask == mask)
@@ -313,37 +496,225 @@ pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String
         {
             let hit = entry.minified.to_owned();
             if let Ok(mut guard) = cache.lock() {
-                guard.insert(features, hit.clone());
+                guard.insert(core_features, hit.clone());
             }
             return hit;
         }
         let minified = minify_js(&raw, true);
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(features, minified.clone());
+            guard.insert(core_features, minified.clone());
         }
         return minified;
     }
     #[cfg(not(feature = "minify-js"))]
     let _ = minify;
-    emit_for_unminified(features)
+    emit_for_unminified(core_features)
 }
 
 /// Emits the readable, unminified ES module source for `dom-shell.mjs`
 /// containing ONLY the adapter chunks enabled in `features`.
+///
+/// Default isolated per-actor builds (`has_per_actor_isolation == true`) emit
+/// exclusively through [`emit_isolated_for_unminified`]; explicit
+/// `--no-per-actor-isolation` and 0-actor `not_applicable` builds route to the
+/// isolated legacy emitter in [`legacy::emit_legacy_for_unminified`].
 pub fn emit_for_unminified(features: DomShellFeatures) -> String {
+    let features = features.without_lazy_adapters();
+    if !features.has_per_actor_isolation {
+        return legacy::emit_legacy_for_unminified(features);
+    }
+    emit_isolated_for_unminified(features)
+}
+
+pub(super) fn push_network_effect_dispatch(out: &mut String, features: DomShellFeatures) {
+    let direct = match (features.has_wasm_caps, features.has_js_caps) {
+        (false, false) => {
+            out.push_str(include_str!("dom_shell/assets/dispatch/deny.mjs"));
+            return;
+        }
+        (true, false) => include_str!("dom_shell/assets/dispatch/direct_wasm.mjs"),
+        (false, true) => include_str!("dom_shell/assets/dispatch/direct_js.mjs"),
+        (true, true) => concat!(
+            include_str!("dom_shell/assets/dispatch/direct_wasm.mjs"),
+            include_str!("dom_shell/assets/dispatch/then_js.mjs")
+        ),
+    };
+    use std::fmt::Write;
+    write!(
+        out,
+        include_str!("dom_shell/assets/dispatch/network.mjs"),
+        wasm = if features.has_wasm_caps {
+            include_str!("dom_shell/assets/dispatch/wasm.mjs")
+        } else {
+            include_str!("dom_shell/assets/dispatch/deny_wasm.mjs")
+        },
+        js = if features.has_js_caps {
+            include_str!("dom_shell/assets/dispatch/js.mjs")
+        } else {
+            include_str!("dom_shell/assets/dispatch/deny_js.mjs")
+        },
+        direct = direct,
+        settle = if features.has_hydration {
+            include_str!("dom_shell/assets/dispatch/settle.mjs")
+        } else {
+            ""
+        },
+    )
+    .unwrap();
+}
+
+/// Emits the audited default isolated per-actor ES module kernel (`dom-shell.mjs`)
+/// with ZERO legacy shared-VM branches.
+fn emit_isolated_for_unminified(features: DomShellFeatures) -> String {
+    emit_isolated_variant(features, false)
+}
+
+/// Experimental in-process CSR emitter for the candidate ABI. Select the
+/// protocol before constructing a bundle. No fallback on failed activation.
+#[doc(hidden)]
+pub fn emit_staged_csr(features: DomShellFeatures) -> Option<String> {
+    if !features.has_per_actor_isolation || features.has_hydration {
+        return None;
+    }
+    Some(emit_isolated_variant(features, true))
+}
+
+#[cfg(feature = "wasm-validate")]
+#[derive(Clone)]
+pub(super) struct StagedShell {
+    pub source: String,
+    pub sha256: String,
+}
+
+#[cfg(feature = "wasm-validate")]
+impl StagedShell {
+    fn new(source: String) -> Self {
+        Self {
+            sha256: crate::artifacts::digest(source.as_bytes()),
+            source,
+        }
+    }
+}
+
+/// Keep WHST variants out of the shipped immediate artifact cache. Cache
+/// only normalized, isolated masks and never hold a lock across minification.
+#[cfg(feature = "wasm-validate")]
+pub(super) fn staged_shell(features: DomShellFeatures, minify: bool) -> StagedShell {
+    assert!(features.has_per_actor_isolation);
+    #[cfg(feature = "minify-js")]
+    if minify {
+        let key = features.staged_cache_key();
+        static CACHE: OnceLock<Mutex<HashMap<u16, StagedShell>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit.clone();
+        }
+        let js = StagedShell::new(minify_source(
+            &emit_isolated_variant(features, true),
+            true,
+            true,
+        ));
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, js.clone());
+        }
+        return js;
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    StagedShell::new(emit_isolated_variant(features, true))
+}
+
+/// Optional functions used by shared browser code must resolve inside
+/// the module even when a feature is absent. Otherwise a same-named page
+/// global can change the branch taken by a typeof check.
+fn bind_absent_host_features(out: &mut String, features: DomShellFeatures) {
+    out.push_str(include_str!("dom_shell/assets/absent/relay.mjs"));
+    if !features.has_hydration {
+        out.push_str(include_str!("dom_shell/assets/absent/hydration.mjs"));
+        out.push_str(include_str!("dom_shell/assets/absent/bind.mjs"));
+    }
+    if !features.has_history {
+        out.push_str(include_str!("dom_shell/assets/absent/history.mjs"));
+    }
+    if !features.has_clipboard_print {
+        out.push_str(include_str!("dom_shell/assets/absent/external.mjs"));
+    }
+    if !features.has_wasm_caps {
+        out.push_str(include_str!("dom_shell/assets/absent/wasm.mjs"));
+    }
+    if !features.has_js_caps {
+        out.push_str(include_str!("dom_shell/assets/absent/js.mjs"));
+    }
+    if !features.has_wasm_caps && !features.has_js_caps {
+        out.push_str(include_str!("dom_shell/assets/absent/routes.mjs"));
+        out.push_str(include_str!("dom_shell/assets/absent/transport.mjs"));
+    }
+}
+
+fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
+    debug_assert!(features.has_per_actor_isolation);
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
-    out.push_str(core::TOP_LEVEL_CORE);
-    if features.has_per_actor_isolation {
-        out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    let lazy = !staged || features != features.without_lazy_adapters();
+    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
+    let network = !staged || has_network_caps;
+    out.push_str(core::runtime_helpers(network, staged));
+    if !staged {
+        out.push_str(core::UNPINNED_WASM);
+    }
+    out.push_str(if staged {
+        core::staged_validation()
+    } else {
+        core::MODULE_VALIDATION
+    });
+    if lazy {
+        out.push_str(core::LAZY_GLOBALS);
+    }
+    out.push_str(&events::writers());
+    out.push_str(core::TOP_LEVEL_PER_ACTOR_HELPERS);
+    if !staged {
+        out.push_str(core::SHARED_PROGRAM_CALL);
+    }
+    out.push_str(if staged {
+        core::STAGED_SLICE_VALIDATION
+    } else {
+        core::SLICE_VALIDATION
+    });
+    if staged {
+        out.push_str(&host::codec());
+        if features.has_hydration {
+            out.push_str(host::HYDRATION);
+        }
+        if has_network_caps {
+            out.push_str(host::NETWORK);
+        }
+        out.push_str(include_str!("dom_shell/assets/loader/staged_abi.mjs"));
+        bind_absent_host_features(&mut out, features);
+    } else {
+        out.push_str(include_str!("dom_shell/assets/loader/immediate_abi.mjs"));
+    }
+    if staged {
+        out.push_str(core::NAMED_SLOTS);
     }
     if features.has_hydration {
-        out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
-        out.push_str(hydrate::TOP_LEVEL_HYDRATE);
+        out.push_str(if staged {
+            stream_swap::STAGED_JOURNAL
+        } else {
+            stream_swap::SHARED_PREHYDRATE_JOURNAL_JS
+        });
+        out.push_str(if staged {
+            hydrate::STAGED_HYDRATE
+        } else {
+            hydrate::TOP_LEVEL_HYDRATE
+        });
     }
     if features.has_clipboard_print {
-        out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
+        if !staged {
+            out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
+        }
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
     }
     // Always emit sha256Hex because manifest.runtime.actor_modules verification
@@ -353,370 +724,381 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(caps::TOP_LEVEL_WASM_CAPS);
     }
     if features.has_js_caps {
-        out.push_str(caps::TOP_LEVEL_JS_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_JS_DATA
+        } else {
+            caps::TOP_LEVEL_JS_CAPS
+        });
     }
 
-    // 2. mount() preamble & broker initialization
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_HEAD);
-    if features.has_hydration {
-        out.push_str(
-            "  if (confirmReplay && !(rootEl.dataset && rootEl.dataset.wodgetSsr === 'true')) {\n    throw new Error('SSR document required');\n  }\n",
-        );
+    let module = out;
+    let mut setup = String::new();
+    if staged && features.has_hydration {
+        setup.push_str(include_str!(
+            "dom_shell/assets/staged_hydration/install.mjs"
+        ));
+    }
+    setup.push_str(if staged {
+        loader::STAGED_CONFIG
     } else {
-        out.push_str("  if (confirmReplay) throw new Error('SSR hydration unavailable');\n");
+        loader::CONFIG
+    });
+    if !lazy {
+        setup.push_str(core::NO_LAZY_CONFIG);
     }
-    out.push_str(core::MOUNT_OPEN_PREAMBLE_TAIL);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_OPEN_ACTORS_PER_ACTOR);
+    setup.push_str(if staged {
+        loader::STAGED_ISOLATION
     } else {
-        out.push_str(core::MOUNT_OPEN_ACTORS_LEGACY);
+        loader::IMMEDIATE_ISOLATION
+    });
+    if !staged {
+        setup.push_str(loader::IMMEDIATE_VALIDATE_ISOLATION);
     }
-    out.push_str(core::MOUNT_OPEN_STATS_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
+    setup.push_str(loader::OVERRIDES);
+    if !staged {
+        setup.push_str(loader::IMMEDIATE_PLAN);
+    }
+    setup.push_str(loader::STATE);
+    setup.push_str(if staged {
+        loader::PINNED
     } else {
-        out.push_str(core::MOUNT_OPEN_STATS_LEGACY_FIELDS);
-    }
-    out.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
+        loader::IMMEDIATE_LOAD
+    });
+    setup.push_str(loader::INSTANTIATE);
+    setup.push_str(if staged {
+        loader::VALIDATE_PINNED
     } else {
-        out.push_str(core::MOUNT_LEGACY_ACTOR_SHIMS);
+        loader::IMMEDIATE_VALIDATE
+    });
+    setup.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
+    setup.push_str(if staged {
+        core::STAGED_STATS_SETUP
+    } else {
+        core::MOUNT_OPEN_STATS_SUFFIX
+    });
+    let mut out = String::new();
+    if staged {
+        out.push_str(staged::SESSION);
+    } else {
+        out.push_str(core::IMMEDIATE_DOM);
+        out.push_str(core::IMMEDIATE_ACTOR_STATE);
     }
-    out.push_str(core::MOUNT_BROKER_HELPERS_AND_INIT_OPEN);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
+    out.push_str(if staged {
+        staged::RELAYS
+    } else {
+        core::IMMEDIATE_RELAY_STATE
+    });
+    out.push_str(core::MOUNT_PER_ACTOR_STATE_AND_HELPERS);
+    out.push_str(if staged {
+        staged::EFFECTS
+    } else {
+        core::IMMEDIATE_EFFECTS
+    });
+    out.push_str(if staged {
+        core::STAGED_RETIRE
+    } else {
+        core::MOUNT_RETIRE
+    });
+    if !staged {
+        out.push_str(core::IMMEDIATE_FRAME_CALLS);
     }
-    out.push_str(core::MOUNT_BROKER_INIT_CLOSE_AND_DELIVER);
+    out.push_str(if network {
+        core::MOUNT_BROKER_NETWORK
+    } else {
+        core::LOCAL_ONLY
+    });
+    let client_only = staged && !features.has_hydration;
+    out.push_str(if client_only {
+        core::CSR_BROKER_HELPERS
+    } else if staged {
+        core::STAGED_BROKER_HELPERS
+    } else {
+        core::MOUNT_BROKER_HELPERS
+    });
+    out.push_str(if network && staged {
+        registration::TABLES
+    } else if network {
+        registration::NETWORK
+    } else {
+        registration::LOCAL
+    });
+    out.push_str(if staged && network {
+        registration::NETWORK_HOST
+    } else if staged {
+        registration::STAGED
+    } else {
+        registration::COMMON
+    });
+    out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
+    if features.has_hydration || !staged {
+        out.push_str(if staged {
+            events::STAGED_HYDRATION_EVENTS
+        } else {
+            events::HYDRATION_EVENTS
+        });
+    }
+    out.push_str(if client_only {
+        core::CSR_LISTENERS
+    } else {
+        core::MOUNT_LISTENERS
+    });
+    if !staged {
+        out.push_str(core::IMMEDIATE_DELIVERY);
+    }
+    out.push_str(core::MOUNT_JSON_EVENTS);
 
     // 3. Optional feature helpers inside mount()
     if features.has_history {
-        out.push_str(history::MOUNT_HISTORY_HELPERS);
-        if features.has_per_actor_isolation {
+        out.push_str(if staged {
+            history::STAGED_HISTORY
+        } else {
+            history::MOUNT_HISTORY_HELPERS
+        });
+        if !staged {
             out.push_str(history::MOUNT_HISTORY_PER_ACTOR_HELPERS);
         }
     } else if features.has_clipboard_print {
         out.push_str(history::ALLOW_NAV_STUB);
     }
 
-    out.push_str(core::MOUNT_DOM_HELPERS);
+    out.push_str(if staged {
+        core::STAGED_DOM_HELPERS
+    } else {
+        core::MOUNT_DOM_HELPERS
+    });
 
     if features.has_clipboard_print {
-        out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
-    }
-    if features.has_drag {
-        out.push_str(drag::MOUNT_DRAG);
+        out.push_str(if staged {
+            services::STAGED_ACTIVATION
+        } else {
+            services::MOUNT_CLIPBOARD_PRINT_HELPERS
+        });
     }
 
-    // 4. Host views (`OP_SYNC_HOST`)
+    // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
+    out.push_str(if lazy {
+        if staged {
+            core::staged_lazy()
+        } else {
+            core::MOUNT_LAZY
+        }
+    } else {
+        core::NO_LAZY
+    });
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
-    if features.has_canvas {
-        out.push_str(canvas::HOST_VIEW_CANVAS);
-    }
-    if features.has_canvas_board {
-        out.push_str(canvas_board::HOST_VIEW_CANVAS_BOARD);
-    }
-    if features.has_force_graph {
-        out.push_str(force_graph::HOST_VIEW_FORCE_GRAPH);
-    }
-    if features.has_tile_map {
-        out.push_str(tile_map::HOST_VIEW_TILE_MAP);
-    }
     if features.has_timers_shortcuts {
-        out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
+        out.push_str(if staged {
+            timers::STAGED_TIMED
+        } else {
+            timers::HOST_VIEW_TIMERS_SHORTCUTS
+        });
     }
     if features.has_history {
         out.push_str(history::HOST_VIEW_NAVIGATION_GUARD);
     }
-    if features.has_document_editor {
-        out.push_str(documents::HOST_VIEW_DOCUMENT_EDITOR);
-    }
-    out.push_str(core::MOUNT_HOST_VIEW_CLOSE);
 
     // 5. Event encoder & frame patcher
-    out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
-    if features.has_per_actor_isolation {
+    out.push_str(if staged {
+        events::STAGED_CAPTURE
+    } else {
+        events::CAPTURE
+    });
+    out.push_str(core::MOUNT_POPOVERS);
+    if staged {
+        out.push_str(staged::APPLY);
+    } else {
         out.push_str(core::MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_DISPATCH_LEGACY);
-    }
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
-    if features.has_hydration {
-        out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
-    }
-    out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
-    if features.has_clipboard_print {
-        out.push_str(
-            "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
-        );
-    }
-    out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
-    if features.has_hydration {
-        // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
-        // hydration fallback mount before replayEdits) is active.
-        let needle = "            el.setAttribute(k, v);\n";
-        if let Some(pos) = out.rfind(needle) {
-            out.replace_range(
-                pos..pos + needle.len(),
-                "            if (k !== 'data-wodget-cid' || fallbackRecovery || (hydrationGateHold && stats.hydrationFallback)) el.setAttribute(k, v);\n",
-            );
+        out.push_str(core::MOUNT_APPLY_FRAME_OPEN_HEAD);
+        if features.has_hydration {
+            out.push_str(core::MOUNT_APPLY_FRAME_HYDRATE_MISMATCH);
         }
-    }
-    if features.has_drag {
-        out.push_str(
-            "            if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);\n",
-        );
-    }
-    if features.has_history {
-        out.push_str(
-            "            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);\n",
-        );
-    }
-    if features.has_clipboard_print {
-        out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
-    }
-    out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
-    if features.has_clipboard_print {
-        out.push_str(
-            "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
-        );
-    }
-    out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
-    if features.has_hydration {
-        out.push_str(hydrate::APPLY_BIND_OPS);
-    }
-    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
-    if features.has_per_actor_isolation {
+        out.push_str(core::MOUNT_APPLY_FRAME_OPEN);
+        if features.has_clipboard_print {
+            out.push_str(include_str!("dom_shell/assets/attributes/set_external.mjs"));
+        }
+        out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
+        if features.has_hydration {
+            // Only attach data-wodget-cid while bounded CSR fallback recovery (or per-actor
+            // hydration fallback mount before replayEdits) is active.
+            out.push_str(include_str!("dom_shell/assets/attributes/set_hydrated.mjs"));
+        } else {
+            out.push_str(include_str!("dom_shell/assets/attributes/set.mjs"));
+        }
+        out.push_str(include_str!("dom_shell/assets/attributes/drag.mjs"));
+        if features.has_history {
+            out.push_str(include_str!("dom_shell/assets/attributes/route.mjs"));
+        }
+        if features.has_clipboard_print {
+            out.push_str(include_str!("dom_shell/assets/attributes/external.mjs"));
+        }
+        out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
+        if features.has_clipboard_print {
+            out.push_str(include_str!("dom_shell/assets/attributes/remove_href.mjs"));
+        }
+        out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
+        if features.has_hydration {
+            out.push_str(hydrate::APPLY_BIND_OPS);
+        }
+        out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_PREFIX);
         out.push_str(core::MOUNT_APPLY_EFFECTS_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_APPLY_EFFECTS_LEGACY);
+        out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
+        if features.has_hydration {
+            out.push_str(include_str!(
+                "dom_shell/assets/hydrate/advance_recovery.mjs"
+            ));
+        }
+        out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
     }
-    out.push_str(core::MOUNT_APPLY_TELEMETRY_AND_DISPATCH);
-    if features.has_hydration {
-        out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
+    if network {
+        out.push_str(core::MOUNT_WIRE);
     }
-    out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
 
     // 6. Capabilities & direct brokered fetch
-    let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     if has_network_caps {
-        out.push_str("\n  const capabilities = hostEnv.capabilities || {};\n");
+        if staged {
+            out.push_str(staged::NETWORK);
+        }
+        out.push_str(include_str!("dom_shell/assets/caps/bindings.mjs"));
+        if !staged {
+            out.push_str(caps::IMMEDIATE_STREAM);
+        }
+        out.push_str(caps::MOUNT_NETWORK_UTILS);
+        if !staged {
+            out.push_str(caps::IMMEDIATE_EVALUATOR);
+        }
         out.push_str(caps::MOUNT_DIRECT_BROKER_FETCH);
+        if !staged {
+            out.push_str(caps::IMMEDIATE_FAILURE);
+            out.push_str(caps::IMMEDIATE_RESPONSE);
+            out.push_str(caps::MOUNT_STREAM_START);
+            out.push_str(caps::IMMEDIATE_CONFIRM);
+        }
+        out.push_str(caps::MOUNT_RESPONSE_FORMATS);
+        if staged {
+            out.push_str(&caps::staged_http());
+            out.push_str(caps::STAGED_RESPONSE);
+        } else {
+            out.push_str(caps::IMMEDIATE_HTTP);
+            out.push_str(caps::IMMEDIATE_COMPLETE);
+            out.push_str(caps::MOUNT_RESPONSE);
+        }
     }
     if features.has_wasm_caps {
-        out.push_str(caps::MOUNT_WASM_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_WASM_CAPS
+        } else {
+            caps::MOUNT_WASM_CAPS
+        });
     }
     if features.has_js_caps {
-        out.push_str(caps::MOUNT_JS_CAPS);
+        out.push_str(if staged {
+            caps::STAGED_JS_CAPS
+        } else {
+            caps::MOUNT_JS_CAPS
+        });
     }
 
     // 7. Built-in host operations
-    out.push_str(core::MOUNT_HOST_OP_OPEN);
-    if features.has_history {
-        out.push_str(history::HOST_OP_HISTORY);
-    }
-    if features.has_preferences_session {
-        out.push_str(services::HOST_OP_PREFERENCES_SESSION);
-    }
-    if features.has_clipboard_print {
-        out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
-    }
-    out.push_str(core::MOUNT_HOST_OP_CLOSE);
-
-    // 8. Effect dispatcher
-    out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
-    if features.has_history {
-        out.push_str("      historyWatchers.delete(ef.id);\n");
-    }
-    out.push_str(core::MOUNT_RUN_EFFECT_MID);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
-    }
-    out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
-    if has_network_caps {
-        out.push_str(
-            r#"
-    const bindingName = config.op_to_binding ? config.op_to_binding[ef.op] : undefined;
-    const slot = config.op_to_slot ? config.op_to_slot[ef.op] : undefined;
-    const route = slot !== undefined ? routes[slot] : null;
-    const capSpec = capabilities[ef.op] || (bindingName ? capabilities[bindingName] : null);
-    const approvedCaps = Array.isArray(config.capabilities && config.capabilities.approved)
-      ? config.capabilities.approved
-      : [];
-    const approvedCap = approvedCaps.find((c) =>
-      (bindingName && c.binding === bindingName)
-      || (Array.isArray(c.operations) && c.operations.includes(ef.op))
-    ) || null;
-    const approvedTrust = approvedCap ? approvedCap.trust : null;
-
-    const ctrl = new AbortController();
-    inFlightCtrl.set(ef.id, ctrl);
-    try {
-      if (approvedTrust === 'confined_wasm') {
-"#,
-        );
-        if features.has_wasm_caps {
-            out.push_str(
-                r#"        if (capSpec && capSpec.kind === 'wasm') {
-          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);
-        } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
+    {
+        out.push_str(core::MOUNT_HOST_OP_OPEN);
+        if features.has_history {
+            out.push_str(history::HOST_OP_HISTORY);
         }
-"#,
-            );
-        } else {
-            out.push_str(
-                r#"        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
-"#,
-            );
-        }
-        out.push_str(
-            r#"      } else if (approvedTrust === 'confined_adapter') {
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `confined_adapter is unsupported on WASM target (no JS confinement compartment) for ${bindingName || ef.op}`);
-      } else if (approvedTrust === 'trusted_host') {
-"#,
-        );
-        if features.has_js_caps {
-            out.push_str(
-                r#"        if (capSpec && capSpec.kind === 'js') {
-          await runJsCapability(ef, bindingName, capSpec, route, ctrl);
-        } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
-        }
-"#,
-            );
-        } else {
-            out.push_str(
-                r#"        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
-"#,
-            );
-        }
-        out.push_str(
-            "      } else if (approvedTrust === 'direct_broker' || (approvedTrust === null && route)) {\n",
-        );
-        let mut first_branch = true;
-        if features.has_wasm_caps {
-            out.push_str(
-                "        if (capSpec && capSpec.kind === 'wasm') {\n          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
-            );
-            first_branch = false;
-        }
-        if features.has_js_caps {
-            if first_branch {
-                out.push_str("        if");
+        if features.has_preferences_session {
+            out.push_str(if staged {
+                services::STAGED_PREFERENCES
             } else {
-                out.push_str(" else if");
-            }
-            out.push_str(
-                " (capSpec && capSpec.kind === 'js') {\n          await runJsCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
-            );
+                services::HOST_OP_PREFERENCES_SESSION
+            });
         }
-        out.push_str(
-            r#" else if (capSpec) {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `unsupported capability kind for ${bindingName || ef.op}`);
-        } else if (route) {
-          await runDirectBrokerFetch(ef, route, ctrl);
-        } else {
-          stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);
+        if features.has_clipboard_print {
+            out.push_str(services::HOST_OP_CLIPBOARD_PRINT);
         }
-      } else {
-        stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `undeclared or unapproved operation ${ef.op}`);
-      }
-    } finally {
-      inFlightCtrl.delete(ef.id);
-"#,
-        );
-        if features.has_hydration {
-            out.push_str("      settleFallbackRecoveryIfIdle();\n");
-        }
-        out.push_str(
-            r#"    }
-"#,
-        );
-    } else {
-        out.push_str(
-            "    stats.blockedAttacks += 1;\n    deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);\n",
-        );
     }
-    out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
 
+    if !staged {
+        // 8. Effect dispatcher
+        out.push_str(core::MOUNT_RUN_EFFECT_OPEN);
+        if features.has_history {
+            out.push_str(include_str!("dom_shell/assets/history/remove_watcher.mjs"));
+        }
+        out.push_str(core::MOUNT_RUN_EFFECT_MID);
+        out.push_str(core::MOUNT_RUN_EFFECT_RELAY_DISPATCH);
+        out.push_str(core::MOUNT_RUN_EFFECT_HOST_OP);
+        push_network_effect_dispatch(&mut out, features);
+        out.push_str(core::MOUNT_RUN_EFFECT_CLOSE);
+    }
+
+    let handlers = out;
+    let mut boot = String::new();
     // 9. Broker security probes, initial mount, and unmount
-    out.push_str(core::MOUNT_PROBES);
+    boot.push_str(core::AMBIENT_PROBE);
+    if network {
+        boot.push_str(core::MOUNT_PROBES);
+    }
     if features.has_wasm_caps {
         if features.has_hydration {
-            out.push_str("\n  if (!confirmReplay) await preloadWasmCapabilities();\n");
+            boot.push_str(include_str!("dom_shell/assets/caps/preload_hydrated.mjs"));
         } else {
-            out.push_str("\n  await preloadWasmCapabilities();\n");
+            boot.push_str(include_str!("dom_shell/assets/caps/preload.mjs"));
         }
     }
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_BOOT_HELPERS_PER_ACTOR);
+    boot.push_str(if staged {
+        loader::BIND_PINNED
     } else {
-        out.push_str(core::MOUNT_BOOT_HELPERS_LEGACY);
-    }
+        core::IMMEDIATE_BIND
+    });
+    boot.push_str(if staged {
+        core::STAGED_BOOT
+    } else {
+        core::MOUNT_BOOT_HELPERS_PER_ACTOR
+    });
     if features.has_hydration {
-        out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
-        if features.has_per_actor_isolation {
-            out.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
+        boot.push_str(if staged {
+            hydrate::STAGED_OPEN
         } else {
-            out.push_str(hydrate::MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_SSR_BODY);
-        if features.has_history {
-            out.push_str(hydrate::MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_MID);
-        if features.has_history {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
-        }
-        out.push_str(hydrate::MOUNT_HYDRATE_CLOSE);
-        if features.has_per_actor_isolation {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_PER_ACTOR);
+            hydrate::MOUNT_HYDRATE_OPEN
+        });
+        boot.push_str(if staged {
+            staged_hydration::DOM
         } else {
-            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY);
+            hydrate::IMMEDIATE_ADOPT
+        });
+        boot.push_str(if staged {
+            hydrate::STAGED_REPLAY
+        } else {
+            hydrate::MOUNT_REPLAY
+        });
+        boot.push_str(if staged {
+            hydrate::STAGED_RECOVERY
+        } else {
+            hydrate::RECOVERY
+        });
+        if staged {
+            boot.push_str(staged_hydration::RECOVERY);
+            boot.push_str(staged_hydration::FLOW);
+        } else {
+            boot.push_str(hydrate::IMMEDIATE_REPLAY);
+            boot.push_str(hydrate::MOUNT_HYDRATE_PER_ACTOR);
         }
-        out.push_str(hydrate::MOUNT_HYDRATE_TAIL);
+        boot.push_str(hydrate::FALLBACK);
+        boot.push_str(hydrate::MOUNT_HYDRATE_TAIL);
     } else {
-        out.push_str("  mountCsrFresh();\n");
+        boot.push_str(include_str!("dom_shell/assets/lifecycle/fresh.mjs"));
     }
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY);
-    }
-    if features.has_hydration {
-        out.push_str(
-            "    try { endFallbackRecovery(); } catch {}\n    try { preHydrateJournal.clearRoot(rootEl); } catch {}\n",
-        );
-    }
-    if features.has_drag {
-        out.push_str("    try { cancelDragSession(); } catch {}\n");
-    }
-    if features.has_history {
-        out.push_str(
-            "    try { window.removeEventListener('popstate', onPopState); } catch {}\n    try { historyWatchers.clear(); } catch {}\n    try { navGuards.clear(); } catch {}\n",
-        );
-    }
-    if features.has_wasm_caps {
-        out.push_str("    try { preloadedWasmCaps.clear(); compiledWasmCaps.clear(); } catch {}\n");
-    }
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_PREFIX);
-    if features.has_per_actor_isolation {
-        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR);
-    } else {
-        out.push_str(core::MOUNT_GET_STATS_ACTOR_MEM_LEGACY);
-    }
-    out.push_str(core::MOUNT_UNMOUNT_CLOSE_SUFFIX);
-
-    out
+    lifecycle::mount(
+        module,
+        features,
+        &setup,
+        &handlers,
+        &boot,
+        &lifecycle::isolated_cleanup(staged),
+        if staged {
+            lifecycle::STAGED_STATS
+        } else {
+            lifecycle::ISOLATED_STATS
+        },
+    )
 }
 
 /// Emits the full ES module source for `dom-shell.mjs` with every adapter enabled.
@@ -737,6 +1119,338 @@ pub fn emit() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "minify-js")]
+    #[test]
+    #[ignore = "write reproducible local measurements to target/6c-audit"]
+    fn export_shell_audit() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/6c-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        audit::union();
+        for mask in [0, 0x800, 0x1000, 0x1800, 0x17e0, 0x1fe0] {
+            let features = DomShellFeatures::from_bitmask(mask);
+            for staged in [false, true] {
+                if staged && !features.has_per_actor_isolation {
+                    continue;
+                }
+                let label = if staged { "candidate" } else { "reference" };
+                let raw = if staged {
+                    emit_isolated_variant(features, true)
+                } else {
+                    emit_for_unminified(features)
+                };
+                let min = minify_source(&raw, true, staged);
+                assert!(!min.is_empty() && min.len() < raw.len());
+                let name = format!("{label}-{mask:04x}");
+                let (lines, generated) = audit::count(&raw);
+                if staged {
+                    audit::review_functions(mask, &raw);
+                }
+                if mask == 0x1000 && staged {
+                    audit::attribution(&raw, &min);
+                }
+                println!(
+                    "{name} raw={} min={} nonblank={lines} generated={} sha256={}",
+                    raw.len(),
+                    min.len(),
+                    generated,
+                    crate::artifacts::digest(min.as_bytes())
+                );
+                std::fs::write(dir.join(format!("{name}.mjs")), min).unwrap();
+                std::fs::write(dir.join(format!("{name}.raw")), raw).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_adapters_require_explicit_broker_replay_classification() {
+        use crate::providers::host::HostAdapter;
+        use wodget_dom_vocab::host::{HostReplay, host_replay};
+        for adapter in HostAdapter::ALL {
+            let expected = match adapter {
+                HostAdapter::HistoryWatch => HostReplay::History,
+                HostAdapter::SessionInfo => HostReplay::Session,
+                _ => HostReplay::Never,
+            };
+            assert_eq!(host_replay(adapter.name()), Some(expected), "{adapter:?}");
+        }
+        assert_eq!(host_replay("unknown"), None);
+    }
+
+    // Verify each individual selectable section, so a branch cannot be
+    // opened in one feature and accidentally closed inside another.
+    #[cfg(feature = "minify-js")]
+    #[test]
+    fn staged_sections_are_independently_parseable() {
+        let staged_cleanup = lifecycle::isolated_cleanup(true);
+        let immediate_cleanup = lifecycle::isolated_cleanup(false);
+        let staged_cleanup = staged_cleanup.as_str();
+        let immediate_cleanup = immediate_cleanup.as_str();
+        let staged_http = caps::staged_http();
+        let staged_http = staged_http.as_str();
+        macro_rules! check {
+            ($($source:path),+ $(,)?) => {
+                for (name,js) in [$( (stringify!($source),$source) ),+] {
+                    let allocator=oxc_allocator::Allocator::default();
+                    let parsed=oxc_parser::Parser::new(&allocator,js,oxc_span::SourceType::mjs()).parse();
+                    assert!(parsed.errors.is_empty(),"{name}: {:?}",parsed.errors);
+                }
+            };
+        }
+        let full_core = core::top_level_core(true);
+        let local_core = core::top_level_core(false);
+        check!(
+            loader::CONFIG,
+            loader::STAGED_CONFIG,
+            hydrate::STAGED_HYDRATE,
+            core::STAGED_BROKER_HELPERS,
+            core::CSR_BROKER_HELPERS,
+            core::CSR_LISTENERS,
+            host::HYDRATION,
+            host::NETWORK,
+            registration::STAGED,
+            full_core,
+            local_core,
+            core::TOP_LEVEL_PER_ACTOR_HELPERS,
+            stream_swap::STAGED_JOURNAL,
+            hydrate::TOP_LEVEL_HYDRATE,
+            services::TOP_LEVEL_EXTERNAL_URL,
+            services::TOP_LEVEL_SERVICE_REPLIES,
+            caps::TOP_LEVEL_SHA256,
+            caps::TOP_LEVEL_WASM_CAPS,
+            caps::STAGED_JS_DATA,
+            caps::TOP_LEVEL_JS_CAPS,
+            loader::STAGED_ISOLATION,
+            loader::IMMEDIATE_ISOLATION,
+            loader::IMMEDIATE_VALIDATE_ISOLATION,
+            loader::OVERRIDES,
+            loader::IMMEDIATE_PLAN,
+            loader::STATE,
+            loader::PINNED,
+            loader::IMMEDIATE_LOAD,
+            loader::INSTANTIATE,
+            loader::VALIDATE_PINNED,
+            loader::IMMEDIATE_VALIDATE,
+            loader::BIND_PINNED,
+            core::UNPINNED_WASM,
+            core::MODULE_VALIDATION,
+            core::SHARED_PROGRAM_CALL,
+            core::SLICE_VALIDATION,
+            core::STAGED_SLICE_VALIDATION,
+            core::IMMEDIATE_BIND,
+            core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS,
+            core::MOUNT_OPEN_STATS_SUFFIX,
+            core::STAGED_STATS_SETUP,
+            staged::SESSION,
+            staged::RELAYS,
+            core::MOUNT_PER_ACTOR_STATE_AND_HELPERS,
+            staged::EFFECTS,
+            core::MOUNT_RETIRE,
+            core::STAGED_RETIRE,
+            core::MOUNT_BROKER_NETWORK,
+            core::LOCAL_ONLY,
+            core::AMBIENT_PROBE,
+            core::MOUNT_BROKER_HELPERS,
+            registration::TABLES,
+            registration::NETWORK_HOST,
+            registration::NETWORK,
+            registration::LOCAL,
+            registration::COMMON,
+            core::MOUNT_BROKER_INIT_RELAYS,
+            events::HYDRATION_EVENTS,
+            core::MOUNT_LISTENERS,
+            core::MOUNT_JSON_EVENTS,
+            history::MOUNT_HISTORY_HELPERS,
+            history::ALLOW_NAV_STUB,
+            core::MOUNT_DOM_HELPERS,
+            core::STAGED_DOM_HELPERS,
+            core::NAMED_SLOTS,
+            services::MOUNT_CLIPBOARD_PRINT_HELPERS,
+            core::LAZY_GLOBALS,
+            core::MOUNT_LAZY,
+            core::NO_LAZY_CONFIG,
+            core::NO_LAZY,
+            core::MOUNT_HOST_VIEW_OPEN,
+            timers::HOST_VIEW_TIMERS_SHORTCUTS,
+            history::HOST_VIEW_NAVIGATION_GUARD,
+            events::STAGED_CAPTURE,
+            events::CAPTURE,
+            core::MOUNT_POPOVERS,
+            staged::APPLY,
+            core::MOUNT_WIRE,
+            staged::NETWORK,
+            caps::MOUNT_NETWORK_UTILS,
+            caps::MOUNT_DIRECT_BROKER_FETCH,
+            caps::IMMEDIATE_FAILURE,
+            caps::MOUNT_STREAM_START,
+            caps::MOUNT_RESPONSE_FORMATS,
+            caps::IMMEDIATE_HTTP,
+            staged_http,
+            caps::MOUNT_RESPONSE,
+            caps::STAGED_RESPONSE,
+            caps::MOUNT_WASM_CAPS,
+            caps::STAGED_WASM_CAPS,
+            caps::MOUNT_JS_CAPS,
+            caps::STAGED_JS_CAPS,
+            core::MOUNT_HOST_OP_OPEN,
+            history::HOST_OP_HISTORY,
+            services::HOST_OP_PREFERENCES_SESSION,
+            services::HOST_OP_CLIPBOARD_PRINT,
+            core::MOUNT_PROBES,
+            core::STAGED_BOOT,
+            core::MOUNT_BOOT_HELPERS_PER_ACTOR,
+            hydrate::MOUNT_HYDRATE_OPEN,
+            hydrate::STAGED_OPEN,
+            staged_hydration::DOM,
+            hydrate::MOUNT_REPLAY,
+            hydrate::STAGED_REPLAY,
+            hydrate::RECOVERY,
+            hydrate::STAGED_RECOVERY,
+            staged_hydration::RECOVERY,
+            staged_hydration::FLOW,
+            hydrate::FALLBACK,
+            hydrate::MOUNT_HYDRATE_TAIL,
+            staged_cleanup,
+            immediate_cleanup,
+            lifecycle::STAGED_STATS,
+            lifecycle::ISOLATED_STATS
+        );
+    }
+
+    #[cfg(all(feature = "wasm-validate", feature = "minify-js"))]
+    #[test]
+    fn staged_cache_is_independent_of_immediate_and_lazy_variants() {
+        for mask in precomputed::PRECOMPUTED_SHELL_VARIANTS
+            .iter()
+            .map(|v| v.bitmask)
+            .filter(|mask| mask & 0x1000 != 0)
+            .chain([0x10a0, 0x1ba0])
+        {
+            let features = DomShellFeatures::from_bitmask(mask);
+            let source = emit_isolated_variant(features, true);
+            let expected = minify_source(&source, true, true);
+            assert!(expected.len() < source.len());
+            let raw = staged_shell(features, false);
+            let min = staged_shell(features, true);
+            assert_eq!(raw.sha256, crate::artifacts::digest(source.as_bytes()));
+            assert_eq!(min.sha256, crate::artifacts::digest(expected.as_bytes()));
+            let network = features.has_wasm_caps || features.has_js_caps;
+            for methods in [
+                include_str!("dom_shell/assets/core/request_writers.mjs"),
+                include_str!("dom_shell/assets/core/response_readers.mjs"),
+            ] {
+                assert_eq!(source.contains(methods), network, "mask {mask:04x}");
+            }
+            assert_eq!(source.contains(registration::TABLES), network);
+            assert_eq!(source.contains(registration::LOCAL), !network);
+            assert_eq!(
+                source.contains(include_str!("dom_shell/assets/core/local_observation.mjs")),
+                !network
+            );
+            assert_eq!(
+                source.contains(include_str!("dom_shell/assets/staged/request_budget.mjs")),
+                network
+            );
+            assert!(raw.source == source);
+            assert!(min.source == expected);
+            let plain = features.without_lazy_adapters();
+            let drag = DomShellFeatures {
+                has_drag: true,
+                ..plain
+            };
+            let canvas = DomShellFeatures {
+                has_canvas: true,
+                ..plain
+            };
+            let loader = staged_shell(drag, true);
+            assert!(loader.source == staged_shell(canvas, true).source);
+            assert!(loader.source != staged_shell(plain, true).source);
+            assert!(
+                !staged_shell(plain, false)
+                    .source
+                    .contains("function loadSriModuleScript(")
+            );
+            assert!(
+                staged_shell(canvas, false)
+                    .source
+                    .contains("function loadSriModuleScript(")
+            );
+            assert!(emit_for(features) != expected);
+        }
+    }
+
+    #[test]
+    fn staged_csr_is_opt_in_and_uses_only_projected_commands() {
+        let isolated = DomShellFeatures {
+            has_per_actor_isolation: true,
+            ..Default::default()
+        };
+        let src = emit_staged_csr(isolated).unwrap();
+        for mask in 0..1 << 14 {
+            if mask & 0x1800 != 0x1000 {
+                assert!(emit_staged_csr(DomShellFeatures::from_bitmask(mask)).is_none());
+            }
+        }
+        for old in [
+            "usesSharedWir",
+            "loadWasmModule(",
+            "actor_load_program_for_actor",
+            "actor_set_isolated_actor",
+            "explicitPerActor",
+            "nodeParent",
+            "nodeChildren",
+            "actorNodeChildrenMap",
+            "new BR(bytes)",
+            "broker_validate_wfrm(",
+            "localToShellEffect",
+            "allocShellEffectId",
+            "shellEffectMeta",
+            "drainRelayQueue(",
+            "relayTxBuckets",
+            "storeRelaySeqOffset",
+            "pendingNonRelayById",
+        ] {
+            assert!(
+                !src.contains(old),
+                "old isolated path leaked into staged CSR: {old}"
+            );
+        }
+        for js in [&src, &minify_source(&src, true, true)] {
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, js, oxc_span::SourceType::mjs()).parse();
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        }
+    }
+
+    #[test]
+    fn validation_and_retirement_assets_parse_independently() {
+        macro_rules! core_assets {
+            ($($name:literal),+ $(,)?) => {
+                [$(($name, include_str!(concat!("dom_shell/assets/core/", $name, ".mjs")))),+]
+            };
+        }
+        for (name, js) in core_assets!(
+            "module_validation",
+            "immediate_exports",
+            "staged_exports",
+            "module_validation_end",
+            "immediate_isolation_check",
+            "staged_isolation_check",
+            "validation_finish",
+            "broker_retire",
+            "mount_retire",
+            "immediate_fault_reset",
+            "retire_views",
+        ) {
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, js, oxc_span::SourceType::mjs()).parse();
+            assert!(parsed.errors.is_empty(), "{name}: {:?}", parsed.errors);
+            assert!(!parsed.program.body.is_empty(), "{name}");
+        }
+        assert!(!core::staged_validation().contains("__BROKER_FUNCTIONS__"));
+    }
 
     #[test]
     fn emitted_dom_shell_parses_cleanly_as_es_module_across_feature_combinations() {
@@ -850,12 +1564,20 @@ mod tests {
                     "missing actor_hydrate_prepare"
                 );
                 assert!(src.contains("actor_hydrate"), "missing actor_hydrate");
-                let disp_idx = src
-                    .find("dispatchEffects(deferredEffects, null)")
-                    .expect("dispatchEffects(deferredEffects)");
-                let restore_idx = src
-                    .find("preHydrateJournal.replayEdits(rootEl, listeners, savedFocus)")
-                    .expect("preHydrateJournal.replayEdits");
+                let disp_idx = if features.has_per_actor_isolation {
+                    src.find("dispatchEffects(batch, null)")
+                        .expect("dispatchEffects(batch, null)")
+                } else {
+                    src.find("dispatchEffects(deferredEffects, null)")
+                        .expect("dispatchEffects(deferredEffects)")
+                };
+                let restore_idx = if features.has_per_actor_isolation {
+                    src.find("preHydrateJournal.replayEdits(rootEl, getAllListeners(), savedFocus)")
+                        .expect("preHydrateJournal.replayEdits per-actor")
+                } else {
+                    src.find("preHydrateJournal.replayEdits(rootEl, listeners, savedFocus)")
+                        .expect("preHydrateJournal.replayEdits")
+                };
                 assert!(
                     disp_idx < restore_idx,
                     "deferred/hydrate effects must be dispatched before replaying pre-hydration edits"
@@ -1017,15 +1739,16 @@ mod tests {
 
             // 1. Option B multi-instance detection, module sharing, disjoint memories, and stats.
             for required in [
-                "const isPerActor = Boolean(actorModuleRefs && actorModuleRefs.length > 0);",
+                "const isPerActor = true;",
                 "const compiledModuleByUrl = new Map();",
                 "const actorSlots = [];",
                 "loadVerifiedWasmModule(",
                 "loadVerifiedBinaryResource(",
                 "actor_set_isolated_actor",
                 "actor_load_program_for_actor",
-                "perActorIsolation: isPerActor",
-                "actorInstanceCount: declaredIsolation === 'not_applicable' ? 0 : (isPerActor ? actorSlots.length : 1)",
+                "perActorIsolation: true",
+                "actorInstanceCount: actorSlots.length",
+                "default per-actor dom-shell rejects",
                 "relayStoreWrites: 0",
                 "relayInvalidations: 0",
                 "isolatedActorFaults: 0",
@@ -1169,8 +1892,8 @@ mod tests {
             .find("async function hydrateSsrPerActor()")
             .expect("hydrateSsrPerActor present");
         let hyd_end = isolated_ssr[hyd_start..]
-            .find("async function hydrateSsr()")
-            .expect("hydrateSsr follows hydrateSsrPerActor");
+            .find("const hydrateSsr = hydrateSsrPerActor;")
+            .expect("hydrateSsr alias follows hydrateSsrPerActor");
         let hyd_body = &isolated_ssr[hyd_start..hyd_start + hyd_end];
         assert!(
             hyd_body.contains("releaseShellEffect(ef.id)"),
@@ -1180,6 +1903,18 @@ mod tests {
             hyd_body.contains("slot.wirBytes = null;"),
             "hydrateSsrPerActor must release actor .wir byte buffers after hydration"
         );
+        for legacy_only in [
+            "async function hydrateSsr()",
+            "async function resetActorInstance()",
+            "function collectReplayEntries(",
+            "function deliverReplayEntry(",
+            "brokerResetActorDom(SHARED_MULTI_ACTOR_SENTINEL)",
+        ] {
+            assert!(
+                !isolated_ssr.contains(legacy_only),
+                "isolated per-actor dom-shell.mjs must NOT emit legacy shared-VM symbol `{legacy_only}`"
+            );
+        }
     }
 
     #[test]
@@ -1283,14 +2018,15 @@ mod tests {
                 // storeUpdates + entries, and relay_batch / tx_id atomic grouping.
                 // A3: fail-closed hydration_snapshot_sync before advancing offset or dispatching.
                 let hyd_start = src
-                    .find("function decodeHydrateEffects(bytes, ownerIdx = null)")
-                    .expect("per-actor decodeHydrateEffects present");
+                    .find("async function resetActorSlot(slot)")
+                    .expect("isolated recovery helpers present");
                 let hyd_end = src[hyd_start..]
-                    .find("async function hydrateSsr()")
-                    .expect("hydrateSsr follows hydrateSsrPerActor");
+                    .find("const hydrateSsr = hydrateSsrPerActor;")
+                    .expect("hydrateSsr alias follows hydrateSsrPerActor");
                 let hyd_section = &src[hyd_start..hyd_start + hyd_end];
 
                 for required_hyd in [
+                    "function decodeHydrateEffects(bytes, ownerIdx = null)",
                     "} else if (ek === 6) {",
                     "r.u32(); r.u32(); r.str(); r.str(); r.str(); r.str();",
                     "const MAX_ACTOR_REPLAY_STEPS = 1024;",
@@ -1412,7 +2148,6 @@ mod tests {
                 "RUNTIME_INCOMPATIBLE",
                 "BROKER_MODULE_DIGEST_MISMATCH",
                 "precompiled WebAssembly.Module override for brokerWasm cannot be sha256-verified",
-                "precompiled WebAssembly.Module override for actorWasm cannot be sha256-verified",
                 "const brokerManifestRef = runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';",
                 "const brokerPin = resolveRuntimePin(brokerManifestRef, 'broker', declaredIsolation != null);",
                 "loadVerifiedWasmModule(brokerSrc, baseFetch, brokerPin.sha256, brokerPin.sha256, brokerPin.bytes, 'broker')",
@@ -1542,8 +2277,8 @@ mod tests {
                     // Finding 1 (hydration): all actor slices must load/bind before the hydration loop.
                     let hyd_start = batch_key_start + batch_key_end;
                     let hyd_end = src[hyd_start..]
-                        .find("async function hydrateSsr()")
-                        .expect("hydrateSsr follows hydrateSsrPerActor");
+                        .find("const hydrateSsr = hydrateSsrPerActor;")
+                        .expect("hydrateSsr alias follows hydrateSsrPerActor");
                     let hyd_body = &src[hyd_start..hyd_start + hyd_end];
                     let prebind_idx = hyd_body
                         .find("loadActorSlotProgram(slot);")
@@ -1604,7 +2339,6 @@ mod tests {
             for required in [
                 "function parseRequiredCapabilities(raw, label)",
                 "!Number.isSafeInteger(raw) || raw < 0 || raw > 0xffffffff",
-                "const sharedRequiredCaps = parseRequiredCapabilities(config.required_capabilities, 'actor');",
                 "((flags & requiredCaps) >>> 0) !== requiredCaps",
                 "(requiredCaps & CAP_NEEDS_WIR) !== 0",
                 "(requiredCaps & CAP_HYDRATE) !== 0",
@@ -1661,7 +2395,6 @@ mod tests {
                     "requiredCapabilities: slot.requiredCapabilities,",
                     "requireIsolated: explicitPerActor,",
                     "validateIsolated: validateIsolatedActorExports,",
-                    "requiredCapabilities: sharedRequiredCaps,",
                 ] {
                     assert!(
                         src.contains(per_actor_req),
@@ -1894,15 +2627,8 @@ mod tests {
                     .bitmask(),
                 );
             }
-            // Tier 2 document_editor host view (CSR)
-            masks.insert(
-                DomShellFeatures {
-                    has_per_actor_isolation: per_actor,
-                    has_document_editor: true,
-                    ..DomShellFeatures::default()
-                }
-                .bitmask(),
-            );
+            // Note: lazy rich host-view / drag adapters live in standalone `adapters/*.mjs`
+            // ES modules, so their bits are cleared before precomputing `dom-shell.mjs` masks.
         }
 
         // Exact CSR feature sets of all 6 representative apps (both per-actor and shared).
@@ -1971,7 +2697,13 @@ mod tests {
                     },
                 )
                 .expect("compile example");
-                masks.insert(bundle.manifest.dom_shell_features.bitmask());
+                masks.insert(
+                    bundle
+                        .manifest
+                        .dom_shell_features
+                        .without_lazy_adapters()
+                        .bitmask(),
+                );
             }
         }
         // wodget-site exact feature set (history + clipboard_print + wasm_caps + js_caps)
@@ -2007,16 +2739,19 @@ mod tests {
              }\n\n\
              pub(super) static PRECOMPUTED_SHELL_VARIANTS: &[PrecomputedShellVariant] = &[\n",
         );
+        let cache = repo.join("src/backends/wasm/dom_shell/assets/precomputed");
+        std::fs::create_dir_all(&cache).expect("create shell cache");
         for mask in &masks {
             let features = DomShellFeatures::from_bitmask(*mask);
             let raw = emit_for_unminified(features);
             let sha = crate::artifacts::digest(raw.as_bytes());
             let min = minify_js(&raw, true);
+            std::fs::write(cache.join(format!("{mask:04x}.mjs")), min).expect("write cached shell");
             out.push_str(&format!(
                 "    PrecomputedShellVariant {{\n\
                  \x20       bitmask: 0x{mask:04x},\n\
                  \x20       raw_sha256: {sha:?},\n\
-                 \x20       minified: {min:?},\n\
+                 \x20       minified: include_str!(\"assets/precomputed/{mask:04x}.mjs\"),\n\
                  \x20   }},\n"
             ));
         }
@@ -2029,5 +2764,88 @@ mod tests {
             out.len(),
             target.display()
         );
+    }
+
+    #[test]
+    fn lazy_adapter_modules_parse_cleanly_and_add_zero_kernel_bytes() {
+        let base_features = DomShellFeatures {
+            has_per_actor_isolation: true,
+            ..DomShellFeatures::default()
+        };
+        let rich_features = DomShellFeatures {
+            has_drag: true,
+            has_canvas: true,
+            has_canvas_board: true,
+            has_force_graph: true,
+            has_tile_map: true,
+            has_document_editor: true,
+            ..base_features
+        };
+        assert_eq!(
+            emit_for_unminified(base_features),
+            emit_for_unminified(rich_features),
+            "rich host-view and drag flags must add 0 bytes to unminified dom-shell.mjs"
+        );
+        assert_eq!(
+            emit_for(base_features),
+            emit_for(rich_features),
+            "rich host-view and drag flags must add 0 bytes to minified dom-shell.mjs"
+        );
+        assert!(
+            emit_adapter_modules(base_features, true).is_empty(),
+            "minimal app must emit 0 lazy adapter modules"
+        );
+
+        let raw_adapters = emit_adapter_modules(rich_features, false);
+        let min_adapters = emit_adapter_modules(rich_features, true);
+        assert_eq!(raw_adapters.len(), 6);
+        assert_eq!(min_adapters.len(), 6);
+
+        for (raw, min) in raw_adapters.iter().zip(min_adapters.iter()) {
+            assert_eq!(raw.key, min.key);
+            assert_eq!(raw.path, min.path);
+            assert!(raw.path.starts_with("adapters/") && raw.path.ends_with(".mjs"));
+            for (label, code) in [
+                ("unminified", raw.source.as_str()),
+                ("minified", min.source.as_str()),
+            ] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} adapter `{}` failed ES module parse: {:?}",
+                    raw.key,
+                    parsed.errors
+                );
+            }
+            if raw.key == "drag" {
+                assert!(raw.source.contains("export function createDragAdapter("));
+                assert!(min.source.contains("export function createDragAdapter("));
+            } else {
+                assert!(raw.source.contains("export function mountAdapter("));
+                assert!(min.source.contains("export function mountAdapter("));
+            }
+            let code_only: String = raw
+                .source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for forbidden in [
+                "eval(",
+                "new Function",
+                "innerHTML",
+                "outerHTML",
+                "document.write",
+                "insertAdjacentHTML",
+            ] {
+                assert!(
+                    !code_only.contains(forbidden),
+                    "adapter `{}` must not contain `{forbidden}`",
+                    raw.key
+                );
+            }
+        }
     }
 }

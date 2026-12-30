@@ -1177,3 +1177,80 @@ fn grouped_restriction_reports_from_and_preserves_single_rule_compatibility() {
         );
     }
 }
+
+#[test]
+fn wasm_target_emits_lazy_rich_adapters_separately_with_zero_kernel_overhead() {
+    let minimal_policy = json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": {
+            "main": {"reads": [], "uses": []}
+        }
+    })
+    .to_string();
+    let minimal_src = r#"app "Minimal" {
+        layout workspace;
+        actor main {
+            state label: text = "ok";
+            view { <p>{label}</p> }
+        }
+    }"#;
+    let min_res = run(json!({
+        "target": "wasm",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": minimal_src},
+        "policy": minimal_policy,
+    }));
+    assert_eq!(min_res["status"], "compiled", "{min_res}");
+    let min_files = min_res["files"].as_object().unwrap();
+    let min_manifest: Value =
+        serde_json::from_str(min_files["manifest.json"].as_str().unwrap()).unwrap();
+    assert!(
+        !min_files.keys().any(|k| k.starts_with("adapters/")),
+        "minimal app must emit 0 adapter modules"
+    );
+    assert!(
+        min_manifest["runtime"].get("adapters").is_none(),
+        "minimal manifest must omit empty runtime.adapters"
+    );
+
+    let map_src = read("examples/map.wodget");
+    let map_policy = read("examples/map-policy.json");
+    let map_res = run(json!({
+        "target": "wasm",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": map_src},
+        "policy": map_policy,
+    }));
+    assert_eq!(map_res["status"], "compiled", "{map_res}");
+    let map_files = map_res["files"].as_object().unwrap();
+    let map_manifest: Value =
+        serde_json::from_str(map_files["manifest.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        map_manifest["dom_shell_features"]["has_canvas"],
+        json!(true)
+    );
+    let canvas_ref = &map_manifest["runtime"]["adapters"]["canvas_points"];
+    assert_eq!(canvas_ref["module"], json!("./adapters/canvas.mjs"));
+    assert_eq!(canvas_ref["feature"], json!("has_canvas"));
+    let canvas_js = map_files
+        .get("adapters/canvas.mjs")
+        .and_then(Value::as_str)
+        .expect("map app must emit standalone adapters/canvas.mjs");
+    assert!(canvas_js.contains("export function mountAdapter("));
+    assert_eq!(
+        canvas_ref["bytes"].as_u64().unwrap() as usize,
+        canvas_js.len()
+    );
+    assert!(is_sha256_hex(canvas_ref["sha256"].as_str().unwrap()));
+    assert_eq!(
+        map_manifest["artifacts"]["adapters/canvas.mjs"]["sha256"],
+        canvas_ref["sha256"]
+    );
+    assert_eq!(
+        min_files["dom-shell.mjs"].as_str().unwrap(),
+        map_files["dom-shell.mjs"].as_str().unwrap(),
+        "rich host-view app must pay 0 extra bytes in dom-shell.mjs"
+    );
+}

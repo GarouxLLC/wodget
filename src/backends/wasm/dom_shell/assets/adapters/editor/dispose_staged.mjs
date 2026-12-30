@@ -1,0 +1,2 @@
+      events.abort();
+      edit('close');

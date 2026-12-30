@@ -11,10 +11,11 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorIsolationMode, ActorModuleRef, ArtifactDigest, MANIFEST_SCHEMA_VERSION,
-                MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
-                RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, WasmManifest,
-                build_manifest_checked, compute_required_capabilities, derive_broker_with_neutral,
+                ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
+                MANIFEST_SCHEMA_VERSION, MAX_RELAY_TABLE_LEN, RUNTIME_ABI_VERSION,
+                RUNTIME_CATALOG_SCHEMA_VERSION, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs,
+                TRANSPORT_ABI_VERSION, WasmManifest, build_manifest_checked,
+                compute_required_capabilities, derive_broker_with_neutral,
                 derive_relay_manifest_with_lowered, derive_slice_wir_header, parse_wir_header,
                 validate_relay_manifest_budget, verify_relay_ai06_coverage,
             },
@@ -75,6 +76,9 @@ pub struct WasmEmitOptions {
     /// (or pass `--no-per-actor-isolation`) for backwards-compatible legacy
     /// shared-VM bundles.
     pub per_actor_isolation: bool,
+    /// Select the WHST broker for isolated actors. Explicit runtime catalogs
+    /// specify their own ABI. Shared and actor-free programs stay immediate.
+    pub staged_isolation: bool,
     /// Opt-in `--strict-css` static CSS security admission.
     pub strict_css: bool,
     /// Opt-in `--require-wcag-aa` Tier 1 WCAG 2.2 AA hard-error enforcement.
@@ -96,6 +100,7 @@ impl Default for WasmEmitOptions {
             enable_ssr: false,
             minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
             per_actor_isolation: true,
+            staged_isolation: false,
             strict_css: false,
             require_wcag_aa: false,
         }
@@ -210,7 +215,9 @@ enum WasmRuntimeRole {
         per_actor_isolation: bool,
     },
     Broker {
+        editor: bool,
         per_actor_isolation: bool,
+        host_abi_version: Option<u32>,
     },
 }
 
@@ -612,6 +619,34 @@ fn require_wasm_func_export(
     Ok(index)
 }
 
+// The staged loader also consumes these names. All parameters and the
+// single result are i32. Version functions have separate value checks.
+pub(super) const BROKER_FUNCTIONS: &[(&str, usize)] = &[
+    ("broker_input_ptr", 1),
+    ("broker_transport_input_ptr", 1),
+    ("broker_output_ptr", 0),
+    ("broker_output_len", 0),
+    ("broker_init", 1),
+    ("broker_check_plan", 1),
+    ("broker_step", 1),
+    ("broker_check_data", 1),
+    ("broker_validate_credentials", 1),
+    ("broker_admit_host_op_cached", 3),
+    ("broker_init_replay_ops", 1),
+    ("broker_admit_capability_pin", 1),
+    ("broker_hydration_begin", 1),
+    ("broker_hydration_mark_actor_bound", 1),
+    ("broker_hydration_confirm", 1),
+    ("broker_hydration_is_live", 0),
+    ("broker_lower_transport_request", 1),
+    ("broker_check_request_budget", 1),
+    ("broker_measure_response_headers", 1),
+];
+
+pub(super) const STAGED_HOST_REGISTRATION: &str = "broker_register_host_operations";
+pub(super) const ISOLATED_BROKER_FUNCTIONS: &[&str] =
+    &["broker_init_relays", "broker_retire_actor"];
+
 #[cfg(feature = "wasm-validate")]
 fn validate_parsed_wasm_role(
     parsed: &ParsedWasmModule,
@@ -622,7 +657,6 @@ fn validate_parsed_wasm_role(
     const P0: &[ValType] = &[];
     const P1: &[ValType] = &[ValType::I32];
     const P2: &[ValType] = &[ValType::I32, ValType::I32];
-    const P3: &[ValType] = &[ValType::I32, ValType::I32, ValType::I32];
     const R1: &[ValType] = &[ValType::I32];
 
     require_wasm_memory_export(parsed, label)?;
@@ -711,7 +745,9 @@ fn validate_parsed_wasm_role(
             }
         }
         WasmRuntimeRole::Broker {
+            editor,
             per_actor_isolation,
+            host_abi_version,
         } => {
             let abi_idx = require_wasm_func_export(parsed, "broker_abi_version", P0, R1, label)?;
             let abi = parsed.func_const_i32(abi_idx).ok_or_else(|| {
@@ -755,50 +791,86 @@ fn validate_parsed_wasm_role(
                 ));
             }
 
-            for (name, params, results) in [
-                ("broker_input_ptr", P1, R1),
-                ("broker_neutral_input_ptr", P1, R1),
-                ("broker_wfrm_input_ptr", P1, R1),
-                ("broker_replay_input_ptr", P1, R1),
-                ("broker_output_ptr", P0, R1),
-                ("broker_output_len", P0, R1),
-                ("broker_frame_count", P0, R1),
-                ("broker_reset", P0, R1),
-                ("broker_init", P1, R1),
-                ("broker_check_plan", P1, R1),
-                ("broker_step", P1, R1),
-                ("broker_check_data", P1, R1),
-                ("broker_admit_dispatch", P1, R1),
-                ("broker_execute_trace", P1, R1),
-                ("broker_evaluate_neutral_response", P1, R1),
-                ("broker_validate_credentials", P1, R1),
-                ("broker_admit_host_op", P1, R1),
-                ("broker_init_host_grants", P1, R1),
-                ("broker_admit_host_op_cached", P3, R1),
-                ("broker_init_replay_ops", P1, R1),
-                ("broker_validate_slot_table", P1, R1),
-                ("broker_admit_dom_op", P1, R1),
-                ("broker_admit_capability_pin", P1, R1),
-                ("broker_init_dom_slots", P1, R1),
-                ("broker_reset_actor_dom", P1, R1),
-                ("broker_validate_frame", P2, R1),
-                ("broker_adopt_subtree", P2, R1),
-                ("broker_hydration_begin", P1, R1),
-                ("broker_hydration_mark_actor_bound", P1, R1),
-                ("broker_hydration_confirm", P1, R1),
-                ("broker_hydration_is_live", P0, R1),
-                ("broker_hydration_state", P0, R1),
-                ("broker_admit_replay_entry", P2, R1),
-            ] {
-                require_wasm_func_export(parsed, name, params, results, label)?;
+            let transport_abi_idx =
+                require_wasm_func_export(parsed, "broker_transport_abi_version", P0, R1, label)?;
+            let transport_abi = parsed.func_const_i32(transport_abi_idx).ok_or_else(|| {
+                format!(
+                    "{label}: `broker_transport_abi_version` must return a static i32 constant ({TRANSPORT_ABI_VERSION})"
+                )
+            })?;
+            if transport_abi != TRANSPORT_ABI_VERSION {
+                return Err(format!(
+                    "{label}: incompatible `broker_transport_abi_version` {transport_abi} (expected {TRANSPORT_ABI_VERSION})"
+                ));
             }
 
-            if per_actor_isolation {
+            // Only a versioned, isolated host may omit immediate entry points.
+            // Select by the requested role, never by probing for missing exports.
+            if let Some(version) = host_abi_version {
+                if !per_actor_isolation {
+                    return Err(format!(
+                        "{label}: the host protocol requires isolated actors"
+                    ));
+                }
+                validate_host_exports(parsed, version, label)?;
+                if editor {
+                    let marker = require_wasm_func_export(
+                        parsed,
+                        "broker_host_editor_version",
+                        P0,
+                        R1,
+                        label,
+                    )?;
+                    if parsed.func_const_i32(marker) != Some(1) {
+                        return Err(format!("{label}: unsupported editor broker version"));
+                    }
+                }
+                require_wasm_func_export(parsed, STAGED_HOST_REGISTRATION, P1, R1, label)?;
+            }
+            for &(name, arity) in BROKER_FUNCTIONS {
+                let params = &[ValType::I32; 3][..arity];
+                require_wasm_func_export(parsed, name, params, R1, label)?;
+            }
+            if host_abi_version.is_none() {
+                for (name, params, results) in [
+                    ("broker_neutral_input_ptr", P1, R1),
+                    ("broker_init_host_grants", P1, R1),
+                    ("broker_validate_slot_table", P1, R1),
+                    ("broker_hydration_state", P0, R1),
+                    ("broker_frame_count", P0, R1),
+                    ("broker_reset", P0, R1),
+                    ("broker_admit_dispatch", P1, R1),
+                    ("broker_execute_trace", P1, R1),
+                    ("broker_evaluate_neutral_response", P1, R1),
+                    ("broker_admit_host_op", P1, R1),
+                    ("broker_admit_dom_op", P1, R1),
+                    ("broker_validate_frame", P2, R1),
+                    ("broker_wfrm_input_ptr", P1, R1),
+                    ("broker_init_dom_slots", P1, R1),
+                    ("broker_reset_actor_dom", P1, R1),
+                    ("broker_adopt_subtree", P2, R1),
+                    ("broker_replay_input_ptr", P1, R1),
+                    ("broker_admit_replay_entry", P2, R1),
+                    ("broker_match_stream_start", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+            if per_actor_isolation && host_abi_version.is_none() {
                 for (name, params, results) in [
                     ("broker_check_relay_coverage", P1, R1),
                     ("broker_check_routing_tables_covered", P1, R1),
-                    ("broker_init_relays", P1, R1),
-                    ("broker_retire_actor", P1, R1),
+                ] {
+                    require_wasm_func_export(parsed, name, params, results, label)?;
+                }
+            }
+            if per_actor_isolation {
+                for &name in ISOLATED_BROKER_FUNCTIONS {
+                    require_wasm_func_export(parsed, name, P1, R1, label)?;
+                }
+            }
+            if per_actor_isolation && host_abi_version.is_none() {
+                for (name, params, results) in [
                     ("broker_begin_relay_drain", P0, R1),
                     ("broker_route_store_write", P1, R1),
                     ("broker_route_store_write_batch", P1, R1),
@@ -2759,6 +2831,9 @@ fn collect_prior_owned_artifacts(prior: &WasmManifest) -> BTreeSet<String> {
             }
         }
     }
+    for adapter in prior.runtime.adapters.values() {
+        insert_non_wasm_local(&adapter.module);
+    }
     for asset in prior.assets.values() {
         insert_non_wasm_local(&asset.path);
     }
@@ -3807,12 +3882,119 @@ impl WasmBundle {
 
     #[cfg(feature = "wasm-validate")]
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
+        self.attach_local_runtime(runtime_dir, None)
+    }
+
+    /// Development-only WHST profile. Bind the emitter, broker and manifest
+    /// together before publication. A failed selection leaves the bundle intact.
+    #[doc(hidden)]
+    #[cfg(feature = "wasm-validate")]
+    pub fn attach_staged_csr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
+        let manifest = &self.manifest;
+        let features = manifest.dom_shell_features;
+        if !features.has_per_actor_isolation
+            || features.has_hydration
+            || manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            || manifest.runtime.stream_swap.is_some()
+            || manifest.relays.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "unsupported staged CSR profile (mask {:#06x}, routes {}, writes {}, invalidations {})",
+                    manifest.dom_shell_features.bitmask(),
+                    manifest.routes.len(),
+                    manifest
+                        .relays
+                        .as_ref()
+                        .map_or(0, |r| r.declared_writes.len()),
+                    manifest
+                        .relays
+                        .as_ref()
+                        .map_or(0, |r| r.declared_invalidations.len())
+                ),
+            ));
+        }
+        self.attach_local_runtime(
+            runtime_dir,
+            Some((dom_shell::staged_shell(features, minify), minify)),
+        )
+    }
+
+    /// Attach a complete staged isolated SSR pair to a development bundle.
+    #[cfg(feature = "wasm-validate")]
+    #[doc(hidden)]
+    pub fn attach_staged_ssr(&mut self, runtime_dir: &Path, minify: bool) -> io::Result<()> {
+        let features = self.manifest.dom_shell_features;
+        if !features.has_per_actor_isolation
+            || !features.has_hydration
+            || self.manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
+            || self.manifest.relays.is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "staged SSR requires isolated actors and a relay table",
+            ));
+        }
+        self.attach_local_runtime(
+            runtime_dir,
+            Some((dom_shell::staged_shell(features, minify), minify)),
+        )
+    }
+
+    #[cfg(feature = "wasm-validate")]
+    fn attach_local_runtime(
+        &mut self,
+        runtime_dir: &Path,
+        shell: Option<(dom_shell::StagedShell, bool)>,
+    ) -> io::Result<()> {
         let is_per_actor = self.manifest.actor_isolation == Some(ActorIsolationMode::PerActor)
             || self.manifest.dom_shell_features.has_per_actor_isolation;
         let enable_ssr = self.manifest.dom_shell_features.has_hydration
             || self.manifest.runtime.stream_swap.is_some();
 
         let mut next_manifest = self.manifest.clone();
+        let mut replacements = Vec::new();
+        if let Some((staged, minify)) = &shell {
+            if next_manifest.runtime.stream_swap.is_some() {
+                let source = dom_shell::staged_swap(*minify);
+                next_manifest.artifacts.insert(
+                    "stream-swap.mjs".into(),
+                    ArtifactDigest {
+                        bytes: source.len(),
+                        sha256: digest(source.as_bytes()),
+                    },
+                );
+                replacements.push(("stream-swap.mjs".into(), source));
+            }
+            for adapter in
+                dom_shell::adapter_modules(next_manifest.dom_shell_features, *minify, true)
+            {
+                let pin = next_manifest
+                    .runtime
+                    .adapters
+                    .get_mut(adapter.key)
+                    .ok_or_else(|| io::Error::other("missing lazy adapter pin"))?;
+                pin.bytes = adapter.source.len();
+                pin.sha256 = digest(adapter.source.as_bytes());
+                next_manifest.artifacts.insert(
+                    adapter.path.to_owned(),
+                    ArtifactDigest {
+                        bytes: pin.bytes,
+                        sha256: pin.sha256.clone(),
+                    },
+                );
+                replacements.push((adapter.path.to_owned(), adapter.source));
+            }
+            next_manifest.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
+            next_manifest.artifacts.insert(
+                "dom-shell.mjs".into(),
+                ArtifactDigest {
+                    bytes: staged.source.len(),
+                    sha256: staged.sha256.clone(),
+                },
+            );
+        }
         let mut required_roles: Vec<(String, WasmRuntimeRole)> = Vec::new();
 
         let broker_fname = local_runtime_filename(&next_manifest.runtime.broker_wasm)
@@ -3830,7 +4012,9 @@ impl WasmBundle {
         required_roles.push((
             broker_fname,
             WasmRuntimeRole::Broker {
+                editor: next_manifest.dom_shell_features.has_document_editor,
                 per_actor_isolation: is_per_actor,
+                host_abi_version: next_manifest.host_abi_version,
             },
         ));
 
@@ -4015,11 +4199,36 @@ impl WasmBundle {
             .map_err(|e| io::Error::other(format!("manifest serialization failed: {e}")))?;
 
         // Commit all updates atomically only after every runtime passed validation.
+        if let Some((shell, _)) = shell {
+            self.extra_text_files.extend(replacements);
+            self.dom_shell_mjs = shell.source;
+        }
         self.manifest = next_manifest;
         self.binary_files = next_binary_files;
         self.manifest_json = next_manifest_json;
         Ok(())
     }
+}
+
+#[cfg(feature = "wasm-validate")]
+fn validate_host_exports(
+    parsed: &ParsedWasmModule,
+    version: u32,
+    label: &str,
+) -> Result<(), String> {
+    use wasmparser::ValType::I32;
+    let idx = require_wasm_func_export(parsed, "broker_host_abi_version", &[], &[I32], label)?;
+    if version != u32::from(wodget_dom_vocab::host::VERSION)
+        || parsed.func_const_i32(idx) != Some(version)
+    {
+        return Err(format!(
+            "{label}: incompatible broker_host_abi_version (expected {version})"
+        ));
+    }
+    for name in ["broker_host_input_ptr", "broker_host_step"] {
+        require_wasm_func_export(parsed, name, &[I32], &[I32], label)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "wasm-validate")]
@@ -4063,6 +4272,27 @@ fn validate_runtime_catalog(catalog: &RuntimeCatalog) -> Result<(), Diagnostic> 
                 format!(
                     "runtime_catalog `{role}` ({}) has incompatible abi_version {} (expected {RUNTIME_ABI_VERSION})",
                     entry.filename, entry.abi_version
+                ),
+                0,
+                0,
+            ));
+        }
+        if let Some(version) = entry.host_abi_version
+            && (role != "broker" || version != u32::from(wodget_dom_vocab::host::VERSION))
+        {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                format!("incompatible host_abi_version {version} on runtime_catalog {role}"),
+                0,
+                0,
+            ));
+        }
+        if role == "broker" && entry.transport_abi_version != Some(TRANSPORT_ABI_VERSION) {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                format!(
+                    "runtime_catalog `broker` ({}) has incompatible transport_abi_version {:?} (expected Some({TRANSPORT_ABI_VERSION})); upgrade fetch_broker_wasm.wasm to a transport-lowering build",
+                    entry.filename, entry.transport_abi_version
                 ),
                 0,
                 0,
@@ -4295,16 +4525,25 @@ fn load_runtime_from_dir(
     let (bytes, sha256, parsed) = cache.get(filename).expect("cached runtime entry");
     validate_parsed_wasm_role(parsed, role, &path.display().to_string())
         .map_err(|reason| Diagnostic::new("WASM_RUNTIME_INVALID", reason, 0, 0))?;
+    if matches!(role, WasmRuntimeRole::Broker { .. })
+        && let Some(entry) = catalog.and_then(|c| c.broker.as_ref())
+        && entry.host_abi_version.is_some()
+        && entry.filename != filename
+    {
+        return Err(Diagnostic::new(
+            "WASM_RUNTIME_PIN_CONFLICT",
+            "staged broker must match the selected runtime_catalog filename",
+            0,
+            0,
+        ));
+    }
     Ok((bytes.len(), sha256.clone()))
 }
 
 /// Emits compiled CSS matching `crate::backends::web::css::emit(checked, "")`
 /// without invoking JS or SES emitters.
 pub fn emit_css(checked: &Checked<'_>) -> String {
-    let mut css = String::from(
-        "*{box-sizing:border-box}body{margin:0}input,textarea,button{font:inherit}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #6d73ff;outline-offset:3px}[data-compartment]{min-width:0}\n",
-    );
-    css.push_str("[data-drag-source]{touch-action:none;user-select:none}[data-dragging=true]{opacity:.45}[data-drag-over=true]{outline:2px solid #1961ed;outline-offset:-2px}.lab-drag-overlay{position:fixed!important;z-index:2147483647!important;pointer-events:none!important;opacity:.9;box-shadow:0 8px 24px #0003}.lab-drag-layer{display:contents}.lab-drag-insertion{position:fixed;height:3px;background:#1961ed;z-index:2147483647;pointer-events:none}.lab-drag-fallback{background:#fff;color:#222;padding:8px;border:1px solid #888}.lab-drag-status{position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}\n");
+    let mut css = String::from(include_str!("dom_shell/assets/page/base.css"));
     for font in &checked.program.fonts {
         let declaration = checked
             .program
@@ -4321,7 +4560,7 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
             .find(|asset| asset.symbol == symbol)
             .expect("checked font payload");
         css.push_str(&format!(
-            "@font-face{{font-family:{};src:url(\"{}\");font-weight:{};font-style:{};font-display:{};}}\n",
+            include_str!("dom_shell/assets/page/font.css"),
             crate::assets::source::font_family(&font.name),
             asset.path,
             font.weight,
@@ -4421,7 +4660,10 @@ fn emit_index_html_with_origins(
         .into_iter()
         .map(|(path, mime)| {
             format!(
-                "<link rel=\"preload\" as=\"font\" href=\"{base_str}{path}\" type=\"{mime}\" crossorigin>"
+                include_str!("dom_shell/assets/page/font.html"),
+                base_str = base_str,
+                path = path,
+                mime = mime
             )
         })
         .collect();
@@ -4429,25 +4671,15 @@ fn emit_index_html_with_origins(
         .map(|rel| rel.trim_start_matches("./"))
         .filter(|rel| !rel.is_empty())
         .map(|rel| {
-            format!("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"{base_str}{rel}\">")
+            format!(
+                include_str!("dom_shell/assets/page/fetch.html"),
+                base_str = base_str,
+                rel = rel
+            )
         })
         .unwrap_or_default();
     format!(
-        r#"<!doctype html>
-<html lang="en" data-wodget-autostart="true" data-wodget-manifest="{base}manifest.json" data-app-base="{base}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
-<title>{title}</title>{fonts}<link rel="modulepreload" href="{base}dom-shell.mjs">{wir_preload}<link rel="stylesheet" href="{base}app.css">
-</head>
-<body>
-<main id="app" class="{layout}"></main>
-<script type="module" src="{base}dom-shell.mjs"></script>
-</body>
-</html>
-"#,
+        include_str!("dom_shell/assets/page/index.html"),
         base = base_str,
         connect_src = connect_src,
         img_src = img_src,
@@ -4613,7 +4845,42 @@ fn emit_bundle_scoped(
         .unwrap_or_default();
 
     let app_css = emit_css(checked);
-    let dom_shell_mjs = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
+    let host_abi_version = match &options.runtime_catalog {
+        Some(catalog) => catalog
+            .broker
+            .as_ref()
+            .and_then(|entry| entry.host_abi_version),
+        None if options.staged_isolation && dom_shell_features.has_per_actor_isolation => {
+            Some(u32::from(wodget_dom_vocab::host::VERSION))
+        }
+        None => None,
+    };
+    let (dom_shell_mjs, shell_digest) = if host_abi_version.is_some() {
+        if !dom_shell_features.has_per_actor_isolation || relays.is_none() {
+            return Err(Diagnostic::new(
+                "WASM_RUNTIME_INCOMPATIBLE",
+                "WHST requires per-actor isolation and a relay table",
+                0,
+                0,
+            ));
+        }
+        #[cfg(not(feature = "wasm-validate"))]
+        return Err(Diagnostic::new(
+            "WASM_RUNTIME_INCOMPATIBLE",
+            "WHST requires wasm-validate",
+            0,
+            0,
+        ));
+        #[cfg(feature = "wasm-validate")]
+        {
+            let staged = dom_shell::staged_shell(dom_shell_features, options.minify_js);
+            (staged.source, staged.sha256)
+        }
+    } else {
+        let source = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
+        let sha256 = digest(source.as_bytes());
+        (source, sha256)
+    };
     let index_html = (!options.embed).then(|| {
         emit_index_html_with_origins(
             checked,
@@ -4737,7 +5004,7 @@ fn emit_bundle_scoped(
         "dom-shell.mjs".to_owned(),
         ArtifactDigest {
             bytes: dom_shell_mjs.len(),
-            sha256: digest(dom_shell_mjs.as_bytes()),
+            sha256: shell_digest,
         },
     );
     if let Some(html) = &index_html {
@@ -4801,8 +5068,39 @@ fn emit_bundle_scoped(
     );
     extra_text_files.insert("flow-contract.evidence.json".to_owned(), evidence_json);
 
+    let mut adapter_refs: BTreeMap<String, AdapterModuleRef> = BTreeMap::new();
+    for adapter in dom_shell::adapter_modules(
+        dom_shell_features,
+        options.minify_js,
+        host_abi_version.is_some(),
+    ) {
+        let bytes = adapter.source.len();
+        let sha256 = digest(adapter.source.as_bytes());
+        artifacts_map.insert(
+            adapter.path.to_owned(),
+            ArtifactDigest {
+                bytes,
+                sha256: sha256.clone(),
+            },
+        );
+        adapter_refs.insert(
+            adapter.key.to_owned(),
+            AdapterModuleRef {
+                module: format!("./{}", adapter.path),
+                feature: adapter.feature.to_owned(),
+                bytes,
+                sha256,
+            },
+        );
+        extra_text_files.insert(adapter.path.to_owned(), adapter.source);
+    }
+
     let stream_swap = if options.enable_ssr {
-        let swap_mjs = emit_stream_swap_mjs_with_options(options.minify_js);
+        let swap_mjs = if host_abi_version.is_some() {
+            dom_shell::staged_swap(options.minify_js)
+        } else {
+            emit_stream_swap_mjs_with_options(options.minify_js)
+        };
         artifacts_map.insert(
             "stream-swap.mjs".to_owned(),
             ArtifactDigest {
@@ -4864,7 +5162,9 @@ fn emit_bundle_scoped(
                 runtime_dir,
                 broker_fname,
                 WasmRuntimeRole::Broker {
+                    editor: dom_shell_features.has_document_editor,
                     per_actor_isolation: is_per_actor,
+                    host_abi_version,
                 },
                 &mut loaded_cache,
                 options.runtime_catalog.as_ref(),
@@ -4931,7 +5231,11 @@ fn emit_bundle_scoped(
         let (catalog, custom_catalog) = match options.runtime_catalog.as_ref() {
             Some(cat) => (cat, true),
             None => {
-                builtin_catalog = RuntimeCatalog::builtin();
+                builtin_catalog = if host_abi_version.is_some() {
+                    RuntimeCatalog::staged()
+                } else {
+                    RuntimeCatalog::builtin()
+                };
                 (&builtin_catalog, false)
             }
         };
@@ -4980,6 +5284,7 @@ fn emit_bundle_scoped(
         dom_shell: "./dom-shell.mjs".to_owned(),
         stream_swap,
         actor_modules,
+        adapters: adapter_refs,
     };
 
     let mut manifest = build_manifest_checked(
@@ -4997,6 +5302,7 @@ fn emit_bundle_scoped(
         options.source_pins.as_deref(),
         relays,
     );
+    manifest.host_abi_version = host_abi_version;
     manifest.published_files = compute_published_files(
         app_wir.is_some(),
         index_html.is_some(),
@@ -5145,6 +5451,7 @@ app "WirV9Alignment" {
                 dom_shell: "./dom-shell.mjs".to_owned(),
                 stream_swap: None,
                 actor_modules: None,
+                adapters: BTreeMap::new(),
             },
             &ApplicationBase::default(),
             false,
@@ -5922,12 +6229,16 @@ app "Phase45TwoActor" {
                 bytes: 100,
                 sha256: "a".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
                 bytes: 100,
                 sha256: "b".repeat(64),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         };
         let err_conflict = emit_bundle(
@@ -6312,6 +6623,7 @@ app "Phase45OneActor" {
             ("broker_abi_version", P0, R1, Some(abi)),
             ("broker_dom_vocab_abi_version", P0, R1, Some(1)),
             ("broker_wfrm_abi_version", P0, R1, Some(1)),
+            ("broker_transport_abi_version", P0, R1, Some(1)),
             ("broker_input_ptr", P1, R1, Some(0)),
             ("broker_neutral_input_ptr", P1, R1, Some(0)),
             ("broker_wfrm_input_ptr", P1, R1, Some(0)),
@@ -6345,6 +6657,11 @@ app "Phase45OneActor" {
             ("broker_hydration_is_live", P0, R1, Some(1)),
             ("broker_hydration_state", P0, R1, Some(3)),
             ("broker_admit_replay_entry", P2, R1, Some(1)),
+            ("broker_transport_input_ptr", P1, R1, Some(1024)),
+            ("broker_lower_transport_request", P1, R1, Some(1)),
+            ("broker_check_request_budget", P1, R1, Some(1)),
+            ("broker_measure_response_headers", P1, R1, Some(1)),
+            ("broker_match_stream_start", P1, R1, Some(1)),
         ];
         if include_isolation {
             all_exports.extend([
@@ -7118,12 +7435,16 @@ app "MultiActorValidation" {
                 bytes: valid_actor.len(),
                 sha256: digest(&valid_actor),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
                 bytes: valid_broker.len(),
                 sha256: digest(&valid_broker),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         };
         let relocated = emit_bundle(
@@ -7138,6 +7459,10 @@ app "MultiActorValidation" {
         )
         .expect("valid relocated catalog runtimes must pass");
         assert_eq!(
+            relocated.manifest.transport_abi_version,
+            Some(TRANSPORT_ABI_VERSION)
+        );
+        assert_eq!(
             relocated.manifest.runtime.actor_wasm,
             "https://cdn.example/rt/actor_wasm_runtime.wasm"
         );
@@ -7148,6 +7473,73 @@ app "MultiActorValidation" {
         assert_eq!(
             relocated.manifest.runtime.actor_modules.as_ref().unwrap()[0].sha256,
             digest(&valid_actor)
+        );
+
+        // 7. Pre-Stage 6B compile-time negative controls:
+        //    (a) Older external RuntimeCatalog lacking `transport_abi_version` fails at compile time.
+        let legacy_catalog = RuntimeCatalog {
+            schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
+            actor: Some(RuntimeCatalogEntry {
+                filename: "actor_wasm_runtime.wasm".to_owned(),
+                bytes: valid_actor.len(),
+                sha256: digest(&valid_actor),
+                abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+                host_abi_version: None,
+            }),
+            broker: Some(RuntimeCatalogEntry {
+                filename: "fetch_broker_wasm.wasm".to_owned(),
+                bytes: valid_broker.len(),
+                sha256: digest(&valid_broker),
+                abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+                host_abi_version: None,
+            }),
+        };
+        let err_legacy_cat = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_catalog: Some(legacy_catalog),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("external catalog missing broker transport_abi_version must fail at compile time");
+        assert_eq!(err_legacy_cat.code, "WASM_RUNTIME_INCOMPATIBLE");
+        assert!(err_legacy_cat.message.contains("transport_abi_version"));
+
+        //    (b) `--runtime-dir` containing an older ABI-v1 broker missing
+        //        `broker_transport_abi_version` / transport exports fails at packaging time.
+        let dir_old_broker = rt_root.join("old-broker");
+        fs::create_dir_all(&dir_old_broker).unwrap();
+        fs::write(dir_old_broker.join("actor_wasm_runtime.wasm"), &valid_actor).unwrap();
+        let old_broker = synthetic_broker_wasm(
+            1,
+            true,
+            &[
+                "broker_transport_abi_version",
+                "broker_lower_transport_request",
+            ],
+            &[],
+            b"OLD_BROKER",
+        );
+        fs::write(dir_old_broker.join("fetch_broker_wasm.wasm"), &old_broker).unwrap();
+        let err_old_broker = emit_bundle(
+            &single_checked,
+            Some(&single_pol),
+            &WasmEmitOptions {
+                runtime_dir: Some(dir_old_broker),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .err()
+        .expect("older ABI-v1 broker without transport exports must fail at packaging time");
+        assert_eq!(err_old_broker.code, "WASM_RUNTIME_INVALID");
+        assert!(
+            err_old_broker
+                .message
+                .contains("broker_transport_abi_version")
         );
 
         let _ = fs::remove_dir_all(&rt_root);
@@ -7348,7 +7740,9 @@ app "NoValidateFailClosed" {
             (
                 "crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm",
                 WasmRuntimeRole::Broker {
+                    editor: false,
                     per_actor_isolation: true,
+                    host_abi_version: None,
                 },
             ),
         ];

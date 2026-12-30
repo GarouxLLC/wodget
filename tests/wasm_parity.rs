@@ -1,6 +1,6 @@
 //! Comprehensive deterministic unit tests and real headless Chromium CDP parity
 //! tests for Wodget's first-class WebAssembly target (`src/backends/wasm/`):
-//! - Exhaustive 26/26 `HostAdapter` coverage
+//! - Exhaustive `HostAdapter::ALL` coverage
 //! - Bundled binary image & `@font-face` assets with SHA-256 digests
 //! - `compile-wasm-embed` shared-document `print_page` rejection
 //! - Live Chromium verification of `examples/plan-review`, `examples/uix-presentation`,
@@ -39,6 +39,9 @@ use wodget::{
     },
     web::profile::Profile,
 };
+
+#[path = "support/wasm_host.rs"]
+mod wasm_host;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -501,7 +504,7 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_23_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
         23,
@@ -792,12 +795,24 @@ app "Tile Map Parity" {
     tile_bundle.write_to(&tile_dir).unwrap();
     let tile_manifest = assert_clean_wasm_bundle_dir("tile-map", &tile_dir);
     assert!(tile_manifest.dom_shell_features.has_tile_map);
-    assert!(contains_js_string(&tile_bundle.dom_shell_mjs, "tile_map"));
+    let tile_adapter_ref = tile_manifest
+        .runtime
+        .adapters
+        .get("tile_map")
+        .expect("tile_map manifest must pin runtime.adapters.tile_map");
+    assert_eq!(tile_adapter_ref.module, "./adapters/tile-map.mjs");
+    assert_eq!(tile_adapter_ref.feature, "has_tile_map");
+    let tile_adapter_js = tile_bundle
+        .extra_text_files
+        .get("adapters/tile-map.mjs")
+        .expect("tile_map bundle must emit standalone adapters/tile-map.mjs");
+    assert!(tile_adapter_js.contains("export function mountAdapter("));
+    assert_eq!(tile_adapter_ref.bytes, tile_adapter_js.len());
     for host_op in tile_manifest.host_ops.values() {
         covered.insert(host_op.adapter.clone());
     }
 
-    // 3. Exhaustively verify ALL 29 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    // Compare the actual registry with the union of compiled manifests.
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -807,9 +822,9 @@ app "Tile Map Parity" {
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 23);
+    assert_eq!(covered, expected);
 
-    // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
+    // Verify the services bundle contains every inline adapter it declares and emits 0 lazy rich adapters.
     let svc_shell = &svc_bundle.dom_shell_mjs;
     for host_op in svc_manifest.host_ops.values() {
         assert!(
@@ -818,15 +833,43 @@ app "Tile Map Parity" {
             host_op.adapter
         );
     }
-    assert!(!contains_js_string(svc_shell, "document_editor"));
-    assert!(!contains_js_string(svc_shell, "canvas_points"));
-    assert!(!contains_js_string(svc_shell, "canvas_board"));
-    assert!(!contains_js_string(svc_shell, "force_graph"));
-    assert!(!contains_js_string(svc_shell, "tile_map"));
+    assert!(
+        svc_manifest.runtime.adapters.is_empty(),
+        "services bundle must declare 0 lazy rich adapters"
+    );
+    assert!(
+        !svc_bundle
+            .extra_text_files
+            .keys()
+            .any(|k| k.starts_with("adapters/")),
+        "services bundle must emit 0 adapters/*.mjs files"
+    );
+    assert_eq!(
+        wodget::wasm::dom_shell::emit_for(tile_manifest.dom_shell_features),
+        wodget::wasm::dom_shell::emit_for(tile_manifest.dom_shell_features.without_lazy_adapters()),
+        "rich host-view feature flags must add 0 bytes to dom-shell.mjs"
+    );
 
-    // Verify full `dom_shell::emit_all()` contains all 29 HostAdapter handlers.
+    // These are artifact checks. Real interactions run in the CDP suite.
     let full_shell = wodget::wasm::dom_shell::emit_all();
+    let staged =
+        wodget::wasm::dom_shell::emit_staged_csr(wodget::wasm::dom_shell::DomShellFeatures {
+            has_hydration: false,
+            has_per_actor_isolation: true,
+            ..wodget::wasm::dom_shell::DomShellFeatures::all()
+        })
+        .unwrap();
+    let all_lazy = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    );
+    assert_eq!(all_lazy.len(), 6);
     for adapter in HostAdapter::ALL {
+        assert!(
+            contains_js_string(&staged, adapter.name()),
+            "staged isolated shell missing adapter reference {}",
+            adapter.name()
+        );
         assert!(
             contains_js_string(&full_shell, adapter.name()),
             "dom_shell::emit_all() missing handler reference for HostAdapter `{}`",
@@ -1211,7 +1254,18 @@ impl ParityServer {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    // Chromium may abandon a loopback preconnect before accept.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("accept parity request on {addr}: {e}"),
                 }
             }
         });
@@ -1233,7 +1287,10 @@ impl Drop for ParityServer {
         self.stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(self.addr);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let result = h.join();
+            if !thread::panicking() {
+                result.expect("parity listener");
+            }
         }
     }
 }
@@ -1293,12 +1350,24 @@ fn with_chromium(
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": 1280, "height": 860, "deviceScaleFactor": 1, "mobile": false }),
         )?;
-        f(&mut cdp)?;
-        Ok(())
+        let run_res = f(&mut cdp);
+        let _ = cdp.call("Browser.close", json!({}));
+        run_res
     })();
 
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = child.kill();
-    let _ = child.wait();
+    for _ in 0..25 {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(&work_dir);
     if let Err(err) = res {
         panic!("Chromium CDP parity test `{label}` failed: {err}");
@@ -1320,11 +1389,55 @@ fn assert_zero_js_and_zero_errors(cdp: &mut CdpClient) -> Result<(), Box<dyn std
     Ok(())
 }
 
+// Exercise the production CLI by default. A development-only broker needs
+// an explicit catalog so its host ABI is known before packaging validation.
+fn compile_linked_example(name: &str, runtime: &Path, out: &Path) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("examples").join(name);
+    let source = dir.join("app.wodget");
+    let policy = dir.join("policy.json");
+    if let Some(catalog) = wasm_host::catalog(runtime) {
+        let linked = wodget::source_files::load(&source, Some(&root)).unwrap();
+        let policy = WodgetPolicy::from_json(&fs::read_to_string(policy).unwrap()).unwrap();
+        let bundle = wodget::wasm::compile_wasm_linked(
+            &linked,
+            &policy,
+            Profile::Uix1,
+            None,
+            &WasmEmitOptions {
+                runtime_dir: Some(runtime.to_owned()),
+                runtime_catalog: Some(catalog),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bundle.manifest.host_abi_version, Some(1));
+        bundle.write_to(out).unwrap();
+        return;
+    }
+    let output = ProcessCommand::new(env!("CARGO_BIN_EXE_wodget"))
+        .current_dir(&root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&root)
+        .arg(format!("--runtime-dir={}", runtime.display()))
+        .arg("compile-wasm")
+        .arg(source)
+        .arg(policy)
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "compile {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 #[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
 fn chromium_plan_review_wasm_parity() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
     let actor_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
@@ -1342,24 +1455,8 @@ fn chromium_plan_review_wasm_parity() {
 
     let rt_dir = stage_runtime_dir("cdp-plan-review-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-plan-review-bundle");
-    let output = ProcessCommand::new(&wodget_bin)
-        .current_dir(&repo_root)
-        .arg("--profile=web-uix-1")
-        .arg("--root")
-        .arg(&repo_root)
-        .arg(format!("--runtime-dir={}", rt_dir.display()))
-        .arg("compile-wasm")
-        .arg(repo_root.join("examples/plan-review/app.wodget"))
-        .arg(repo_root.join("examples/plan-review/policy.json"))
-        .arg(&out_dir)
-        .output()
-        .expect("compile plan-review");
+    compile_linked_example("plan-review", &rt_dir, &out_dir);
     let _ = fs::remove_dir_all(&rt_dir);
-    assert!(
-        output.status.success(),
-        "compile plan-review failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 
     let mut files = BTreeMap::new();
     load_dir_into_static(&out_dir, "", &mut files);
@@ -1462,7 +1559,6 @@ fn chromium_plan_review_wasm_parity() {
 #[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
 fn chromium_uix_presentation_bundled_assets_wasm_parity() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
     let actor_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
         "WODGET_ACTOR_WASM",
@@ -1478,23 +1574,10 @@ fn chromium_uix_presentation_bundled_assets_wasm_parity() {
     ))
     .unwrap();
 
+    let rt_dir = stage_runtime_dir("cdp-presentation-rt", &actor_wasm, &broker_wasm);
     let out_dir = unique_temp_dir("cdp-presentation-bundle");
-    let output = ProcessCommand::new(&wodget_bin)
-        .current_dir(&repo_root)
-        .arg("--profile=web-uix-1")
-        .arg("--root")
-        .arg(&repo_root)
-        .arg("compile-wasm")
-        .arg(repo_root.join("examples/uix-presentation/app.wodget"))
-        .arg(repo_root.join("examples/uix-presentation/policy.json"))
-        .arg(&out_dir)
-        .output()
-        .expect("compile uix-presentation");
-    assert!(
-        output.status.success(),
-        "compile uix-presentation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compile_linked_example("uix-presentation", &rt_dir, &out_dir);
+    let _ = fs::remove_dir_all(&rt_dir);
 
     let mut files = BTreeMap::new();
     load_dir_into_static(&out_dir, "", &mut files);
@@ -1615,6 +1698,7 @@ fn chromium_document_editor_codecs_wasm_parity() {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(rt_dir.clone()),
+            runtime_catalog: wasm_host::catalog(&rt_dir),
             ..WasmEmitOptions::default()
         },
     )
@@ -1960,11 +2044,16 @@ fn chromium_services_controls_and_ndjson_stream_wasm_parity() {
 
     // Compile standalone bundle (allows print_page!) and mount in our test harness page.
     let policy = WodgetPolicy::from_json(SERVICES_CONTROLS_STREAM_POLICY).unwrap();
+    let rt_dir = stage_runtime_dir("cdp-services-rt", &actor_wasm, &broker_wasm);
     let bundle = compile_wasm(
         SERVICES_CONTROLS_STREAM_SOURCE,
         &policy,
         Profile::Uix1,
-        &WasmEmitOptions::default(),
+        &WasmEmitOptions {
+            runtime_dir: Some(rt_dir.clone()),
+            runtime_catalog: wasm_host::catalog(&rt_dir),
+            ..Default::default()
+        },
     )
     .expect("compile services/controls/stream bundle");
 
@@ -2305,7 +2394,7 @@ fn wait_until(
         if start.elapsed() > Duration::from_secs(12) {
             let diag = cdp
                 .eval_json(
-                    "({ ready: document.documentElement?.dataset?.ready, text: document.body?.innerText?.slice(0, 600) })",
+                    "({ ready: document.documentElement?.dataset?.ready, text: document.body?.innerText?.slice(0, 600), stats: window.__PARITY_HARNESS__?.handle?.getStats?.() || null })",
                 )
                 .unwrap_or_else(|e| json!({ "evalErr": e.to_string() }));
             return Err(format!(
@@ -2507,7 +2596,9 @@ impl CdpClient {
         let wire = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))?;
         self.send_frame(&wire)?;
         loop {
-            let msg = self.recv_frame()?;
+            let msg = self
+                .recv_frame()
+                .map_err(|e| format!("CDP {method}: {e}"))?;
             if msg["id"] == id {
                 if !msg["error"].is_null() {
                     return Err(format!("CDP {method} error: {}", msg["error"]).into());
@@ -3347,6 +3438,27 @@ fn chromium_document_editor_wasm_backend_parity() {
     ))
     .unwrap();
     let policy = WodgetPolicy::from_json(FINDING5_EDITOR_POLICY).expect("parse policy");
+    if let Some(core) = std::env::var_os("WODGET_TEST_CORE_BROKER") {
+        let small = stage_runtime_dir("editor-negative", &actor_wasm, &fs::read(core).unwrap());
+        let err = compile_wasm(
+            FINDING5_EDITOR_SOURCE,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                embed: true,
+                runtime_dir: Some(small.clone()),
+                runtime_catalog: wasm_host::catalog(&small),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("editor must require an editor-enabled broker");
+        let _ = fs::remove_dir_all(small);
+        assert!(
+            format!("{err:?}").contains("broker_host_editor_version"),
+            "{err:?}"
+        );
+    }
     let rt_dir = stage_runtime_dir("cdp-f5-wasm-rt", &actor_wasm, &broker_wasm);
     let bundle = compile_wasm(
         FINDING5_EDITOR_SOURCE,
@@ -3355,6 +3467,7 @@ fn chromium_document_editor_wasm_backend_parity() {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(rt_dir.clone()),
+            runtime_catalog: wasm_host::catalog(&rt_dir),
             ..WasmEmitOptions::default()
         },
     )
@@ -3462,6 +3575,7 @@ fn chromium_standalone_document_editor_export() {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(rt_dir.clone()),
+            runtime_catalog: wasm_host::catalog(&rt_dir),
             ..WasmEmitOptions::default()
         },
     )
@@ -4057,6 +4171,7 @@ app "DocEditorPR35Parity" {
         &WasmEmitOptions {
             embed: true,
             runtime_dir: Some(rt_dir.clone()),
+            runtime_catalog: wasm_host::catalog(&rt_dir),
             ..WasmEmitOptions::default()
         },
     )

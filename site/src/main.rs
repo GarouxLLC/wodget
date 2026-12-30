@@ -118,6 +118,7 @@ fn arguments() -> Result<Arguments, String> {
 fn published(path: &str, declared_wir: &BTreeSet<String>) -> bool {
     declared_wir.contains(path)
         || matches!(path, "app.css" | "dom-shell.mjs" | "stream-swap.mjs")
+        || path.starts_with("adapters/")
         || path.starts_with("licenses/")
         || path.starts_with("assets/")
 }

@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "candidate-host")]
+#[path = "pre_stage6_browser/host.rs"]
+mod host;
+
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -15,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -48,7 +52,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
         "wodget-p6-cdp-{label}-{}-{nanos}",
         std::process::id()
     ));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
     dir
 }
 
@@ -63,26 +67,39 @@ fn read_prebuilt_wasm(crate_rel: &str, target: &str, name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("expected prebuilt release wasm at {}: {e}", p.display()))
 }
 
-fn stage_runtime_dir() -> PathBuf {
-    static STAGED: OnceLock<PathBuf> = OnceLock::new();
-    STAGED
-        .get_or_init(|| {
-            let dir = unique_temp_dir("rt");
-            let actor = read_prebuilt_wasm(
-                "crates/actor-wasm-runtime",
-                "wasm32-wasip1",
-                "actor_wasm_runtime.wasm",
-            );
-            let broker = read_prebuilt_wasm(
-                "crates/fetch-broker-wasm",
-                "wasm32-wasip1",
-                "fetch_broker_wasm.wasm",
-            );
-            fs::write(dir.join("actor_wasm_runtime.wasm"), &actor).unwrap();
-            fs::write(dir.join("fetch_broker_wasm.wasm"), &broker).unwrap();
-            dir
-        })
-        .clone()
+struct RuntimeFixture(PathBuf);
+
+impl std::ops::Deref for RuntimeFixture {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RuntimeFixture {
+    fn drop(&mut self) {
+        for name in ["actor_wasm_runtime.wasm", "fetch_broker_wasm.wasm"] {
+            let _ = fs::remove_file(self.join(name));
+        }
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn runtime_fixture(broker: &Path) -> RuntimeFixture {
+    let dir = RuntimeFixture(unique_temp_dir("rt"));
+    let actor = repo_root().join("crates/actor-wasm-runtime/target/wasm32-wasip1/release");
+    for (src, name) in [
+        (actor.as_path(), "actor_wasm_runtime.wasm"),
+        (broker, "fetch_broker_wasm.wasm"),
+    ] {
+        fs::copy(src.join(name), dir.join(name))
+            .unwrap_or_else(|err| panic!("stage {name} from {}: {err}", src.display()));
+    }
+    dir
+}
+
+fn stage_runtime_dir() -> RuntimeFixture {
+    runtime_fixture(&repo_root().join("crates/fetch-broker-wasm/target/wasm32-wasip1/release"))
 }
 
 fn find_browser() -> PathBuf {
@@ -302,11 +319,65 @@ struct BrowserSession {
 
 impl BrowserSession {
     fn launch() -> Self {
+        Self::launch_at("about:blank")
+    }
+
+    // The measurement wrappers contain no startup application code.
+    // Open them directly so the renderer enters the measured origin
+    // before the driver attaches. Tests of navigation still use CDP.
+    #[cfg(feature = "candidate-host")]
+    fn measurement_page(server: &StaticServer, page: &str) -> Self {
+        let url = format!("{}/{page}", server.base_url);
+        Self::launch_at(&url).wait_for_wrapper(&url)
+    }
+
+    #[cfg(feature = "candidate-host")]
+    fn wait_for_wrapper(mut self, url: &str) -> Self {
+        // A launch URL can leave Chromium on a completed about:blank.
+        // Only then use explicit navigation on a fresh profile. No module
+        // import, application mount or timing sample has begun.
+        for attempt in 1..=2 {
+            if attempt == 2 {
+                drop(self);
+                self = Self::launch();
+                let nav = self.cdp.call("Page.navigate", json!({"url": url})).unwrap();
+                assert!(nav["errorText"].is_null(), "{url}: {nav}");
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = self.cdp.eval_promise(
+                    "Promise.resolve([location.href,document.readyState,!!document.querySelector('main')])"
+                );
+                if let Ok(payload) = &state
+                    && payload[0] == url
+                    && payload[1] == "complete"
+                    && payload[2] == true
+                {
+                    return self;
+                }
+                if Instant::now() >= deadline {
+                    assert!(
+                        matches!(&state, Ok(page) if *page == json!(["about:blank", "complete", false])),
+                        "unexpected measurement wrapper at {url}: {state:?}"
+                    );
+                    eprintln!("measurement wrapper {url} remained blank on attempt {attempt}");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        panic!("measurement wrapper failed to load {url}");
+    }
+
+    fn launch_at(url: &str) -> Self {
         let browser = find_browser();
         let user_data_dir = unique_temp_dir("chrome-profile");
         let child = ProcessCommand::new(&browser)
             .args([
                 "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-component-update",
                 "--no-sandbox",
                 "--disable-gpu",
                 "--disable-extensions",
@@ -315,7 +386,7 @@ impl BrowserSession {
                 "--remote-debugging-address=127.0.0.1",
             ])
             .arg(format!("--user-data-dir={}", user_data_dir.display()))
-            .arg("about:blank")
+            .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -334,22 +405,51 @@ impl BrowserSession {
     }
 
     fn navigate(&mut self, url: &str) {
-        self.cdp
-            .call("Page.navigate", json!({ "url": url }))
-            .unwrap();
-        // Wait for document readyState === 'complete'
+        self.try_navigate(url)
+            .unwrap_or_else(|err| panic!("navigate to {url}: {err}"));
+    }
+
+    fn try_navigate(&mut self, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let navigation = self.cdp.call("Page.navigate", json!({ "url": url }))?;
+        assert!(navigation["errorText"].is_null(), "{url}: {navigation}");
+        // Chromium can report a complete about:blank before committing the response.
         for _ in 0..200 {
             if let Ok(v) = self
                 .cdp
-                .eval_promise("Promise.resolve(document.readyState)")
-                && v.as_str() == Some("complete")
+                .eval_promise("Promise.resolve(document.readyState === 'complete' && location.href !== 'about:blank')")
+                && v == true
             {
-                return;
+                return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
         }
         panic!("timed out waiting for page load of {url}");
     }
+}
+
+#[cfg(feature = "candidate-host")]
+#[test]
+#[ignore = "real Chromium, force the unmeasured about:blank recovery branch"]
+fn cdp_measurement_blank_wrapper_recovery() {
+    let server = StaticServer::start(BTreeMap::from([(
+        "/start.html".into(),
+        (
+            "text/html".into(),
+            b"<!doctype html><main>ready</main>".to_vec(),
+        ),
+    )]));
+    let blank = BrowserSession::launch();
+    let original = blank.user_data_dir.clone();
+    let url = format!("{}/start.html", server.base_url);
+    let mut fresh = blank.wait_for_wrapper(&url);
+    assert_ne!(fresh.user_data_dir, original);
+    assert_eq!(
+        fresh
+            .cdp
+            .eval_promise("document.querySelector('main').textContent")
+            .unwrap(),
+        "ready"
+    );
 }
 
 impl Drop for BrowserSession {
@@ -374,11 +474,39 @@ impl Drop for BrowserSession {
 
 struct StaticServer {
     base_url: String,
+    received: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl StaticServer {
+    // Confine recovery to the first navigation of a fresh local fixture.
+    // Never retry after receiving a request or starting a measured sample.
+    fn open_fixture(&self, page: &str) -> BrowserSession {
+        let url = format!("{}/{page}", self.base_url);
+        let mut browser = BrowserSession::launch();
+        if let Err(err) = browser.try_navigate(&url) {
+            let timeout = err.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            });
+            if !timeout {
+                panic!("navigate to {url}: {err}");
+            }
+            drop(browser);
+            assert!(
+                !self.received.load(Ordering::Acquire),
+                "navigate after request to {url}: {err}"
+            );
+            eprintln!("retrying unserved fixture {url} after CDP timeout: {err}");
+            browser = BrowserSession::launch();
+            browser.navigate(&url);
+        }
+        browser
+    }
+
     fn start(routes: BTreeMap<String, (String, Vec<u8>)>) -> Self {
         Self::start_with_delays(routes, BTreeMap::new())
     }
@@ -394,12 +522,15 @@ impl StaticServer {
         let stop_clone = stop.clone();
         let routes = Arc::new(routes);
         let delays = Arc::new(delays);
+        let received = Arc::new(AtomicBool::new(false));
+        let served = received.clone();
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let routes_c = routes.clone();
                         let delays_c = delays.clone();
+                        let marker = served.clone();
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -408,6 +539,7 @@ impl StaticServer {
                             if n == 0 {
                                 return;
                             }
+                            marker.store(true, Ordering::Release);
                             let req = String::from_utf8_lossy(&buf[..n]);
                             let path = req
                                 .lines()
@@ -421,8 +553,13 @@ impl StaticServer {
                                 thread::sleep(*delay);
                             }
                             if let Some((ct, body)) = routes_c.get(path) {
+                                let timing = if path == "/perf.html" {
+                                    "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n"
+                                } else {
+                                    ""
+                                };
                                 let hdr = format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 200 OK\r\n{timing}Content-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                     body.len()
                                 );
                                 let _ = stream.write_all(hdr.as_bytes());
@@ -438,13 +575,26 @@ impl StaticServer {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    // An abandoned speculative connection must not stop the
+                    // listener while the actual navigation is still queued.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("accept browser fixture request on {addr}: {e}"),
                 }
             }
         });
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             stop,
+            received,
             handle: Some(handle),
         }
     }
@@ -454,7 +604,10 @@ impl Drop for StaticServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let result = h.join();
+            if !thread::panicking() {
+                result.expect("browser fixture listener");
+            }
         }
     }
 }
@@ -552,6 +705,19 @@ impl SsrTransport for OkQueryTransport {
             }
         }
     }
+}
+
+fn attach_hydration_fixture(bundle: &mut wodget::wasm::WasmBundle) {
+    #[cfg(feature = "candidate-host")]
+    if bundle.manifest.dom_shell_features.has_per_actor_isolation {
+        bundle
+            .attach_staged_ssr(&host::candidate_runtime(), false)
+            .expect("attach staged SSR");
+        return;
+    }
+    bundle
+        .attach_runtime_dir(&stage_runtime_dir())
+        .expect("attach reference SSR");
 }
 
 fn compile_two_actor_bundle() -> wodget::wasm::WasmBundle {
@@ -1208,6 +1374,12 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
       'broker_init_replay_ops',
       'broker_admit_capability_pin',
       'broker_validate_slot_table',
+      'broker_transport_abi_version',
+      'broker_transport_input_ptr',
+      'broker_lower_transport_request',
+      'broker_check_request_budget',
+      'broker_measure_response_headers',
+      'broker_match_stream_start',
     ];
     for (const dropName of exportsToDrop) {
       const host = document.getElementById('host');
@@ -1282,8 +1454,7 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp
@@ -1484,6 +1655,12 @@ window.__runPreStage6Controls = async function(cleanSsrHtml) {
         "broker_init_replay_ops",
         "broker_admit_capability_pin",
         "broker_validate_slot_table",
+        "broker_transport_abi_version",
+        "broker_transport_input_ptr",
+        "broker_lower_transport_request",
+        "broker_check_request_budget",
+        "broker_measure_response_headers",
+        "broker_match_stream_start",
     ] {
         assert_eq!(
             res["missingBrokerAndAbi"]["missingExportResults"][drop_name]["failedClosed"], true,
@@ -1616,8 +1793,7 @@ window.__runWfrmBench = async function() {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/bench.html", server.base_url));
+    let mut browser = server.open_fixture("bench.html");
     for _ in 0..200 {
         if let Ok(v) = browser
             .cdp
@@ -1659,6 +1835,12 @@ window.__runWfrmBench = async function() {
 #[ignore = "real headless Chromium CDP test for Finding 1 streaming swap admitter"]
 fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
     let bundle = compile_two_actor_bundle();
+    #[cfg(feature = "candidate-host")]
+    let bundle = {
+        let mut b = bundle;
+        attach_hydration_fixture(&mut b);
+        b
+    };
     let clean_ssr_html = render_two_actor_ssr_html(&bundle);
     assert!(
         clean_ssr_html.contains("stream-swap.mjs"),
@@ -2010,13 +2192,7 @@ fn cdp_pre_stage6_real_streaming_html_admitter_handshake() {
     );
 }
 
-/// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
-/// submit, navigation, composition, and host-view shortcut) are staged during
-/// `Hydrating` / `AwaitingConfirm`, discarded before confirmation, cleared on
-/// rejection, and installed ONLY after `broker_hydration_confirm(1)` returns `1` (`Live`).
-#[test]
-#[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
-fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
+fn staged_listener_program() -> (&'static str, WodgetPolicy) {
     let source = r#"
 app "StagedListenersProbe" {
   layout workspace;
@@ -2103,6 +2279,17 @@ app "StagedListenersProbe" {
 }"#,
     )
     .expect("parse staged listeners policy");
+    (source, policy)
+}
+
+/// Finding 3 real Chromium CDP test: verifies ALL event kinds (click, keyboard,
+/// submit, navigation, composition, and host-view shortcut) are staged during
+/// `Hydrating` / `AwaitingConfirm`, discarded before confirmation, cleared on
+/// rejection, and installed ONLY after `broker_hydration_confirm(1)` returns `1` (`Live`).
+#[test]
+#[ignore = "real headless Chromium CDP test for Finding 3 staged hydration listeners"]
+fn cdp_pre_stage6_staged_listeners_all_event_kinds() {
+    let (source, policy) = staged_listener_program();
 
     let mut bundle = compile_wasm(
         source,
@@ -2116,9 +2303,7 @@ app "StagedListenersProbe" {
         },
     )
     .expect("compile staged listeners app");
-    bundle
-        .attach_runtime_dir(&stage_runtime_dir())
-        .expect("attach runtimes");
+    attach_hydration_fixture(&mut bundle);
     let ssr_html = render_two_actor_ssr_html(&bundle);
 
     let mut routes = BTreeMap::new();
@@ -2229,8 +2414,7 @@ window.__runStagedListenersTest = async function(ssrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let arg = serde_json::to_string(&ssr_html).unwrap();
     let res = browser
         .cdp
@@ -2615,8 +2799,7 @@ window.__runFindings568 = async function(sharedSsrHtml, bigSsrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
     let a2 = serde_json::to_string(&big_ssr_html).unwrap();
     let res = browser
@@ -3060,8 +3243,7 @@ window.__runFinding1 = async function(sharedSsrHtml, multiSsrHtml) {
         ),
     );
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&shared_ssr_html).unwrap();
     let a2 = serde_json::to_string(&multi_ssr_html).unwrap();
     let res = browser
@@ -3371,8 +3553,7 @@ window.__runFinding2 = async function(ssrHtml, longB) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&ssr_html).unwrap();
     let a2 = serde_json::to_string(&long_b).unwrap();
     let res = browser
@@ -3536,8 +3717,7 @@ app "Finding3StructuralMismatch" {
             },
         )
         .expect("compile Finding 3 bundle");
-        b.attach_runtime_dir(&stage_runtime_dir())
-            .expect("attach runtimes");
+        attach_hydration_fixture(&mut b);
         let ssr_html = {
             let sb = SsrBundle::from_wasm_bundle(&b).expect("f3 ssr bundle");
             let mut ae = InProcessActorEngine::new();
@@ -3746,8 +3926,7 @@ window.__runFinding3 = async function(perActorSsrHtml, sharedSsrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let a1 = serde_json::to_string(&per_actor_ssr_html).unwrap();
     let a2 = serde_json::to_string(&shared_ssr_html).unwrap();
     let res = browser
@@ -4007,9 +4186,7 @@ app "Finding1SlowPreload" {
             },
         )
         .expect("compile Finding 1 bundle");
-        bundle
-            .attach_runtime_dir(&stage_runtime_dir())
-            .expect("attach runtimes");
+        attach_hydration_fixture(&mut bundle);
         let ssr_html = {
             let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
             let mut ae = InProcessActorEngine::new();
@@ -4141,8 +4318,7 @@ window.__runFinding1 = async function(prefix, ssrHtml) {{
     );
 
     let server = StaticServer::start_with_delays(routes, delays);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
 
     for prefix in ["pa", "sh"] {
         let html_json = serde_json::to_string(&ssr_by_mode[prefix]).unwrap();
@@ -4237,9 +4413,7 @@ app "Finding5LongInput" {{
         },
     )
     .expect("compile Finding 5 bundle");
-    bundle
-        .attach_runtime_dir(&stage_runtime_dir())
-        .expect("attach runtimes");
+    attach_hydration_fixture(&mut bundle);
 
     let ssr_html = {
         let sb = SsrBundle::from_wasm_bundle(&bundle).expect("ssr bundle");
@@ -4320,8 +4494,7 @@ window.__runFinding5 = async function(ssrHtml) {
     );
 
     let server = StaticServer::start(routes);
-    let mut browser = BrowserSession::launch();
-    browser.navigate(&format!("{}/harness.html", server.base_url));
+    let mut browser = server.open_fixture("harness.html");
     let html_json = serde_json::to_string(&ssr_html).unwrap();
     let res = browser
         .cdp
@@ -4344,4 +4517,977 @@ window.__runFinding5 = async function(ssrHtml) {
         "expected zero console errors: {:?}",
         browser.cdp.console_errors
     );
+}
+
+#[test]
+#[ignore = "requires real headless Chromium and release actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn cdp_pre_stage6b_lazy_adapters_isolated_shell_and_transport_bench() {
+    let runtime_dir = stage_runtime_dir();
+
+    // 1. Compile a rich app using tile_map (conditionally mounted via toggle so we prove 0 lazy loads until mounted!).
+    let tile_src = r##"
+app "P6bLazyAdapter" {
+  layout stack;
+  record TileMapMarker {
+    id: text;
+    label: text;
+    lat: number;
+    lon: number;
+    color: text;
+    radius: number;
+    dimmed: bool;
+    tier: text;
+  }
+  record TileMapArc {
+    id: text;
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    color: text;
+    dashed: bool;
+  }
+  record TileMapScene {
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+    markers: list<TileMapMarker>;
+    arcs: list<TileMapArc>;
+    selected_id: text;
+    show_labels: bool;
+    command: text;
+    command_seq: number;
+  }
+  record TileMapEvent {
+    kind: text;
+    marker_id: text;
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+  }
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  actor main {
+    uses world_map;
+    state show_map: bool = false;
+    state selected: text = "";
+    action toggle() { set show_map = !show_map; }
+    action on_map(ev: TileMapEvent) { set selected = ev.marker_id; }
+    view {
+      <div>
+        <button class="toggle-map" on:click={toggle()}>Toggle</button>
+        {#if show_map}
+          <host class="map-host" capability="world_map" value={TileMapScene {
+            center_lat: 29.76,
+            center_lon: -95.36,
+            zoom: 5,
+            markers: [TileMapMarker { id: "m1", label: "HQ", lat: 29.76, lon: -95.36, color: "#0ea5e9", radius: 6, dimmed: false, tier: "primary" }],
+            arcs: [],
+            selected_id: selected,
+            show_labels: true,
+            command: "",
+            command_seq: 0
+          }} on:event={on_map(event)}></host>
+        {/if}
+      </div>
+    }
+  }
+}
+"##;
+    let tile_policy = wodget::check::Policy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text", "label": "text", "lat": "number", "lon": "number",
+      "color": "text", "radius": "number", "dimmed": "bool", "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text", "from_lat": "number", "from_lon": "number",
+      "to_lat": "number", "to_lon": "number", "color": "text", "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number", "center_lon": "number", "zoom": "number",
+      "markers": { "list": { "record": "TileMapMarker" } },
+      "arcs": { "list": { "record": "TileMapArc" } },
+      "selected_id": "text", "show_labels": "bool", "command": "text", "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text", "marker_id": "text",
+      "center_lat": "number", "center_lon": "number", "zoom": "number"
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "'self'",
+        "tile_path_template": "/tiles/{z}/{x}/{y}.png",
+        "min_zoom": 1,
+        "max_zoom": 16,
+        "attribution": "Synthetic Tiles"
+      }
+    }
+  },
+  "operations": {
+    "world_map": {
+      "kind": "view",
+      "input": { "record": "TileMapScene" },
+      "output": { "record": "TileMapEvent" },
+      "binding": "world_map"
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["world_map"] } }
+}"#,
+    )
+    .expect("parse tile_map policy");
+
+    let tile_program = wodget::parser::parse(tile_src).expect("parse tile_map app");
+    let tile_checked = wodget::check::check_profile(
+        &tile_program,
+        &tile_policy,
+        wodget::web::profile::Profile::Uix1,
+    )
+    .expect("check tile_map app");
+    let tile_bundle = wodget::wasm::emit_bundle(
+        &tile_checked,
+        Some(&tile_policy),
+        &wodget::wasm::WasmEmitOptions {
+            runtime_dir: Some(runtime_dir.to_path_buf()),
+            ..wodget::wasm::WasmEmitOptions::default()
+        },
+    )
+    .expect("emit tile_map bundle");
+    #[cfg(feature = "candidate-host")]
+    let tile_bundle = host::adapter_fixture(tile_bundle);
+
+    let mut routes = BTreeMap::new();
+    add_bundle_routes(&mut routes, &tile_bundle);
+
+    let all_adapters = wodget::wasm::dom_shell::emit_adapter_modules(
+        wodget::wasm::dom_shell::DomShellFeatures::all(),
+        true,
+    );
+    let mut adapter_manifest_entries = Vec::new();
+    for a in &all_adapters {
+        routes.insert(
+            format!("/all-{}", a.path),
+            (
+                "application/javascript; charset=utf-8".to_owned(),
+                a.source.as_bytes().to_vec(),
+            ),
+        );
+        adapter_manifest_entries.push(json!({
+            "key": a.key,
+            "path": format!("/all-{}", a.path),
+            "bytes": a.source.len(),
+        }));
+    }
+    let adapters_json = serde_json::to_string(&adapter_manifest_entries).unwrap();
+
+    let tampered_tile = format!(
+        "{}\n/* tampered */",
+        tile_bundle
+            .extra_text_files
+            .get("adapters/tile-map.mjs")
+            .expect("adapters/tile-map.mjs")
+    );
+    routes.insert(
+        "/tampered/adapters/tile-map.mjs".to_owned(),
+        (
+            "application/javascript; charset=utf-8".to_owned(),
+            tampered_tile.into_bytes(),
+        ),
+    );
+    routes.insert(
+        "/tampered/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            tile_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+
+    let harness = format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Pre-Stage 6B Browser Bench & Controls</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+<div id="app3"></div>
+<script type="module">
+const ADAPTERS = {adapters_json};
+
+window.__runP6b = async function() {{
+  const shellMod = await import('/dom-shell.mjs');
+
+  // 1. Lazy load proof: mount app with show_map = false -> 0 lazy adapters loaded!
+  const app1 = document.getElementById('app1');
+  const h1 = await shellMod.mount(app1, {{ config: '/manifest.json', assetBase: '/' }});
+  const statsBefore = h1.getStats();
+
+  // Click toggle -> mounts OP_SYNC_HOST tile_map -> lazily loads adapters/tile-map.mjs!
+  const t0 = performance.now();
+  app1.querySelector('.toggle-map').click();
+  let mountedOk = false;
+  for (let i = 0; i < 60; i++) {{
+    await new Promise((r) => setTimeout(r, 10));
+    if (h1.getStats().lazyAdaptersLoaded >= 1 && app1.querySelector('.map-host') && app1.querySelector('.map-host').childNodes.length > 0) {{
+      mountedOk = true;
+      break;
+    }}
+  }}
+  const tileLazyMs = performance.now() - t0;
+  const statsAfter = h1.getStats();
+  h1.unmount();
+
+  // 2. Negative control: tampered lazy adapter fails closed with ADAPTER_DIGEST_MISMATCH!
+  const manifestRes = await fetch('/manifest.json');
+  const manifestObj = await manifestRes.json();
+  const app2 = document.getElementById('app2');
+  const tamperManifest = JSON.parse(JSON.stringify(manifestObj));
+  tamperManifest.runtime.adapters.tile_map.module = './tampered/adapters/tile-map.mjs';
+  tamperManifest.artifacts['tampered/adapters/tile-map.mjs'] = tamperManifest.artifacts['adapters/tile-map.mjs'];
+  const h2 = await shellMod.mount(app2, {{ manifest: tamperManifest, assetBase: '/' }});
+  app2.querySelector('.toggle-map').click();
+  let tamperRejected = false;
+  for (let i = 0; i < 40; i++) {{
+    await new Promise((r) => setTimeout(r, 10));
+    const s2 = h2.getStats();
+    if (s2.digestRejections >= 1 && s2.lastErrors.some((e) => String(e.message).includes('ADAPTER_DIGEST_MISMATCH'))) {{
+      tamperRejected = true;
+      break;
+    }}
+  }}
+  const statsTamper = h2.getStats();
+  h2.unmount();
+
+  // 3. Negative control: default per-actor dom-shell.mjs rejects actor_isolation="shared" fail-closed!
+  const app3 = document.getElementById('app3');
+  const sharedManifest = JSON.parse(JSON.stringify(manifestObj));
+  sharedManifest.actor_isolation = 'shared';
+  sharedManifest.runtime.wir = './app.wir';
+  delete sharedManifest.runtime.actor_modules;
+  let sharedRejectedCode = null;
+  try {{
+    await shellMod.mount(app3, {{ manifest: sharedManifest, assetBase: '/' }});
+  }} catch (err) {{
+    sharedRejectedCode = err && err.code ? err.code : String(err && err.message || err);
+  }}
+
+  // 4. Measure cold dynamic ES import + SHA-256 verify load cost + gzipped size for all 6 standalone lazy adapters.
+  const adapterLoadMs = {{}};
+  const adapterGzipBytes = {{}};
+  for (const a of ADAPTERS) {{
+    const s0 = performance.now();
+    const res = await fetch(a.path);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    await crypto.subtle.digest('SHA-256', buf);
+    await import(a.path);
+    adapterLoadMs[a.key] = Number((performance.now() - s0).toFixed(3));
+    if (typeof CompressionStream === 'function') {{
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(buf);
+      writer.close();
+      const gzBuf = await new Response(cs.readable).arrayBuffer();
+      adapterGzipBytes[a.key] = gzBuf.byteLength;
+    }}
+  }}
+
+  // 5. Release fetch_broker_wasm.wasm linear memory pages + transport lowering/budget latency!
+  const brokerBytes = new Uint8Array(await (await fetch('/fetch_broker_wasm.wasm')).arrayBuffer());
+  const brokerMod = await WebAssembly.compile(brokerBytes);
+  const wasi = {{
+    wasi_snapshot_preview1: {{
+      environ_get: () => 0,
+      environ_sizes_get: () => 0,
+      fd_write: () => 0,
+      fd_close: () => 0,
+      fd_seek: () => 0,
+      proc_exit: () => {{}},
+    }},
+  }};
+  const brokerInst = await WebAssembly.instantiate(brokerMod, wasi);
+  const bex = brokerInst.exports;
+  const initPages = bex.memory.buffer.byteLength / 65536;
+
+  const enc = new TextEncoder();
+  class BW {{
+    constructor(cap = 256) {{ this.b = new Uint8Array(cap); this.n = 0; }}
+    g(x) {{ if (this.n + x <= this.b.length) return; let c = this.b.length; while (c < this.n + x) c *= 2; const nb = new Uint8Array(c); nb.set(this.b.subarray(0, this.n)); this.b = nb; }}
+    u8(v) {{ this.g(1); this.b[this.n++] = v & 255; }}
+    u32(v) {{ this.g(4); const d = new DataView(this.b.buffer); d.setUint32(this.n, v >>> 0, true); this.n += 4; }}
+    str(s) {{ const a = enc.encode(String(s)); this.u32(a.length); this.g(a.length); this.b.set(a, this.n); this.n += a.length; }}
+    out() {{ return this.b.subarray(0, this.n); }}
+  }}
+  const mode0 = (() => {{
+    const w = new BW(256);
+    w.u8(0); // LOWER_MODE_RAW_FETCH
+    // RouteMeta
+    w.u8(0); w.u8(2); w.u8(0); w.u8(1); w.u32(4096);
+    w.u8(1); w.str('https://api.example.test'); w.u32(2);
+    w.str('https://app.example.test'); w.str('https://app.example.test/');
+    w.u32(1); w.str('https://api.example.test'); w.u32(2);
+    // Raw fetch payload
+    w.str('https://api.example.test/v1/items/42?q=hello');
+    w.u8(0); w.u8(0); w.u8(0); w.u32(0); w.u8(1);
+    w.u32(2); w.str('Accept'); w.str('application/json'); w.str('X-Trace'); w.str('abc123');
+    return w.out();
+  }})();
+  const budgetPayload = (() => {{
+    const w = new BW(128);
+    w.u8(2); w.u8(0); w.u8(0); w.u8(1); w.u32(4096);
+    w.str('https://api.example.test/v1/items/42?q=hello');
+    w.u32(35); w.u32(50); w.u32(0);
+    return w.out();
+  }})();
+  const respHdrPayload = (() => {{
+    const w = new BW(256);
+    w.u8(0); w.u8(1); w.u32(65536); w.u32(1024);
+    w.u32(4);
+    w.str('content-type'); w.str('application/json');
+    w.str('x-req-id'); w.str('req-99');
+    w.str('set-cookie'); w.str('sid=secret');
+    w.str('cache-control'); w.str('no-store');
+    return w.out();
+  }})();
+  const callT = (fn, bytes) => {{
+    const ptr = bex.broker_transport_input_ptr(bytes.length) >>> 0;
+    new Uint8Array(bex.memory.buffer, ptr, bytes.length).set(bytes);
+    const rc = bex[fn](bytes.length >>> 0);
+    const outLen = bex.broker_output_len() >>> 0;
+    return {{ rc, outLen }};
+  }};
+  for (let i = 0; i < 100; i++) {{
+    callT('broker_lower_transport_request', mode0);
+    callT('broker_check_request_budget', budgetPayload);
+    callT('broker_measure_response_headers', respHdrPayload);
+  }}
+  const N = 2000;
+  const bench = (fn, payload) => {{
+    const samples = [];
+    const totalStart = performance.now();
+    for (let i = 0; i < N; i++) {{
+      const a = performance.now();
+      const r = callT(fn, payload);
+      if (r.rc !== 1) throw new Error(`${{fn}} rc=${{r.rc}}`);
+      samples.push((performance.now() - a) * 1000);
+    }}
+    const totalUs = (performance.now() - totalStart) * 1000;
+    samples.sort((a, b) => a - b);
+    return {{
+      meanUs: Number((totalUs / N).toFixed(2)),
+      p50Us: Number(samples[Math.floor(N * 0.5)].toFixed(2)),
+      p95Us: Number(samples[Math.floor(N * 0.95)].toFixed(2)),
+    }};
+  }};
+  const lowerBench = bench('broker_lower_transport_request', mode0);
+  const budgetBench = bench('broker_check_request_budget', budgetPayload);
+  const respHdrBench = bench('broker_measure_response_headers', respHdrPayload);
+  const peakPages = bex.memory.buffer.byteLength / 65536;
+
+  // Baseline JS-side URL + header canonicalization microbenchmark in same Chromium V8 session.
+  const jsBaselineStart = performance.now();
+  for (let i = 0; i < N; i++) {{
+    const u = new URL('https://api.example.test/v1/items/42?q=hello', 'https://app.example.test');
+    const segs = u.pathname.slice(1).split('/');
+    const hBytes = enc.encode('accept').byteLength + enc.encode('application/json').byteLength + enc.encode('x-trace').byteLength + enc.encode('abc123').byteLength;
+    const total = enc.encode(u.href).byteLength + hBytes;
+    if (!segs.length || total > 4096) throw new Error('unexpected');
+  }}
+  const jsBaselineMeanUs = Number((((performance.now() - jsBaselineStart) * 1000) / N).toFixed(2));
+
+  const adapterBytes = Object.fromEntries(ADAPTERS.map((a) => [a.key, a.bytes]));
+  return {{
+    statsBeforeLazy: statsBefore.lazyAdaptersLoaded,
+    statsAfterLazy: statsAfter.lazyAdaptersLoaded,
+    mountedOk,
+    tileLazyMs: Number(tileLazyMs.toFixed(2)),
+    tamperRejected,
+    tamperDigestRejections: statsTamper.digestRejections,
+    tamperLoaded: statsTamper.lazyAdaptersLoaded,
+    sharedRejectedCode,
+    adapterBytes,
+    adapterGzipBytes,
+    adapterLoadMs,
+    brokerWasmBytes: brokerBytes.byteLength,
+    brokerInitPages: initPages,
+    brokerPeakPages: peakPages,
+    lowerBench,
+    budgetBench,
+    respHdrBench,
+    jsBaselineMeanUs,
+  }};
+}};
+</script>
+</body></html>"#
+    );
+
+    routes.insert(
+        "/harness.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            harness.as_bytes().to_vec(),
+        ),
+    );
+
+    let server = StaticServer::start(routes);
+    let mut browser = server.open_fixture("harness.html");
+    let res = browser
+        .cdp
+        .eval_promise("window.__runP6b()")
+        .expect("eval Pre-Stage 6B CDP test");
+    println!(
+        "Pre-Stage 6B CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    assert_eq!(
+        res["statsBeforeLazy"],
+        json!(0),
+        "must load 0 lazy adapters before OP_SYNC_HOST mounts"
+    );
+    assert_eq!(res["mountedOk"], json!(true));
+    assert_eq!(res["statsAfterLazy"], json!(1));
+    assert_eq!(
+        res["tamperRejected"],
+        json!(true),
+        "tampered adapter must fail closed with ADAPTER_DIGEST_MISMATCH"
+    );
+    assert_eq!(res["tamperLoaded"], json!(0));
+    assert_eq!(
+        res["sharedRejectedCode"],
+        json!("ACTOR_ISOLATION_MISMATCH"),
+        "default per-actor dom-shell.mjs must reject shared isolation fail-closed"
+    );
+    assert!(res["lowerBench"]["meanUs"].as_f64().unwrap() < 200.0);
+    assert!(res["budgetBench"]["meanUs"].as_f64().unwrap() < 100.0);
+    assert!(res["respHdrBench"]["meanUs"].as_f64().unwrap() < 150.0);
+}
+
+/// Pre-Stage 6B real headless Chromium CDP test under production strict CSP
+/// (`script-src 'self' 'wasm-unsafe-eval'`, zero inline scripts, zero `blob:`/`data:`):
+/// 1. TOCTOU / tampered lazy adapter negative control: browser SRI rejects tampered
+///    `window.__TOCTOU_TAMPERED_RAN = true` bytes before any JS executes!
+/// 2. Initial-mount failure propagation: an app whose initial frame mounts a failing
+///    lazy adapter rejects `mount()` instead of resolving with a permanently blank view.
+/// 3. Transient HTTP 503 failure + deterministic recovery on subsequent `update(scene)`:
+///    attempt 1 fails with `ADAPTER_LOAD_FAILED: HTTP 503` (0 false `digestRejections`),
+///    sets `data-wodget-adapter-state="error"`, and the next `update(scene)` retries
+///    cleanly, passes SRI on the 200 OK response, and mounts the live canvas!
+/// 4. Verifies `broker_transport_abi_version() === 1` and exact 15-byte
+///    `broker_measure_response_headers` decoding for BOTH `errCode === 1` (header count
+///    exceeded with `hasRemaining === false`) AND `errCode === 2` (header bytes exceeded).
+#[test]
+#[ignore = "requires real headless Chromium and release actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn cdp_pre_stage6b_sri_toctou_retry_and_header_budget_decoding() {
+    let runtime_dir = stage_runtime_dir();
+
+    let make_tile_bundle = |show_initially: bool| {
+        let init_flag = if show_initially { "true" } else { "false" };
+        let src = format!(
+            r##"
+app "P6bSriRetry" {{
+  layout stack;
+  record TileMapMarker {{
+    id: text; label: text; lat: number; lon: number;
+    color: text; radius: number; dimmed: bool; tier: text;
+  }}
+  record TileMapArc {{
+    id: text; from_lat: number; from_lon: number;
+    to_lat: number; to_lon: number; color: text; dashed: bool;
+  }}
+  record TileMapScene {{
+    center_lat: number; center_lon: number; zoom: number;
+    markers: list<TileMapMarker>; arcs: list<TileMapArc>;
+    selected_id: text; show_labels: bool; command: text; command_seq: number;
+  }}
+  record TileMapEvent {{
+    kind: text; marker_id: text; center_lat: number; center_lon: number; zoom: number;
+  }}
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  actor main {{
+    uses world_map;
+    state show_map: bool = {init_flag};
+    state seq: number = 0;
+    state selected: text = "";
+    action toggle() {{ set show_map = !show_map; }}
+    action bump() {{ set seq = seq + 1; }}
+    action on_map(ev: TileMapEvent) {{ set selected = ev.marker_id; }}
+    view {{
+      <div>
+        <button class="toggle-map" on:click={{toggle()}}>Toggle</button>
+        <button class="bump-scene" on:click={{bump()}}>Bump</button>
+        {{#if show_map}}
+          <host class="map-host" capability="world_map" value={{TileMapScene {{
+            center_lat: 29.76,
+            center_lon: -95.36,
+            zoom: 5 + seq,
+            markers: [TileMapMarker {{ id: "m1", label: "HQ", lat: 29.76, lon: -95.36, color: "#0ea5e9", radius: 6, dimmed: false, tier: "primary" }}],
+            arcs: [],
+            selected_id: selected,
+            show_labels: true,
+            command: "",
+            command_seq: seq
+          }}}} on:event={{on_map(event)}}></host>
+        {{/if}}
+      </div>
+    }}
+  }}
+}}
+"##
+        );
+        let pol = wodget::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text", "label": "text", "lat": "number", "lon": "number",
+      "color": "text", "radius": "number", "dimmed": "bool", "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text", "from_lat": "number", "from_lon": "number",
+      "to_lat": "number", "to_lon": "number", "color": "text", "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number", "center_lon": "number", "zoom": "number",
+      "markers": { "list": { "record": "TileMapMarker" } },
+      "arcs": { "list": { "record": "TileMapArc" } },
+      "selected_id": "text", "show_labels": "bool", "command": "text", "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text", "marker_id": "text",
+      "center_lat": "number", "center_lon": "number", "zoom": "number"
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "'self'",
+        "tile_path_template": "/tiles/{z}/{x}/{y}.png",
+        "min_zoom": 1,
+        "max_zoom": 16,
+        "attribution": "Synthetic Tiles"
+      }
+    }
+  },
+  "operations": {
+    "world_map": {
+      "kind": "view",
+      "input": { "record": "TileMapScene" },
+      "output": { "record": "TileMapEvent" },
+      "binding": "world_map"
+    }
+  },
+  "actors": { "main": { "reads": [], "uses": ["world_map"] } }
+}"#,
+        )
+        .expect("parse policy");
+        let prog = wodget::parser::parse(&src).expect("parse src");
+        let checked =
+            wodget::check::check_profile(&prog, &pol, wodget::web::profile::Profile::Uix1)
+                .expect("check src");
+        wodget::wasm::emit_bundle(
+            &checked,
+            Some(&pol),
+            &wodget::wasm::WasmEmitOptions {
+                runtime_dir: Some(runtime_dir.to_path_buf()),
+                ..wodget::wasm::WasmEmitOptions::default()
+            },
+        )
+        .expect("emit bundle")
+    };
+
+    let deferred_bundle = make_tile_bundle(false);
+    let eager_bundle = make_tile_bundle(true);
+    #[cfg(feature = "candidate-host")]
+    let (deferred_bundle, eager_bundle) = (
+        host::adapter_fixture(deferred_bundle),
+        host::adapter_fixture(eager_bundle),
+    );
+    let valid_tile_js = deferred_bundle
+        .extra_text_files
+        .get("adapters/tile-map.mjs")
+        .expect("adapters/tile-map.mjs")
+        .as_bytes()
+        .to_vec();
+    let tampered_tile_js =
+        b"globalThis.__TOCTOU_TAMPERED_RAN = true;\nexport function mountAdapter() { return { update() {}, dispose() {} }; }\nconst __wReg = globalThis[Symbol.for('wodget.lazyAdapterRegister.v1')]; if (typeof __wReg === 'function') __wReg('tile_map', { mountAdapter });\n".to_vec();
+
+    let mut static_routes = BTreeMap::new();
+    add_bundle_routes(&mut static_routes, &deferred_bundle);
+    // Add eager bundle manifest & actor slice under /eager/
+    static_routes.insert(
+        "/eager/manifest.json".to_owned(),
+        (
+            "application/json; charset=utf-8".to_owned(),
+            eager_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    for (name, bytes) in &eager_bundle.binary_files {
+        static_routes.insert(
+            format!("/eager/{name}"),
+            (
+                if name.ends_with(".wasm") {
+                    "application/wasm"
+                } else {
+                    "application/octet-stream"
+                }
+                .to_owned(),
+                bytes.clone(),
+            ),
+        );
+    }
+
+    let strict_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+    let strict_html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{strict_csp}">
+<title>Pre-Stage 6B Strict CSP SRI & Retry</title>
+</head>
+<body>
+<div id="app-toctou"></div>
+<div id="app-eager"></div>
+<div id="app-flaky"></div>
+<script type="module" src="/p6b-strict-harness.mjs"></script>
+</body>
+</html>"#
+    );
+    let harness_mjs = r#"import { mount } from '/dom-shell.mjs';
+
+window.__runP6bStrict = async function() {
+  const baseManifest = await (await fetch('/manifest.json')).json();
+
+  // 1. TOCTOU / tampered bytes under strict CSP: SRI blocks tampered module BEFORE execution!
+  const toctouManifest = JSON.parse(JSON.stringify(baseManifest));
+  toctouManifest.runtime.adapters.tile_map.module = './toctou/adapters/tile-map.mjs';
+  toctouManifest.artifacts['toctou/adapters/tile-map.mjs'] = toctouManifest.artifacts['adapters/tile-map.mjs'];
+  const elToctou = document.getElementById('app-toctou');
+  const hToctou = await mount(elToctou, { manifest: toctouManifest, assetBase: '/' });
+  elToctou.querySelector('.toggle-map').click();
+  let toctouState = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elToctou.querySelector('.map-host');
+    const st = hToctou.getStats();
+    if (st.adapterLoadFailures >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'error') {
+      toctouState = {
+        tamperedExecuted: globalThis.__TOCTOU_TAMPERED_RAN === true,
+        digestRejections: st.digestRejections,
+        adapterLoadFailures: st.adapterLoadFailures,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || '',
+        hasDigestErr: st.lastErrors.some((e) => String(e.message).includes('ADAPTER_DIGEST_MISMATCH')),
+      };
+      break;
+    }
+  }
+  hToctou.unmount();
+
+  // 2. Initial-mount permanent failure propagation: mount() itself MUST reject!
+  const eagerBase = await (await fetch('/eager/manifest.json')).json();
+  const eagerTamper = JSON.parse(JSON.stringify(eagerBase));
+  eagerTamper.runtime.adapters.tile_map.module = './toctou/adapters/tile-map.mjs';
+  eagerTamper.artifacts['toctou/adapters/tile-map.mjs'] = eagerTamper.artifacts['adapters/tile-map.mjs'];
+  const elEager = document.getElementById('app-eager');
+  let eagerMountErr = null;
+  try {
+    await mount(elEager, { manifest: eagerTamper, assetBase: '/eager/' });
+  } catch (err) {
+    eagerMountErr = String(err && err.message || err);
+  }
+
+  // 3. Transient HTTP 503 failure -> deterministic retry recovery on subsequent update(scene)!
+  const flakyManifest = JSON.parse(JSON.stringify(baseManifest));
+  flakyManifest.runtime.adapters.tile_map.module = './flaky/adapters/tile-map.mjs';
+  flakyManifest.artifacts['flaky/adapters/tile-map.mjs'] = flakyManifest.artifacts['adapters/tile-map.mjs'];
+  const elFlaky = document.getElementById('app-flaky');
+  const hFlaky = await mount(elFlaky, { manifest: flakyManifest, assetBase: '/' });
+  elFlaky.querySelector('.toggle-map').click();
+  let afterTransientErr = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elFlaky.querySelector('.map-host');
+    const st = hFlaky.getStats();
+    if (st.adapterLoadFailures >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'error') {
+      afterTransientErr = {
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || '',
+        adapterLoadFailures: st.adapterLoadFailures,
+        digestRejections: st.digestRejections,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        canvasCount: hostEl.querySelectorAll('canvas').length,
+      };
+      break;
+    }
+  }
+  // Trigger update(scene) -> retries with #wodget-retry=1 -> server returns 200 OK -> SRI passes -> canvas mounts!
+  elFlaky.querySelector('.bump-scene').click();
+  let afterRetryRecovery = null;
+  for (let i = 0; i < 80; i++) {
+    await new Promise((r) => setTimeout(r, 15));
+    const hostEl = elFlaky.querySelector('.map-host');
+    const st = hFlaky.getStats();
+    if (st.lazyAdaptersLoaded >= 1 && hostEl && hostEl.dataset.wodgetAdapterState === 'ready' && hostEl.querySelectorAll('canvas').length > 0) {
+      afterRetryRecovery = {
+        domState: hostEl.dataset.wodgetAdapterState,
+        domError: hostEl.dataset.wodgetAdapterError || null,
+        lazyAdaptersLoaded: st.lazyAdaptersLoaded,
+        digestRejections: st.digestRejections,
+        canvasCount: hostEl.querySelectorAll('canvas').length,
+      };
+      break;
+    }
+  }
+  hFlaky.unmount();
+
+  // 4. Broker transport ABI v1 & 15-byte response-header budget error decoding (count vs bytes)!
+  const brokerBytes = new Uint8Array(await (await fetch('/fetch_broker_wasm.wasm')).arrayBuffer());
+  const brokerMod = await WebAssembly.compile(brokerBytes);
+  const brokerInst = await WebAssembly.instantiate(brokerMod, {
+    wasi_snapshot_preview1: {
+      environ_get: () => 0, environ_sizes_get: () => 0,
+      fd_write: () => 0, fd_close: () => 0, fd_seek: () => 0, proc_exit: () => {},
+    },
+  });
+  const bex = brokerInst.exports;
+  const transportAbi = bex.broker_transport_abi_version() >>> 0;
+  const enc = new TextEncoder();
+  class BW {
+    constructor(cap = 256) { this.b = new Uint8Array(cap); this.n = 0; }
+    g(x) { if (this.n + x <= this.b.length) return; let c = this.b.length; while (c < this.n + x) c *= 2; const nb = new Uint8Array(c); nb.set(this.b.subarray(0, this.n)); this.b = nb; }
+    u8(v) { this.g(1); this.b[this.n++] = v & 255; }
+    u32(v) { this.g(4); new DataView(this.b.buffer).setUint32(this.n, v >>> 0, true); this.n += 4; }
+    str(s) { const a = enc.encode(String(s)); this.u32(a.length); this.g(a.length); this.b.set(a, this.n); this.n += a.length; }
+    out() { return this.b.subarray(0, this.n); }
+  }
+  const measureHdrs = (hasByteLimit, maxBytes, maxHeaders, pairs) => {
+    const w = new BW(256);
+    w.u8(0); w.u8(hasByteLimit ? 1 : 0); w.u32(maxBytes >>> 0); w.u32(maxHeaders >>> 0); w.u32(pairs.length);
+    for (const [k, v] of pairs) { w.str(k); w.str(v); }
+    const payload = w.out();
+    const ptr = bex.broker_transport_input_ptr(payload.length) >>> 0;
+    new Uint8Array(bex.memory.buffer, ptr, payload.length).set(payload);
+    const rc = bex.broker_measure_response_headers(payload.length >>> 0);
+    const op = bex.broker_output_ptr() >>> 0;
+    const ol = bex.broker_output_len() >>> 0;
+    const out = new Uint8Array(ol);
+    out.set(new Uint8Array(bex.memory.buffer, op, ol));
+    const dv = new DataView(out.buffer);
+    const ok = out[0] === 1;
+    const headerCount = dv.getUint32(1, true);
+    const headerBytes = dv.getUint32(5, true);
+    const hasRemaining = out[9] === 1;
+    const rawRemaining = dv.getUint32(10, true);
+    const errCode = out[14];
+    return { rc, ol, ok, headerCount, headerBytes, hasRemaining, rawRemaining, errCode };
+  };
+  const hdrCountExceeded = measureHdrs(false, 0, 2, [['x-a', '1'], ['x-b', '2'], ['x-c', '3']]);
+  const hdrBytesExceeded = measureHdrs(true, 8, 16, [['x-big', '1234567890']]);
+
+  return {
+    toctouState,
+    eagerMountErr,
+    afterTransientErr,
+    afterRetryRecovery,
+    transportAbi,
+    hdrCountExceeded,
+    hdrBytesExceeded,
+  };
+};
+"#;
+    static_routes.insert(
+        "/strict.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            strict_html.as_bytes().to_vec(),
+        ),
+    );
+    static_routes.insert(
+        "/p6b-strict-harness.mjs".to_owned(),
+        (
+            "application/javascript; charset=utf-8".to_owned(),
+            harness_mjs.as_bytes().to_vec(),
+        ),
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind strict p6b server");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let flaky_hits_bg = flaky_hits.clone();
+    let toctou_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let toctou_hits_bg = toctou_hits.clone();
+    let routes_arc = Arc::new(static_routes);
+    let valid_arc = Arc::new(valid_tile_js);
+    let tampered_arc = Arc::new(tampered_tile_js);
+    let csp_owned = strict_csp.to_owned();
+
+    let srv_handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let routes_c = routes_arc.clone();
+                    let valid_c = valid_arc.clone();
+                    let tampered_c = tampered_arc.clone();
+                    let flaky_c = flaky_hits_bg.clone();
+                    let toctou_c = toctou_hits_bg.clone();
+                    let csp_c = csp_owned.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/");
+                        if path == "/toctou/adapters/tile-map.mjs"
+                            || path == "/eager/toctou/adapters/tile-map.mjs"
+                        {
+                            toctou_c.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                tampered_c.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&tampered_c);
+                            let _ = stream.flush();
+                            return;
+                        }
+                        if path == "/flaky/adapters/tile-map.mjs" {
+                            let hit = flaky_c.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nunavailable",
+                                );
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                    valid_c.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&valid_c);
+                            }
+                            let _ = stream.flush();
+                            return;
+                        }
+                        if let Some((ct, body)) = routes_c.get(path) {
+                            let extra_csp = if path.ends_with(".html") {
+                                format!("Content-Security-Policy: {csp_c}\r\n")
+                            } else {
+                                String::new()
+                            };
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra_csp}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        let _ = stream.flush();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let mut browser = BrowserSession::launch();
+    browser.navigate(&format!("{base_url}/strict.html"));
+    let res = browser
+        .cdp
+        .eval_promise("window.__runP6bStrict()")
+        .expect("eval strict CSP Pre-Stage 6B test");
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    println!(
+        "Pre-Stage 6B Strict CSP SRI/Retry/HeaderBudget CDP result:\n{}",
+        serde_json::to_string_pretty(&res).unwrap()
+    );
+
+    // 1. TOCTOU negative control under strict CSP
+    assert_eq!(
+        res["toctouState"]["tamperedExecuted"],
+        json!(false),
+        "tampered adapter script MUST NOT execute under SRI: {res}"
+    );
+    assert_eq!(res["toctouState"]["hasDigestErr"], json!(true), "{res}");
+    assert_eq!(res["toctouState"]["domState"], json!("error"), "{res}");
+    assert!(res["toctouState"]["digestRejections"].as_u64().unwrap() >= 1);
+    assert_eq!(res["toctouState"]["lazyAdaptersLoaded"], json!(0));
+    assert!(toctou_hits.load(Ordering::SeqCst) >= 2);
+
+    // 2. Initial mount failure propagation (must reject mount() instead of resolving blank)
+    let eager_err = res["eagerMountErr"]
+        .as_str()
+        .expect("eager mount must reject");
+    assert!(
+        eager_err.contains("ADAPTER_DIGEST_MISMATCH"),
+        "expected ADAPTER_DIGEST_MISMATCH from failing initial mount, got: {eager_err}"
+    );
+
+    // 3. Transient HTTP 503 -> error state -> deterministic retry recovery on update(scene)
+    assert_eq!(
+        res["afterTransientErr"]["domState"],
+        json!("error"),
+        "{res}"
+    );
+    assert!(
+        res["afterTransientErr"]["domError"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ADAPTER_LOAD_FAILED: HTTP 503"),
+        "expected HTTP 503 ADAPTER_LOAD_FAILED on transient failure: {res}"
+    );
+    assert_eq!(res["afterTransientErr"]["digestRejections"], json!(0));
+    assert_eq!(res["afterTransientErr"]["lazyAdaptersLoaded"], json!(0));
+    assert_eq!(
+        res["afterRetryRecovery"]["domState"],
+        json!("ready"),
+        "{res}"
+    );
+    assert_eq!(res["afterRetryRecovery"]["lazyAdaptersLoaded"], json!(1));
+    assert_eq!(res["afterRetryRecovery"]["digestRejections"], json!(0));
+    assert_eq!(res["afterRetryRecovery"]["canvasCount"], json!(1));
+    assert_eq!(flaky_hits.load(Ordering::SeqCst), 2);
+
+    // 4. Broker transport ABI v1 & 15-byte response-header budget error decoding
+    assert_eq!(res["transportAbi"], json!(1));
+    assert_eq!(res["hdrCountExceeded"]["ol"], json!(15));
+    assert_eq!(res["hdrCountExceeded"]["ok"], json!(false));
+    assert_eq!(res["hdrCountExceeded"]["hasRemaining"], json!(false));
+    assert_eq!(res["hdrCountExceeded"]["errCode"], json!(1));
+    assert_eq!(res["hdrBytesExceeded"]["ol"], json!(15));
+    assert_eq!(res["hdrBytesExceeded"]["ok"], json!(false));
+    assert_eq!(res["hdrBytesExceeded"]["errCode"], json!(2));
 }

@@ -301,8 +301,12 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
     // in BOTH per-actor and legacy shared-VM hydration paths.
     let expected_order = "flushPendingDeferredDomOps();\n    flushPendingListeners();\n    flushDeferredHostViews();\n    flushDeferredImgNotifies();\n    flushPendingDomActivations();";
     let expected_legacy_order = "flushPendingDeferredDomOps();\n      flushPendingListeners();\n      flushDeferredHostViews();\n      flushDeferredImgNotifies();\n      flushPendingDomActivations();";
+    let shared = dom_shell::emit_for_unminified(dom_shell::DomShellFeatures {
+        has_per_actor_isolation: false,
+        ..dom_shell::DomShellFeatures::all()
+    });
     assert!(
-        shell.contains(expected_order) && shell.contains(expected_legacy_order),
+        shell.contains(expected_order) && shared.contains(expected_legacy_order),
         "dom_shell must commit deferred structural DOM ops before listeners, aux bindings, host views, and native activations in both per-actor and legacy paths"
     );
     assert!(

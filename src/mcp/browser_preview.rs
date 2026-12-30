@@ -484,6 +484,7 @@ pub fn compile_preview_bundle(req: &PreviewRequest) -> Result<PreviewBundle, Pre
         };
         let opts = crate::backends::wasm::WasmEmitOptions {
             runtime_dir: Some(runtime_dir),
+            staged_isolation: true,
             ..crate::backends::wasm::WasmEmitOptions::default()
         };
         let bundle = crate::backends::wasm::emit_with_options(&checked, Some(&policy), &opts)

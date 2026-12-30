@@ -1,0 +1,1 @@
+    actorTelemetryByIdx.clear();

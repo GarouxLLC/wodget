@@ -1376,6 +1376,29 @@ pub fn validate_attr(
     Ok(())
 }
 
+pub mod external;
+pub mod host;
+pub mod layout;
+
+/// Ordered native DOM payloads following the DomEvent tag and listener ID.
+/// Both writers expand this list. Keep the actor decoder independent so
+/// a round trip also checks the order and field types against the reader.
+#[macro_export]
+macro_rules! dom_event_payloads {
+    ($emit:ident) => {
+        $emit! {
+            0 None { mods: u8 }
+            1 Input { value: str, checked: bool, number: optional_f64 }
+            2 Key { key: str, code: str, mods: u8, repeat: bool, composing: bool,
+                    value: str, time_stamp: f64 }
+            3 Pointer { mods: u8, x: f64, y: f64, button: i32, buttons: u32, pointer_id: i32 }
+            4 Toggle { open: bool }
+            5 Cancel { reason: str }
+            6 Json { json: str }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

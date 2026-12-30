@@ -32,23 +32,23 @@ pub use bundle::{
     recover_managed_bundle, resolve_generation_archive_path, resolve_generation_dir,
     unpin_generation, verify_generation_archive_integrity,
 };
-pub use dom_shell::DomShellFeatures;
+pub use dom_shell::{DomShellFeatures, EmittedAdapterModule};
 pub use ir_encode::{
     WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, encode_actor_slice, encode_actor_slice_default,
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
     ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR, ACTOR_CAP_SSR_HTML,
-    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
-    CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION, DerivedBroker,
-    FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
+    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
+    CapabilityBindingEntry, CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION,
+    DerivedBroker, FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
     NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
     RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
     RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
     RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
-    WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping,
-    WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities, derive_broker,
-    derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
+    TRANSPORT_ABI_VERSION, WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant,
+    WireParamMapping, WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities,
+    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{

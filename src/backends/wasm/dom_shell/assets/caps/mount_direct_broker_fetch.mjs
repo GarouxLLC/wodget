@@ -1,0 +1,10 @@
+  function neutralMismatchReason(totalMatches,status,compPresent,completionKind) {
+    return totalMatches === 0
+        ? `neutral response (HTTP ${status}) matched 0 approved evaluator rules`
+        : (totalMatches > 1
+          ? `neutral response (HTTP ${status}) matched ${totalMatches} ambiguous evaluator rules`
+          : (compPresent
+            ? `capability completion (${completionKind}) violates approved neutral evaluator rule`
+            : 'neutral failed completion cannot carry applied verdict'));
+  }
+

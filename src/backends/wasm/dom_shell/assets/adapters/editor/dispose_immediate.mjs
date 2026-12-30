@@ -1,0 +1,2 @@
+      events.abort();
+      clearHistory();
