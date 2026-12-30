@@ -785,6 +785,21 @@ fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
     paired_bundle(counter_bundle())
 }
 
+#[test]
+#[ignore = "requires real Chromium and both pinned broker profiles"]
+fn cdp_staged_publication_counters() {
+    for minify in [false, true] {
+        let (_server, mut browser, _) = paired_shells(counter_source(minify), minify);
+        let pair = browser
+            .cdp
+            .eval_promise(include_str!("publication.mjs"))
+            .unwrap();
+        assert_eq!(pair[0]["hooks"].as_array().unwrap().len(), 6);
+        assert_eq!(pair[0]["snapshots"].as_array().unwrap().len(), 6);
+        assert_eq!(pair[0], pair[1], "minify={minify}");
+    }
+}
+
 #[path = "applications.rs"]
 mod applications;
 

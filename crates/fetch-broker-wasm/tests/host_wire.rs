@@ -113,8 +113,8 @@ fn commit_frame(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) {
 }
 fn commit_intents(b: &mut Broker, owner: &[u8], turn: u64, intents: &[Vec<u8>]) -> u64 {
     commit_frame(b, owner, turn, intents);
-    assert_eq!(&b.output()[56..], &[0; 4]);
-    u64::from_le_bytes(b.output()[48..56].try_into().unwrap())
+    assert_eq!(&b.output()[97..], &[0; 4]);
+    u64::from_le_bytes(b.output()[89..97].try_into().unwrap())
 }
 
 fn write(tx: u32, value: &str) -> Vec<u8> {
@@ -430,6 +430,73 @@ fn range_keeps_the_validated_attribute_name_and_host_listener() {
 }
 
 #[test]
+fn published_counters_are_actor_local_and_reset_without_losing_the_sibling() {
+    let (mut b, owner) = relay_session();
+    let sibling = b.output()[16..36].to_vec();
+    let mut publish =
+        |binding: &[u8], turn: u64, counters: [u32; 7], expected: [u32; 3], totals: [u64; 4]| {
+            let mut frame = b"MRFW".to_vec();
+            frame.extend([0; 8]);
+            frame.extend(counters.into_iter().flat_map(u32::to_le_bytes));
+            let mut input = binding.to_vec();
+            input.extend(turn.to_le_bytes());
+            input.extend([0; 2]);
+            input.extend(counted(&frame));
+            assert_eq!(b.host_step_bytes(&envelope(2, &input)), 1);
+            assert_eq!(b.output()[6], 102);
+            let mut ack = b.output()[12..48].to_vec();
+            ack.extend([0; 5]);
+            let valid = envelope(3, &ack);
+            ack[28] ^= 1;
+            assert_eq!(b.host_step_bytes(&envelope(3, &ack)), 1);
+            assert_eq!(b.output(), envelope(106, &[]));
+            assert_eq!(b.host_step_bytes(&valid), 1);
+            let mut work = vec![0; 4];
+            work.extend(counters.into_iter().flat_map(u32::to_le_bytes));
+            work.extend([0; 4]);
+            work.extend(expected[0].to_le_bytes());
+            work.extend(expected[1].to_le_bytes());
+            work.push(expected[2] as u8);
+            work.extend(totals.into_iter().flat_map(u64::to_le_bytes));
+            work.extend([0; 12]);
+            assert_eq!(b.output(), envelope(104, &work));
+            assert_eq!(b.host_step_bytes(&valid), 1);
+            assert_eq!(b.output(), envelope(106, &[]));
+        };
+    let max = u64::from(u32::MAX);
+    publish(
+        &owner,
+        1,
+        [3, 1, 2, 3, u32::MAX, 9, 7],
+        [9, 7, 2],
+        [3, max, 9, 7],
+    );
+    publish(
+        &sibling,
+        1,
+        [8, 9, 8, 7, 5, 2, 6],
+        [2, 6, 2],
+        [11, max + 5, 11, 13],
+    );
+    publish(
+        &owner,
+        2,
+        [2, 4, 5, 6, 1, 10, 7],
+        [1, 0, 2],
+        [10, 6, 12, 13],
+    );
+    publish(
+        &owner,
+        3,
+        [2, 3, 4, 5, 2, 10, 7],
+        [0, 0, 0],
+        [10, 7, 12, 13],
+    );
+    publish(&owner, 4, [0, 0, 0, 0, 0, 3, 1], [3, 1, 2], [8, 5, 5, 7]);
+    publish(&sibling, 2, [0; 7], [0, 0, 0], [0, 0, 3, 1]);
+}
+
+#[test]
 fn live_csr_empty_frame_and_rejected_rebind() {
     let mut request = bind();
     request[20] = 2;
@@ -446,7 +513,7 @@ fn live_csr_empty_frame_and_rejected_rebind() {
     let mut finish = broker.output()[12..48].to_vec();
     finish.extend([0; 5]);
     assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
-    assert_eq!(broker.output(), envelope(104, &[0; 40]));
+    assert_eq!(broker.output(), envelope(104, &[0; 81]));
     assert_eq!(broker.host_step_bytes(&envelope(2, &body)), 1);
     assert_eq!(broker.output(), envelope(106, &[]));
 }
@@ -468,8 +535,9 @@ fn live_timers_use_opaque_handles_and_claim_exactly_once() {
     finish.extend([1, 0, 0, 0, 0]);
     assert_eq!(broker.host_step_bytes(&fire), ERR_PROTOCOL);
     assert_eq!(broker.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(broker.output()[56], 3, "patch commits and reconciles");
     assert_eq!(
-        &broker.output()[48..],
+        &broker.output()[89..],
         &[1, 0, 0, 0, 3, 0, 8, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0]
     );
     assert_eq!(broker.host_step_bytes(&counts), 1);
@@ -611,7 +679,7 @@ fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirm
         assert!(b.hydration_mark_actor_bound(0) < 0);
         assert_eq!(b.host_step_bytes(&envelope(3, &ack)), 1);
         assert_eq!(b.dom_state().unwrap().node_count(), 1);
-        assert_eq!(&b.output()[48..], &[0; 4]);
+        assert_eq!(&b.output()[89..], &[0; 4]);
         assert_eq!(b.hydration_mark_actor_bound(0), 1);
         assert_eq!(b.host_step_bytes(&held), 1);
         assert_eq!(b.output(), envelope(106, &[]));
@@ -904,7 +972,7 @@ fn session_with_table(driver: u8, kind: u8, table: &[u8]) -> Broker {
     effect.extend(counted(b"save"));
     effect.extend(counted(b"{}"));
     commit_frame(&mut b, &owner, 1, &[effect]);
-    assert_eq!(&b.output()[56..66], &[1, 0, 0, 0, 4, 0, 24, 0, 0, 0]);
+    assert_eq!(&b.output()[97..107], &[1, 0, 0, 0, 4, 0, 24, 0, 0, 0]);
     b
 }
 

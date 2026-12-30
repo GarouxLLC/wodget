@@ -70,6 +70,76 @@ Arrows between WASM instances denote host-mediated byte transfer. Each actor has
 
 Use a small coordinator that dispatches to these modules. Keep per-domain transitions independently callable with plain Rust inputs. The existing `Broker` already holds session, relay, host-op, DOM and gate state. Reuse it and its admission functions. Avoid a second copy of their grant or lifecycle rules. The current global broker uses `try_lock` inside the WASM instance. Return to the host before any browser call or callback. Never wait for an external operation while holding that lock.
 
+### 3.1 Which decisions belong in Rust
+
+The criterion is authority over observable Wodget behavior. When a choice
+can be made from the admitted program, previous state and bounded observations,
+make it in the compiler, actor or broker. Write down the rule independently
+of the implementation. Given the same observations, two conforming hosts
+must agree on the actor state, permitted commands, recipients, order and
+terminal outcomes. A host observation can be false. The broker must still
+check everything decidable from its own state.
+
+The [language guide](developers/language.md) describes the author model.
+These are the host-facing rules used for this stage. They narrow that model
+to actor turns, observable work and failure. They leave browser scheduling,
+pixels, accessibility APIs and remote server behavior outside the model.
+They do not constitute a complete language specification.
+
+| Language observable | Required behavior for a fixed input trace | Rust owner and future verification scope |
+| --- | --- | --- |
+| Action on actor state | A turn uses the bound generation and the current event. A retired listener cannot drive a replacement actor. Actor transaction success and DOM publication are separate events. | Actor action semantics and event admission, Stages 6 and 7A |
+| Render | Applying the ordered accepted patches to the prior abstract tree must yield the reconciled view, preserving identity, ordering, slot ownership and opaque boundaries. Reject the entire invalid frame before exposing any writes. | Actor reconciliation and broker projection, 7C |
+| Publication | A matching full acknowledgement publishes exactly once. A partial failure retires the affected scope without releasing its work. A stale acknowledgement has no effect. Earlier browser writes may remain visible. | Broker frame session, 7C |
+| Effects | For each invocation, require its grant and a current attempt. One Issue permits one external dispatch. An uncertain mutation stays Unknown until reconciled. No automatic retry may duplicate it. | Effects, capability and transport coordinators, 7B |
+| Shared state | A transaction becomes one ordered admitted batch per eligible recipient. A malformed row cannot publish a prefix. Cancellation, exhaustion and stale generations must preserve the declared delivery rules. | Relay and resource coordinators, 7B and 7E |
+| Hydration | A held actor cannot release live effects or listeners. Require valid adoption, complete admitted replay and explicit confirmation. Rejection must follow the specified failure or recovery transition. | Hydration and replay, 7D |
+
+For each row retain an independent input, expected transition and failure
+trace. Test the executable Rust transition directly, then compare the
+same trace through WASM and the named JS executor. A future proof would
+have to connect the Wodget program to WIR, WIR to actor steps and each
+accepted step to the abstract host trace. Showing only that a decoder
+accepts its own encoder would leave those obligations open. All new work
+here remains C1 under the repository scope rules.
+
+### 3.2 What to keep in the auditable browser layer
+
+**Direct browser access.** The current WASM ABI cannot directly operate on
+DOM nodes, native events, JS promises or browser resource objects. A Rust
+binding would still require host imports for these operations.
+
+**Local timing and identity.** Keep the following operations next to their
+real objects. Each handler should expose the observation it captures, the
+bounded command or preauthorized flag it consumes, the browser call it makes
+and the result it reports. Document synchronous reentrancy and the release
+path for every retained handle.
+
+| JS responsibility | Rust decision that bounds it |
+| --- | --- |
+| Instantiate verified bytes, retain real instance identity, copy memory before reentry, enforce buffer bounds and check reply correspondence | Select the profile, version, required exports, features and permitted registrations |
+| Resolve actual nodes and anchors, check live containment at the write, apply DOM changes and report the first failure | Decide ownership, permitted operations, patch order, releases and recovery scope |
+| Read event fields, call preventDefault synchronously, track IME composition, native selection, focus and user activation | Set listener revision and synchronous flags, decide eligibility, ordering and stale-event handling |
+| Read scripts and live form edits before WASM is ready, retain a bounded journal and invoke the host confirmation callback | Validate records, match grants and turns, reconcile edits and authorize activation |
+| Drive fetch, streams, timers, aborts, history and pinned lazy modules, retain native handles and dispose them | Decide attempts, credits, deadlines, cancellation, retries, classification and terminal mapping release |
+| Report snapshots and call application hooks | Calculate publication, reconciliation, actor counter deltas and aggregate totals |
+
+Keep pre-WASM checks necessary for safe bootstrap, byte integrity, bounded
+capture and failure containment. Recheck semantic claims when the broker
+is available. Avoid introducing a WASM crossing per property read or DOM
+write. Keep codecs generated from typed layouts where practical and audit
+their emitted source. JS remains trusted for sampling, timely synchronous
+actions, faithful delivery and physical execution. The Rust model can
+constrain a command without establishing that the browser executed it.
+
+Remaining review areas include replay envelope checks, activation and early
+edit scheduling, JS capability error classification, registration consistency
+and nested input policy. Mark each as moved, mechanically enforced or retained
+with an explicit host dependency and a browser fixture before promotion.
+Removing lines, compressing syntax or extracting files alone cannot close
+a decision. Use the [audit guide](../src/backends/wasm/dom_shell/ASSETS.md)
+to locate the executed fragments.
+
 ## 4. Host interface and data movement
 
 ### 4.1 Integration points
@@ -182,6 +252,30 @@ The host should still check real containment, nested roots, opaque boundaries, o
 Check the failure index against the reported successful prefix. A failure may have partially mutated its own target. Clean staged resources as well as the acknowledged prefix. Reject stale turns before parsing their frame. For a rejected current turn after actor success, enter recovery or retire. Never leave the actor eligible to continue merely because preparation failed. On a valid finish, separate publication from the subsequent admission of each intent. A denied effect uses its own error path and cannot reverse the frame.
 
 Map all 18 existing patch variants to the command families above. Preserve the order of root and slot binding, element and text creation, text updates, attribute set/remove, typed property changes, listener replace/remove, insert, remove, dialog, popover, focus, host synchronization and hydration binds. Resolve special attribute handling for style, image source, native range, route links, drag bindings and recovery IDs explicitly. Preflight the full command envelope before executing it. Recheck live object relationships at the actual write. Preserve the existing distinction between detached staging nodes and connected roots.
+
+### Published counters
+
+Only a successful Finish advances frame metrics. Keep each actor's
+latest published VDOM, action, render and state commit counters.
+The public totals sum these four columns over actors. On a decreasing
+render or state commit counter, the corresponding hook delta is the
+new value. Otherwise it is the increase. A frame with a patch counts as
+a DOM commit. Any patch, effect, positive render delta or positive
+state commit delta counts as one reconciliation. A retired actor's last
+published counters remain in the historical snapshot. Disposal reports
+zero live nodes. Replacement during hydration precedes publication.
+
+Live Finish Work carries patch count, seven raw actor counters and
+effect count as u32, then render and state commit deltas as u32, a u8
+with bits 0 and 1 for DOM commit and reconciliation, and four u64 totals
+in the order above. Allowed flag values are 0, 2 and 3. Relay-enabled
+profiles append their cursor before the counted resource list. The
+fixture timer sink retains its original recording format. Require
+matching pinned artifacts for the live experimental wire format.
+The browser reads the whole reply before updating the public snapshot
+or invoking the hook. Live stats retain the identity of the seven-word
+telemetry array across frames. Disposal returns detached snapshots.
+The browser retains the most recent totals for disposal.
 
 ### A worked turn
 
@@ -346,7 +440,7 @@ Explicitly review the proposed acknowledgement, fault escalation and activation 
 
 ## 11. Evidence and completion criteria
 
-**Thin.** Report handwritten JS, generated glue, minified and compressed shell per mask, broker and actor bytes, adapters actually loaded, and total cold and warm transfer. Report the shared and isolated profiles separately. Report CSR minified size without a threshold. Track 15 KB compressed CSR, 65 KB SSR and 4,000 handwritten lines as provisional goals. The full application transfer and timing gates remain in force. Count all JS loaded or required to start each minimal mask. Count unique nonblank handwritten JS lines in the union of the two isolated minimal variants, including loader, journal and shared fragments once. List feature-only emitters and generator output separately. Include every lazy adapter actually used in workload totals. Publish an attribution report for the fixed loader, DOM, events and bridge after 6C.3. No size saving counts twice.
+**Thin.** Report handwritten JS, generated glue, minified and compressed shell per mask, broker and actor bytes, adapters actually loaded, and total cold and warm transfer. Report the shared and isolated profiles separately. Report CSR minified size without a threshold. The 4,000-line and 40,000-byte targets are retired. Report line counts for audit planning. Track 15 KB compressed CSR and 65 KB SSR as provisional goals. Review each retained browser decision under §3.2. The full application transfer and timing gates remain in force. Count all JS loaded or required to start each minimal mask. Count unique nonblank handwritten JS lines in the union of the two isolated minimal variants, including loader, journal and shared fragments once. List feature-only emitters and generator output separately. Include every lazy adapter actually used in workload totals. Publish an attribution report for the fixed loader, DOM, events and bridge after 6C.3. No size saving counts twice.
 
 **Legible.** A reviewer should be able to trace a click, cancellation, store batch and strict hydration release by following one typed transition and one named host executor at each step. Check zero handwritten WFRM readers in isolated JS, zero duplicate logical parent/child indexes, zero partial-function assembly, and one authoritative release path per resource. Flag functions above 150 lines for review. Count generated code and audit the generator. Reducing line counts by hiding state in generic dispatch helpers does little for reviewability.
 

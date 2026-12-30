@@ -1,5 +1,6 @@
   function clearRecoveryIndexes(slot){slot.observed=null;}
-  function resetRecoveryDom(idx){actorTelemetryByIdx.delete(idx);}
+  // HostSession.replace owns the generation reset before publication.
+  function resetRecoveryDom(){}
   function resetRecoverySequence(slot){slot.turn=1n;}
   function recordSnapshot(actor,item){
     if(!item || !isValidPosU32(item.relay_seq) || typeof item.store!=='string' || typeof item.field!=='string' ||

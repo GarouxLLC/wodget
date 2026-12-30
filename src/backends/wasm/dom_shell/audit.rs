@@ -50,6 +50,7 @@ fn staged_module_globals() {
         let source = emit_isolated_variant(DomShellFeatures::from_bitmask(mask), true);
         assert!(!source.contains("broker_admit_replay_entry"));
         assert!(!source.contains("broker_replay_input_ptr"));
+        assert!(!source.contains("actorTelemetryByIdx"));
         if mask & 0x800 != 0 {
             assert!(source.contains("hostStep.match("));
             assert!(!source.contains("brokerAdmitReplayEffect"));

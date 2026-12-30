@@ -45,11 +45,53 @@ pub struct Batch {
 pub struct Publication {
     pub count: u32,
     pub telemetry: [u32; 7],
+    pub metrics: FrameMetrics,
     pub effect_count: u32,
     // Only the broker's effect coordinator should consume these bytes.
     pub(crate) intents: Vec<u8>,
     pub(crate) commands: Vec<Command>,
     pub(crate) relays: Vec<crate::host_relay::Relay>,
+}
+
+/// Hook deltas belong to the current actor. Public totals combine the
+/// latest published VDOM, action, render and state commit counters.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameMetrics {
+    pub render_delta: u32,
+    pub commit_delta: u32,
+    pub dom_commit: bool,
+    pub reconcile: bool,
+    pub totals: [u64; 4],
+}
+
+impl FrameMetrics {
+    fn publish(previous: &mut [u32; 4], totals: &mut [u64; 4], frame: &PreparedFrame) -> Self {
+        let [nodes, _, _, _, actions, renders, commits] = frame.telemetry;
+        // A decreasing actor counter marks a reset. Count from zero again.
+        let render_delta = renders.checked_sub(previous[2]).unwrap_or(renders);
+        let commit_delta = commits.checked_sub(previous[3]).unwrap_or(commits);
+        let dom_commit = frame.patch_count != 0;
+        // Each actor contributes once. MAX_VEC_LEN * u32::MAX fits in
+        // u64 and is exactly representable by a JavaScript Number.
+        for ((total, old), next) in totals
+            .iter_mut()
+            .zip(previous)
+            .zip([nodes, actions, renders, commits])
+        {
+            *total = *total - u64::from(*old) + u64::from(next);
+            *old = next;
+        }
+        Self {
+            render_delta,
+            commit_delta,
+            dom_commit,
+            reconcile: dom_commit
+                || frame.effect_count != 0
+                || render_delta != 0
+                || commit_delta != 0,
+            totals: *totals,
+        }
+    }
 }
 
 struct Pending {
@@ -70,12 +112,14 @@ pub struct Ack {
 struct Actor {
     generation: u64,
     next_turn: u64,
+    published: [u32; 4],
 }
 
 pub struct HostSession {
     epoch: u64,
     serial: u64,
     actors: Vec<Actor>,
+    totals: [u64; 4],
     dom: DomBrokerState,
     pending: Option<Pending>,
     effects: Effects,
@@ -90,7 +134,8 @@ impl HostSession {
         let actors = vec![
             Actor {
                 generation: 1,
-                next_turn: 1
+                next_turn: 1,
+                published: [0; 4],
             };
             dom.actor_count()
         ];
@@ -98,6 +143,7 @@ impl HostSession {
             epoch,
             serial: 0,
             actors,
+            totals: [0; 4],
             dom,
             pending: None,
             effects: Effects::default(),
@@ -353,6 +399,11 @@ impl HostSession {
             };
         }
         let actor = ticket.binding.actor;
+        let metrics = FrameMetrics::publish(
+            &mut self.actors[actor as usize].published,
+            &mut self.totals,
+            &frame,
+        );
         if let Some(base) = current.adoption {
             self.dom.publish_adoption(actor, *base);
         }
@@ -367,10 +418,11 @@ impl HostSession {
             h.ready.insert(actor);
             relays.clear();
         }
-        self.actors[ticket.binding.actor as usize].next_turn += 1;
+        self.actors[actor as usize].next_turn += 1;
         Ok(Publication {
             count: frame.patch_count,
             telemetry: frame.telemetry,
+            metrics,
             effect_count: frame.effect_count,
             intents: frame.intents,
             commands,

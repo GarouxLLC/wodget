@@ -1282,6 +1282,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/immediate_telemetry.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_telemetry.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/lazy_globals.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1567,6 +1575,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/mount_run_effect_relay_dispatch.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/mount_state.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/mount_state.mjs"
         )),
     ),
     (
@@ -2210,6 +2226,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/lifecycle/release_telemetry.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/lifecycle/release_telemetry.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/lifecycle/require_csr.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2223,6 +2247,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/lifecycle/require_ssr.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/lifecycle/staged_stats.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/lifecycle/staged_stats.mjs"
         )),
     ),
     (

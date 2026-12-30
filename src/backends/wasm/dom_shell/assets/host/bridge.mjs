@@ -36,6 +36,11 @@ class Read {
   take(n){const p=this.pos;if(n>this.bytes.length-p)throw Error('truncated');this.pos+=n;return this.bytes.subarray(p,p+n);}
   end(){if(this.pos!==this.bytes.length)throw Error('trailing bytes');}
   wide(){const n=this.view.getBigUint64(this.pos,true);this.pos+=8;return n;}
+  total(){
+    const low=this.u(),high=this.u();
+    guard(high<=0x1fffff);
+    return low+high*4294967296;
+  }
   u(){const n=this.view.getUint32(this.pos,true);this.pos+=4;return n;}
   short(){const n=this.view.getUint16(this.pos,true);this.pos+=2;return n;}
   y(){return this.view.getUint8(this.pos++);}

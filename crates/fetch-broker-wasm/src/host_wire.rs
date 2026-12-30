@@ -800,6 +800,13 @@ impl Channel {
                 }
                 out.extend(work.effect_count.to_le_bytes());
                 if !fixture {
+                    let m = work.metrics;
+                    out.extend(m.render_delta.to_le_bytes());
+                    out.extend(m.commit_delta.to_le_bytes());
+                    out.push(u8::from(m.dom_commit) | (u8::from(m.reconcile) << 1));
+                    for n in m.totals {
+                        out.extend(n.to_le_bytes());
+                    }
                     if let Some((drain, router)) = relay {
                         let cursor = drain.enqueue(
                             ticket.binding,

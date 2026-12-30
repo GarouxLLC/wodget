@@ -48,8 +48,16 @@ pub(super) const SLICE_VALIDATION: &str = include_str!("assets/core/slice_valida
 pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str =
     include_str!("assets/core/mount_open_stats_per_actor_fields.mjs");
 
-pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str =
-    include_str!("assets/core/mount_open_stats_suffix.mjs");
+pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = concat!(
+    include_str!("assets/core/mount_open_stats_suffix.mjs"),
+    include_str!("assets/core/immediate_telemetry.mjs"),
+    include_str!("assets/core/mount_state.mjs"),
+);
+
+pub(super) const STAGED_STATS_SETUP: &str = concat!(
+    include_str!("assets/core/mount_open_stats_suffix.mjs"),
+    include_str!("assets/core/mount_state.mjs"),
+);
 
 pub(super) const IMMEDIATE_DOM: &str = include_str!("assets/core/immediate_dom.mjs");
 

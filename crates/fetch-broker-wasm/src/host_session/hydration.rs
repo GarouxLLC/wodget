@@ -219,6 +219,9 @@ impl HostSession {
         let actor = &mut self.actors[slot as usize];
         actor.generation = actor.generation.checked_add(1)?;
         actor.next_turn = 1;
+        // Replacement precedes readiness. A replay observation alone
+        // must never have contributed to the published totals.
+        debug_assert_eq!(actor.published, [0; 4]);
         self.binding(slot)
     }
     pub(crate) fn plan_replay(

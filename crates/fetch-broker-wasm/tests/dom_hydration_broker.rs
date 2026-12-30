@@ -452,6 +452,19 @@ mod staged {
     }
 
     #[test]
+    fn effect_only_publication_reconciles_without_a_dom_commit() {
+        let mut session = HostSession::bind(7, two_actor_slots()).unwrap();
+        let a = session.binding(0).unwrap();
+        let frame = FrameBuilder::new().fetch_effect(4, 0, 0, "list").build();
+        let batch = session.prepare(a, 1, &frame).unwrap();
+        let publication = session.finish(batch.ticket, success(0)).unwrap();
+        assert!(publication.metrics.reconcile);
+        assert!(!publication.metrics.dom_commit);
+        assert_eq!(publication.metrics.render_delta, 0);
+        assert_eq!(publication.metrics.commit_delta, 0);
+    }
+
+    #[test]
     fn every_partial_write_fences_only_the_producer() {
         for index in 0..5 {
             let mut session = HostSession::bind(1, two_actor_slots()).unwrap();
@@ -459,7 +472,9 @@ mod staged {
             let b = session.binding(1).unwrap();
             let other = session.prepare(b, 1, &mount(1)).unwrap();
             session.finish(other.ticket, success(5)).unwrap();
-            let batch = session.prepare(a, 1, &mount(0)).unwrap();
+            let mut frame = mount(0);
+            frame.last_chunk_mut::<28>().unwrap().fill(1);
+            let batch = session.prepare(a, 1, &frame).unwrap();
             assert_eq!(
                 session.finish(
                     batch.ticket,
@@ -475,7 +490,8 @@ mod staged {
             assert_eq!(session.dom().node_count(), 3);
             let text = FrameBuilder::new().set_text(8, "next").build();
             let next = session.prepare(b, 2, &text).unwrap();
-            session.finish(next.ticket, success(1)).unwrap();
+            let publication = session.finish(next.ticket, success(1)).unwrap();
+            assert_eq!(publication.metrics.totals, [0; 4]);
         }
     }
 

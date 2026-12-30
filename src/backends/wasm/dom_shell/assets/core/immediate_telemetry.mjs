@@ -1,0 +1,1 @@
+  const actorTelemetryByIdx = new Map();

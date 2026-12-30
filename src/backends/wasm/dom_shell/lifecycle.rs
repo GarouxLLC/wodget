@@ -57,7 +57,19 @@ fn optional_cleanup(features: DomShellFeatures) -> String {
     out
 }
 
-pub(super) const ISOLATED_CLEANUP: &str = include_str!("assets/lifecycle/isolated_cleanup.mjs");
+pub(super) fn isolated_cleanup(staged: bool) -> String {
+    let release_telemetry = if staged {
+        ""
+    } else {
+        include_str!("assets/lifecycle/release_telemetry.mjs")
+    };
+    format!(
+        include_str!("assets/lifecycle/isolated_cleanup.mjs"),
+        release_telemetry = release_telemetry
+    )
+}
+
+pub(super) const STAGED_STATS: &str = include_str!("assets/lifecycle/staged_stats.mjs");
 
 pub(super) const ISOLATED_STATS: &str = include_str!("assets/lifecycle/isolated_stats.mjs");
 

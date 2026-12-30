@@ -1361,9 +1361,10 @@ the handwritten goal by 2,286 lines. These are shell-only figures.
 Separate adapter modules, bootstrap, stream swap, vendor runtimes
 and app-specific JS are outside this count.
 
-### Feasibility of fewer than 4,000 lines
+### Historical estimate for the retired 4,000-line target
 
-The target is unproven. A 3,900-line design would have to remove
+The owner retired this target. The earlier estimate below is retained
+for comparison. A 3,900-line design would have to remove
 2,386 handwritten lines from the minimal union. The following budgets
 are proposals for the next measurement, with no change to the gate.
 
@@ -1549,6 +1550,68 @@ The full 31-case result above predates the export change.
 | Canvas Board | 403,050 to 422,429 | +4.81% | 46.5 to 42.3 |
 | Force Graph | 422,019 to 441,400 | +4.59% | 46.9 to 47.0 |
 
+### Actor publication after `812c7e0`
+
+The owner retired the 4,000-line target. Use [the language and browser
+decision criteria](pre-stage-6c-dom-shell-spec.md#31-which-decisions-belong-in-rust)
+and the [remaining decision review](../src/backends/wasm/dom_shell/ASSETS.md#where-to-look-for-remaining-decisions)
+to evaluate progress. A deterministic counter example now has one owner.
+The staged shell has no per-actor telemetry map. Rust computes counter
+resets, hook deltas, commit and reconciliation flags, and updates the
+four totals in constant time on the matching successful Finish. See the
+[wire change](pre-stage-6c-dom-shell-spec.md#published-counters).
+It adds 41 reply bytes per live frame and no extra broker call.
+
+The native counts were 17 library, 24 DOM and 20 wire tests passed,
+with one ignored native benchmark. Independent expected bytes cover
+two actors, a total above u32, decreases and unchanged counters,
+and stale and duplicate acknowledgements. Each partial write prefix
+failed without contributing a counter to the sibling's next snapshot.
+An effect without patches caused reconciliation without a DOM commit.
+
+The first browser comparison caught a retained-reference difference.
+The immediate live stats object exposes an array updated in place.
+Replacing that array changed earlier observations despite identical
+hook rows. The corrected staged executor preserves the live array.
+The readable and minified comparisons both matched across two actors,
+six hook calls, values copied at each read, retained references and
+the disposed snapshot. The 44 compiler cases passed. All twelve
+immediate and legacy raw and minified reference hashes still match.
+The source inventory covers 439 files. Both diagnostic emitter runs
+passed, including the 8,192-mask comparison. All nine focused browser
+cases passed in 114.70 s. The unserved store and stream fixtures each
+needed one fresh browser after a navigation timeout.
+
+| Mask | Raw JS bytes | Minified | Gzip | Handwritten nonblank lines |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 | 172,682 | 90,352 | 30,704 | 4,023 |
+| 1800 | 257,992 | 132,404 | 42,362 | 6,074 |
+| 17e0 | 346,009 | 171,597 | 53,328 | 8,153 |
+| 1fe0 | 431,339 | 213,700 | 65,518 | 10,204 |
+
+The minimal handwritten union has 6,079 lines and the generated
+writers and codec add 73. The WASI broker grew by 935 bytes,
+256 gzip. The seven-application timing run above used the older
+pair. The performance gates remain open.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Staged 1000 | `97b2cf108a34d4af8cbea27a3a7ddbe2216e38d0f46b020e3786a0b2339dc27c` |
+| Staged 1800 | `639a36e3948037034db6548479a46590f3b2723bbbb02642acdef0ab5c00d9bd` |
+| Staged 17e0 | `fb0cfd5f582668f681fc6c71e0b9a7cb4f6a7e0e96084e922647b97471d2b08c` |
+| Staged 1fe0 | `162367b110ac5920c693e3b2d4100548d9852a845181819c2c9d1f1427b48c7e` |
+| Staged WASI, 350,090 bytes, 126,365 gzip | `c262b0d40d3189f18990cb16b6b3ad8b3cefd4b3f6b143e1ab003a2b9b4a0671` |
+| Staged import-free, 331,293 bytes | `c5421f6b62f4c6223dff005aabeb8cf0798bd99cc3b4ba9ac0a1ccd28813373d` |
+
+The focused enforced run finished in 13.74 s with one pass and one
+failure. Other local compiler jobs were active around this run. Treat
+it as diagnostic and retain the failures. The two-actor mount p95
+grew from 29.595 to 34.390 ms (+16.20%). Fresh interaction p95 rose
+from 155 to 170 µs (+9.68%), while p99 fell from 275 to 255 µs.
+Across 100,000 sustained clicks p95 stayed at 35 µs and p99 went
+from 120 to 115 µs. Both peaked at 655,360 bytes of WASM memory.
+No isolated timing result attributes the difference to the new fields.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -1556,10 +1619,10 @@ The full 31-case result above predates the export change.
 | 6C.0 | Pinned local 6B artifacts. Preserve the distinction between the local broker and the published catalog. Matched immediate and staged comparisons above. |
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
-| 6C.3 | Integrated isolated CSR, generated native event writers and named startup and DOM functions. Nested cancelable input interrupts the mount and needs compatibility review. The size and click gates remain open. |
+| 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions and Rust counter publication. Nested cancelable input interrupts the mount and needs compatibility review. The click gate remains open. |
 | 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker now owns neutral rule matching and consumption. Review the remaining browser format and error paths before freezing the interface. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
-| 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR target has been retired. The performance gates still apply. |
+| 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |
 
 The following checks remain before replacing the immediate profile.
 

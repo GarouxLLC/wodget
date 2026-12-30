@@ -24,6 +24,30 @@ and [escaping and replay byte accounting](../../../../crates/wodget-ssr/src/stre
 Review each insertion in context. Manifest and replay JSON require script-safe
 encoding. Rendered chunk HTML comes from the validated renderer.
 
+## Where to look for remaining decisions
+
+Use these entry points when reviewing the staged path. The right column
+lists work that remains open or requires a specific host assumption.
+
+| Entry point | Keep next to the native object | Decision to check |
+| --- | --- | --- |
+| [Host grant construction](assets/core/mount_broker_helpers.mjs) and [registration](assets/registration/common.mjs) | Loading the selected pinned module | JS still sorts names, assigns IDs, builds both grant lists and [classifies adapters](assets/staged/session.mjs). Bind the relationship to compiler output and check it in Rust. |
+| [Native observation](assets/staged/session.mjs) and [listener replacement](assets/staged/apply.mjs) | Sample the event before it expires and apply preauthorized synchronous flags | Define which nested observations can wait and how overflow interrupts publication. A browser test must exercise focus reentry and nested cancelable input. |
+| [Live ownership](assets/core/mount_dom_helpers.mjs) and [writes](assets/staged/apply.mjs) | Check the real node, parent, sibling and root immediately before a write | Logical ownership and order come from the broker. A live discrepancy must report failure and fence the affected scope. |
+| [Early edit journal](assets/stream_swap/shared_prehydrate_journal_js.mjs) and [replay collection](assets/hydrate/recovery.mjs) | Capture edits before WASM loads and find script elements under the correct root | Review duplicate and ordering rules, edit reconciliation and the point at which held work becomes visible. |
+| [Capability driver](assets/caps/mount_js_caps.mjs) and [response reader](assets/caps/mount_response.mjs) | Invoke the actual provider, reader and abort API | Audit classification of errors after dispatch against the language's Unknown and Cancelled outcomes. |
+| [Resource release](assets/staged/effects.mjs) and [relay delivery](assets/staged/relays.mjs) | Clear native handles and deliver bytes to the selected instance | Check cancellation during a batch, stale revisions and exact recipient order against the Rust trace. |
+
+## Reviewing a publication
+
+Use the [language and host split](../../../../docs/pre-stage-6c-dom-shell-spec.md#31-which-decisions-belong-in-rust)
+when assigning behavior. For example, trace publication from
+[`HostSession::finish`](../../../../crates/fetch-broker-wasm/src/host_session.rs)
+through the [wire writer](../../../../crates/fetch-broker-wasm/src/host_wire.rs),
+[acknowledgement reader and hook](assets/staged/apply.mjs) and
+[stats snapshot](assets/lifecycle/staged_stats.mjs). The browser reports
+its live node handles. The broker calculates the counter deltas.
+
 ## Editing
 
 Some files are fragments of a function or document. Read them at the

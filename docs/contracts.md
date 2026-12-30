@@ -361,7 +361,13 @@ admission, including denying `print_page`):
   sending the admitted bytes unchanged and confirmation remain browser
   premises. A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
-  full applied count publish ownership. Failed or inconsistent acknowledgements
+  full applied count publish ownership. Rust computes per-actor counter
+  deltas, reconciliation and DOM commit flags, and the four cross-actor
+  totals at that same transition. The browser publishes a fully decoded
+  reply and invokes the existing commit hook once. Stale and rejected
+  replies cannot advance published counters. See the
+  [counter rules](pre-stage-6c-dom-shell-spec.md#published-counters).
+  Failed or inconsistent acknowledgements
   retire that binding. A stale ticket cannot consume a pending batch. Actor
   state and browser writes may already have advanced. Drop an uncertain mount
   without retrying. The CSR fixture accepts only root, element, text, listener,

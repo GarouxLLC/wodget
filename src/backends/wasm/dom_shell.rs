@@ -706,7 +706,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         loader::IMMEDIATE_VALIDATE
     });
     setup.push_str(core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS);
-    setup.push_str(core::MOUNT_OPEN_STATS_SUFFIX);
+    setup.push_str(if staged {
+        core::STAGED_STATS_SETUP
+    } else {
+        core::MOUNT_OPEN_STATS_SUFFIX
+    });
     let mut out = String::new();
     if staged {
         out.push_str(staged::SESSION);
@@ -953,8 +957,12 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         &setup,
         &handlers,
         &boot,
-        lifecycle::ISOLATED_CLEANUP,
-        lifecycle::ISOLATED_STATS,
+        &lifecycle::isolated_cleanup(staged),
+        if staged {
+            lifecycle::STAGED_STATS
+        } else {
+            lifecycle::ISOLATED_STATS
+        },
     )
 }
 
@@ -1024,6 +1032,10 @@ mod tests {
     #[cfg(feature = "minify-js")]
     #[test]
     fn staged_sections_are_independently_parseable() {
+        let staged_cleanup = lifecycle::isolated_cleanup(true);
+        let immediate_cleanup = lifecycle::isolated_cleanup(false);
+        let staged_cleanup = staged_cleanup.as_str();
+        let immediate_cleanup = immediate_cleanup.as_str();
         macro_rules! check {
             ($($source:path),+ $(,)?) => {
                 for (name,js) in [$( (stringify!($source),$source) ),+] {
@@ -1063,6 +1075,7 @@ mod tests {
             core::IMMEDIATE_BIND,
             core::MOUNT_OPEN_STATS_PER_ACTOR_FIELDS,
             core::MOUNT_OPEN_STATS_SUFFIX,
+            core::STAGED_STATS_SETUP,
             staged::SESSION,
             staged::RELAYS,
             core::MOUNT_PER_ACTOR_STATE_AND_HELPERS,
@@ -1119,7 +1132,9 @@ mod tests {
             staged_hydration::FLOW,
             hydrate::FALLBACK,
             hydrate::MOUNT_HYDRATE_TAIL,
-            lifecycle::ISOLATED_CLEANUP,
+            staged_cleanup,
+            immediate_cleanup,
+            lifecycle::STAGED_STATS,
             lifecycle::ISOLATED_STATS
         );
     }

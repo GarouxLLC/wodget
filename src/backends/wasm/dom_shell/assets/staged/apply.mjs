@@ -243,18 +243,17 @@
     }
   }
 
-  function publishFrame(expectedActorIdx,pCount,nextTel,eCount){
-    const telKey=expectedActorIdx;
-    const prevTel = actorTelemetryByIdx.get(telKey) || [0, 0, 0, 0, 0, 0, 0];
-    for(let i=0;i<7;i++)stats.telemetry[i]=nextTel[i];
+  let publishedTotals=null;
+  function publishFrame(expectedActorIdx,frame){
+    const {count:pCount,intentCount:eCount,renderDelta,commitDelta,flags}=frame;
+    // Live getStats() callers can retain the original seven-word array.
+    for(let i=0;i<7;i++)stats.telemetry[i]=frame.telemetry[i];
+    publishedTotals=frame.totals;
     stats.patchTotal+=pCount;
     stats.wfrmValidatedFrames++;
-    actorTelemetryByIdx.set(telKey, nextTel);
-    const renderDelta = nextTel[5] >= prevTel[5] ? (nextTel[5] - prevTel[5]) : nextTel[5];
-    const commitDelta = nextTel[6] >= prevTel[6] ? (nextTel[6] - prevTel[6]) : nextTel[6];
     stats.frameApplyCount += 1;
-    if (pCount > 0) stats.domCommitCount += 1;
-    if (pCount > 0 || eCount > 0 || renderDelta > 0 || commitDelta > 0) stats.reconcileCount += 1;
+    stats.domCommitCount += flags & 1;
+    stats.reconcileCount += flags >> 1;
     if (onFrameCommitHook) {
       try {
         onFrameCommitHook({
@@ -307,11 +306,15 @@
     }
     guard(result===WORK && !fault && work.u()===ops.length);
     const telemetry=[work.u(),work.u(),work.u(),work.u(),work.u(),work.u(),work.u()];
-    const intentCount=work.u(),cursor=relayEnabled?work.wide():0n;
+    const intentCount=work.u(),renderDelta=work.u(),commitDelta=work.u(),flags=work.y();
+    guard(flags===0 || flags===2 || flags===3);
+    const totals=[work.total(),work.total(),work.total(),work.total()];
+    const cursor=relayEnabled?work.wide():0n;
     const effects=readResources(work,2*intentCount);
     work.end();
     slot.turn++;
-    return {activations,telemetry,effects,intentCount,count:ops.length,cursor,origin};
+    return {activations,telemetry,effects,intentCount,count:ops.length,cursor,origin,
+      renderDelta,commitDelta,flags,totals};
   }
 
   function applyFrame(bytes,triggerEvent=null,deferEffects=false,expectedActorIdx=null,prepared=null){
@@ -338,7 +341,7 @@
     }
     const effects=result.effects;
     if(effects.length)reserveResources(slot,effects);
-    publishFrame(slot.idx,result.count,result.telemetry,result.intentCount);
+    publishFrame(slot.idx,result);
     if(observations.length)drainObservations();
     if(result.activations.length)for(const [node,op] of result.activations){
       if(!isHydrationGateBlocked())activateNode(slot,node,op);
