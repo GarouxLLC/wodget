@@ -69,12 +69,22 @@ class Read {
       this.source=buffer.subarray(offset,offset+this.bytes.length);
     this.bytes.set(this.source);
   }
-  readTicket(){
-    // Both Prepare and Adopt put the ticket immediately after the header.
-    guard(this.pos===12);
-    if(!this.ticket)this.ticket=this.take(36);
-    else this.pos+=36;
-    return this.ticket;
+  checkOwner(owner){
+    guard(this.pos===12 && owner.length===20);
+    for(let i=0;i<20;i++)if(this.bytes[12+i]!==owner[i])throw Error('binding');
+  }
+  retirement(owner){
+    this.checkOwner(owner);
+    this.pos+=20;
+    const status=this.u()|0,index=this.u();
+    this.end();
+    return {status,index};
+  }
+  readTicket(owner,turn){
+    this.checkOwner(owner);
+    guard(this.bytes.length>=48 && this.view.getBigUint64(32,true)===turn);
+    this.pos=48;
+    return this.ticket??=this.bytes.subarray(12,48);
   }
   take(n){const p=this.pos;if(n>this.bytes.length-p)throw Error('truncated');this.pos+=n;return this.bytes.subarray(p,p+n);}
   end(){if(this.pos!==this.bytes.length)throw Error('trailing bytes');}
@@ -241,8 +251,8 @@ class HostChannel {
   }
 }
 
-function decodeBatch(r,maxBytes,frame){
-  const ticket=r.readTicket();
+function decodeBatch(r,maxBytes,frame,owner,turn){
+  const ticket=r.readTicket(owner,turn);
   const count=r.u();
   const remaining=r.bytes.length-r.pos;
   guard(count<=262144 && remaining<=maxBytes && count*10<=remaining);
@@ -322,9 +332,9 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
     busy=true;
     try{
       const [tag,r]=step.prepare(owner,turn,frame);
-      if(tag===RETIRE){fail();return false;}
+      if(tag===RETIRE){r.retirement(owner);fail();return false;}
       guard(tag===APPLY);
-      const {ticket,ops}=decodeBatch(r,maxBytes,frame);
+      const {ticket,ops}=decodeBatch(r,maxBytes,frame,owner,turn);
       let i=0,failed=false;
       try{
         for(;i<ops.length;i++)dom.apply(ops[i]);
@@ -332,7 +342,7 @@ function createFixtureHost(ex,root,slots,onEvent,recordTimer){
         failed=true;
       }
       const [outcome,work]=step.finish(ticket,i,failed);
-      if(outcome===RETIRE){fail();return false;}
+      if(outcome===RETIRE){work.retirement(owner);fail();return false;}
       guard(outcome===WORK && work.u()===ops.length);
       work.take(28);
       const count=work.u(),timers=[];

@@ -1656,6 +1656,26 @@ fn cdp_staged_click_and_failed_insert() {
 
 const EXPERIMENT: &str = r#"
 window.runHost=async function(){
+  const owner=new Uint8Array(20).fill(7);
+  function ticket(size){
+    const check=new Read(size);
+    check.bytes.set(owner,12);
+    check.view.setBigUint64(32,1n,true);
+    check.pos=12;
+    return check;
+  }
+  guard(decodeBatch(ticket(52),1024,null,owner,1n).ops.length===0);
+  for(const size of [47,48,51,52]){
+    const check=ticket(size);
+    let invalid=false;
+    try{decodeBatch(check,1024,null,owner,size===52?2n:1n);}catch{invalid=true;}
+    guard(invalid);
+  }
+  const check=ticket(40);
+  check.bytes[31]^=1;
+  let wrongActor=false;
+  try{check.retirement(owner);}catch{wrongActor=true;}
+  guard(wrongActor);
   for(const value of ['', 'A\0B', '12345678', '123456789', 'abcé', '\uFEFFa', '🙂']){
     const bytes=new TextEncoder().encode(value);
     const r=new Read(5+bytes.length);

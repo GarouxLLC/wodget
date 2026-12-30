@@ -389,6 +389,33 @@ mod staged {
     }
 
     #[test]
+    fn value_updates_acknowledge_and_same_size_moves_still_publish() {
+        let mut session = HostSession::bind(42, two_actor_slots()).unwrap();
+        let owner = session.binding(0).unwrap();
+        let first = session.prepare(owner, 1, &mount(0)).unwrap();
+        session.finish(first.ticket, success(first.count)).unwrap();
+        let mut edits = FrameBuilder::new()
+            .set_text(8, "next")
+            .set_attr(7, "title", "new")
+            .build();
+        let last = edits.len() - 4;
+        edits[last..].copy_from_slice(&17u32.to_le_bytes());
+        let values = session.prepare(owner, 2, &edits).unwrap();
+        assert_eq!(session.prepare(owner, 2, &edits), Err(Fault::Busy));
+        let publication = session.finish(values.ticket, success(2)).unwrap();
+        assert_eq!(publication.telemetry[6], 17);
+        assert_eq!(session.dom().child_count_in_actor(0, 7), 1);
+        assert_eq!(session.prepare(owner, 2, &edits), Err(Fault::Stale));
+        let moved = FrameBuilder::new().insert_child(1, 8, 0).build();
+        let batch = session.prepare(owner, 3, &moved).unwrap();
+        assert_eq!(session.dom().child_count_in_actor(0, 7), 1);
+        session.finish(batch.ticket, success(1)).unwrap();
+        assert_eq!(session.dom().node_count(), 3);
+        assert_eq!(session.dom().child_count_in_actor(0, 7), 0);
+        assert_eq!(session.dom().child_count_in_actor(0, 1), 2);
+    }
+
+    #[test]
     fn publication_requires_exactly_one_matching_ticket() {
         let mut session = HostSession::bind(42, two_actor_slots()).unwrap();
         let a = session.binding(0).unwrap();

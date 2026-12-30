@@ -54,8 +54,7 @@ pub(super) const DOM: &str = r#"
   function inspectHydration(slot,bytes){
     const [tag,r]=hostStep.prepare(slot.binding,slot.turn,bytes,PREPARE_INSPECT);
     if(tag!==INSPECT)throw Error('SSR_INSPECT_REJECTED');
-    const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
-    guard(slot.binding.every((v,i)=>ticket[i]===v));
+    const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes,slot.binding,slot.turn);
     const roots=[],positions=new Map(),handles=new Map(),seen=new Set();
     for(const op of ops){
       if(op[0]===15){

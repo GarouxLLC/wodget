@@ -602,10 +602,12 @@ pub(super) const RELAYS: &str = r#"
       const [tag,r]=hostStep.deliveryResult(mode,slot.binding,cursor,outcome);
       if(outcome){
         guard(tag===RETIRE);
-        r.take(20);r.u();r.u();
+        r.retirement(slot.binding);
         hostFrameFault(slot,failure||Error(fn+' rc='+res.rc));
-      }else guard(tag===WORK);
-      r.end();
+      }else{
+        guard(tag===WORK);
+        r.end();
+      }
       return outcome===0;
     }
     const prepared=hostStep.prepare(slot.binding,slot.turn,res.out,mode,cursor);
@@ -914,18 +916,14 @@ pub(super) const APPLY: &str = r#"
   function stagedTurn(slot,bytes,prepared){
     const [tag,r]=prepared||hostStep.prepare(slot.binding,slot.turn,bytes);
     if(tag===RETIRE){
-      r.take(20);
-      const status=r.u()|0,index=r.u();
-      r.end();
+      const {status,index}=r.retirement(slot.binding);
       stats.wfrmRejectedFrames++;
       const err=Object.assign(new Error('WFRM_BROKER_REJECTED: '+status+' at '+index),
         {code:'WFRM_BROKER_REJECTED',brokerStatus:status,failingIndex:index});
       return {fault:err};
     }
     guard(tag===APPLY);
-    const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes);
-    for(let i=0;i<20;i++)if(ticket[i]!==slot.binding[i])throw Error('binding');
-    guard(r.view.getBigUint64(ticket.byteOffset+20,true)===slot.turn);
+    const {ticket,ops}=decodeBatch(r,maxHostCommands,bytes,slot.binding,slot.turn);
     const origin=relayEnabled?r.view.getBigUint64(ticket.byteOffset+28,true):0n;
     const previous=activePendingDomSync, sync=frameSync, activations=[];
     let applied=0,fault=null;
@@ -944,7 +942,11 @@ pub(super) const APPLY: &str = r#"
     }
     if(interrupted || stats.disposed)throw Error('HOST_FRAME_INTERRUPTED');
     const [result,work]=hostStep.finish(ticket,applied,!!fault);
-    if(result===RETIRE)return {fault:fault||new Error('Frame acknowledgement denied')};
+    if(result===RETIRE){
+      const {index}=work.retirement(slot.binding);
+      guard(index===applied);
+      return {fault:fault||new Error('Frame acknowledgement denied')};
+    }
     guard(result===WORK && !fault && work.u()===ops.length);
     const telemetry=[work.u(),work.u(),work.u(),work.u(),work.u(),work.u(),work.u()];
     const intentCount=work.u(),cursor=relayEnabled?work.wide():0n;
