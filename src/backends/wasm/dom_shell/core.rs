@@ -4,10 +4,21 @@
 /// The local host still writes grants and reads broker observations. Only
 /// network drivers and the immediate interpreter need the full codec.
 pub(super) fn top_level_core(network: bool) -> &'static str {
+    runtime_helpers(network, false)
+}
+
+pub(super) fn runtime_helpers(network: bool, staged: bool) -> &'static str {
     use std::sync::OnceLock;
     static LOCAL: OnceLock<String> = OnceLock::new();
     static FULL: OnceLock<String> = OnceLock::new();
-    let source = if network { &FULL } else { &LOCAL };
+    static STAGED_LOCAL: OnceLock<String> = OnceLock::new();
+    static STAGED_FULL: OnceLock<String> = OnceLock::new();
+    let source = match (network, staged) {
+        (true, true) => &STAGED_FULL,
+        (false, true) => &STAGED_LOCAL,
+        (true, false) => &FULL,
+        (false, false) => &LOCAL,
+    };
     source.get_or_init(|| {
         let codec = format!(
             include_str!("assets/core/binary.mjs"),
@@ -26,6 +37,12 @@ pub(super) fn top_level_core(network: bool) -> &'static str {
             include_str!("assets/core/top_level_core.mjs"),
             &codec,
             include_str!("assets/core/wasm_resources.mjs"),
+            if staged {
+                ""
+            } else {
+                include_str!("assets/core/immediate_range.mjs")
+            },
+            include_str!("assets/core/resource_urls.mjs"),
         ]
         .concat()
     })
@@ -180,6 +197,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/live_surfaces.mjs"),
     include_str!("assets/core/immediate_surface_end.mjs"),
     include_str!("assets/core/control_helpers.mjs"),
+    include_str!("assets/core/immediate_controls.mjs"),
 );
 pub(super) const STAGED_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/mount_dom_helpers.mjs"),
@@ -187,6 +205,7 @@ pub(super) const STAGED_DOM_HELPERS: &str = concat!(
     include_str!("assets/core/live_surfaces.mjs"),
     include_str!("assets/staged/surface_end.mjs"),
     include_str!("assets/core/control_helpers.mjs"),
+    include_str!("assets/staged/controls.mjs"),
 );
 pub(super) const NAMED_SLOTS: &str = include_str!("assets/staged/named_slots.mjs");
 

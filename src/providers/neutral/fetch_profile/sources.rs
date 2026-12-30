@@ -346,6 +346,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/host_wire/controls.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/controls.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/host_wire/range.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/host_wire/range.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/host_wire/scripts.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1434,6 +1450,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/core/immediate_controls.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_controls.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/core/immediate_delivery.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1495,6 +1519,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/immediate_isolation_check.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/immediate_range.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/immediate_range.mjs"
         )),
     ),
     (
@@ -1895,6 +1927,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/request_writers.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/resource_urls.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/resource_urls.mjs"
         )),
     ),
     (
@@ -3127,6 +3167,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/confined_stream.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/controls.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/controls.mjs"
         )),
     ),
     (

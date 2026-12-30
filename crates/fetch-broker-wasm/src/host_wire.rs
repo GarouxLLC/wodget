@@ -11,6 +11,8 @@ use crate::{
     host_relay::{Delivery, Drain},
 };
 use wodget_dom_vocab::host::*;
+mod controls;
+mod range;
 mod scripts;
 mod surfaces;
 
@@ -436,6 +438,10 @@ impl Channel {
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
+            Some(CONTROL) => {
+                r.byte()?;
+                controls::decide(r, out)
+            }
             // The same read-only snapshot is available during hydration,
             // a pending DOM write and an outstanding actor delivery.
             Some(EFFECT_COUNTS) => {

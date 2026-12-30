@@ -95,7 +95,11 @@ fn staged_module_globals() {
         }
         if mask & 0x800 != 0 {
             assert_eq!(source.matches("function serializeAdoptSubtree(").count(), 1);
-            assert!(source.contains("planReplay(slot,block,true)"));
+            assert!(source.contains("if(strict)block.widths=planReplay(slot,block)"));
+            assert!(source.contains("slot.binding,READ_REPLAY,w.out()"));
+            assert!(source.contains("checkEditSnapshot(step,3,edits)"));
+            assert!(!source.contains("validateStrictReplayEffectEntry"));
+            assert!(!source.contains("queueStrictEvent("));
             assert!(!source.contains("brokerAdmitReplayEffect"));
             assert!(!source.contains("deliverReplayEntryForActor"));
             assert!(!source.contains("callBrokerReplay("));
@@ -261,7 +265,7 @@ pub(super) fn attribution(raw: &str, min: &str) {
     let mut disabled = String::new();
     bind_absent_host_features(&mut disabled, DomShellFeatures::from_bitmask(0x1000));
     for (name, section) in [
-        ("runtime helpers", core::top_level_core(false)),
+        ("runtime helpers", core::runtime_helpers(false, true)),
         ("runtime helpers", core::TOP_LEVEL_PER_ACTOR_HELPERS),
         ("runtime helpers", caps::TOP_LEVEL_SHA256),
         ("event writers", &writers),

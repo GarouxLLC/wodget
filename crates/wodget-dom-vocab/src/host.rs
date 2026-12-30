@@ -64,6 +64,15 @@ pub const NESTED_INPUT: u8 = 22;
 pub const CHECK_EDITS: u8 = 23;
 pub const INDEX_REPLAY: u8 = 24;
 pub const READ_REPLAY: u8 = 25;
+pub const CONTROL: u8 = 26;
+pub const CONTROL_FORM: u8 = 1;
+pub const CONTROL_DRAFT: u8 = 2;
+pub const CONTROL_SELECT: u8 = 3;
+pub const CONTROL_RANGE: u8 = 4;
+pub const VALIDITY_FLAGS: [&str; 9] = [
+    "valueMissing", "typeMismatch", "tooLong", "tooShort", "rangeUnderflow",
+    "rangeOverflow", "stepMismatch", "badInput", "customError",
+];
 pub const MAX_EDIT_ROWS: u32 = 256;
 pub const MAX_EDIT_BYTES: u32 = 65536;
 pub const RELEASE_HELD: u8 = 13;

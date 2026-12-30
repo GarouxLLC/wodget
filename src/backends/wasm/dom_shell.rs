@@ -635,7 +635,7 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     let lazy = !staged || features != features.without_lazy_adapters();
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
     let network = !staged || has_network_caps;
-    out.push_str(core::top_level_core(network));
+    out.push_str(core::runtime_helpers(network, staged));
     if !staged {
         out.push_str(core::UNPINNED_WASM);
     }

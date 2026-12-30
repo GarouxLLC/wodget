@@ -162,7 +162,7 @@
       return;
     }
     guard(!isReservedShellAttr(k,true));
-    if(k==='native:range')el._rangePlan=parseRangePlan(v);
+    if(k==='native:range')el._rangePlan=v;
     else if(k.startsWith('native:'))return;
     else if(k==='style')applyInlineStyle(el,v);
     else if(el.tagName==='IMG' && k==='src' && config.assets && Object.prototype.hasOwnProperty.call(config.assets,v))syncImgSrc(el,v);

@@ -376,6 +376,13 @@ admission, including denying `print_page`):
   The staged pair omits the separate unnamed table call and unused
   hydration-state reader. A common browser traversal reports the actual
   subtree for early swaps, held swaps and final adoption.
+  The read-only `CONTROL` observation may run during a pending patch.
+  Rust chooses option matches, missing and required status, draft validity,
+  calendar syntax, form issue precedence and the nearest decimal range
+  point. Midpoint ties select the upper point. Control identities, option
+  order, current validity flags, input strings, native numeric readings,
+  focus and writes remain host observations and effects. Unplanned stepped
+  ranges retain browser formatting to twelve significant digits.
   Early and mounted binds use the same Rust declaration decoder. The
   named format starts with an impossible actor count (`u32::MAX`),
   the actual count, counted names and a counted declarations array.
