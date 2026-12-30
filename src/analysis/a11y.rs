@@ -105,6 +105,20 @@ pub struct WcagLedger {
     pub tier3_human_review: Tier3HumanReviewChecklist,
 }
 
+impl WcagLedger {
+    /// Finalizes `require_wcag_aa` and per-finding severity (`"error"` in strict
+    /// mode, `"warning"` in default mode) consistently across CLI and
+    /// programmatic entry points while leaving all diagnostic codes, counts,
+    /// spans, WCAG mappings, and unresolved status intact.
+    pub fn finalize_for_mode(&mut self, require_wcag_aa: bool) {
+        self.require_wcag_aa = require_wcag_aa;
+        let sev = if require_wcag_aa { "error" } else { "warning" };
+        for finding in &mut self.tier1_static.diagnostics {
+            finding.severity = sev.to_owned();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier1StaticReport {
     pub passed: bool,
@@ -375,39 +389,55 @@ pub fn analyse_ir(
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
     let mut heading_mask = HEADING_NONE_MASK;
+    let mut visited_surfaces: BTreeSet<(usize, usize)> = BTreeSet::new();
 
-    // 1. Static layout shell nodes.
-    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_mask);
+    // 1. Walk static layout in composed document order, resolving each
+    //    `<actor-slot name="..." />` to its checked actor surface(s) in place
+    //    so heading hierarchy flows layout -> slot surface -> subsequent layout.
+    ctx.walk_layout_ir(
+        &program.layout_nodes,
+        ir_program,
+        &mut visited_surfaces,
+        &mut has_main,
+        &mut heading_mask,
+    );
 
-    // 2. Every actor and every view / surface branch.
-    for actor in &ir_program.actors {
-        let mut actor_heading = heading_mask;
+    // 2. Walk default-layout actor views and any surfaces not referenced in layout_nodes.
+    for (actor_idx, actor) in ir_program.actors.iter().enumerate() {
         if !actor.view.is_empty() {
             let labels = collect_ir_label_targets(&actor.view, &[]);
+            let controllers = collect_ir_composite_controllers(&actor.view, &[], &actor.actions);
             ctx.walk_ir_nodes(
                 &actor.view,
-                &actor.name,
+                actor,
                 "view",
                 &[],
                 &labels,
+                &controllers,
+                &[],
                 false,
                 &mut has_main,
-                &mut actor_heading,
+                &mut heading_mask,
             );
         }
-        for surface in &actor.surfaces {
-            let mut surface_heading = heading_mask;
+        for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
+            if !visited_surfaces.insert((actor_idx, surface_idx)) {
+                continue;
+            }
             let labels = collect_ir_label_targets(&surface.view, &[]);
+            let controllers = collect_ir_composite_controllers(&surface.view, &[], &actor.actions);
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ir_nodes(
                 &surface.view,
-                &actor.name,
+                actor,
                 &branch,
                 &[],
                 &labels,
+                &controllers,
+                &[],
                 false,
                 &mut has_main,
-                &mut surface_heading,
+                &mut heading_mask,
             );
         }
     }
@@ -432,50 +462,82 @@ pub fn analyse_ast(
     let mut ctx = Collector::new(program, require_wcag_aa);
     let mut has_main = false;
     let mut heading_mask = HEADING_NONE_MASK;
+    let mut visited_surfaces: BTreeSet<(usize, usize)> = BTreeSet::new();
 
-    ctx.walk_layout(&program.layout_nodes, &mut has_main, &mut heading_mask);
+    ctx.walk_layout_ast(
+        &program.layout_nodes,
+        program,
+        &mut visited_surfaces,
+        &mut has_main,
+        &mut heading_mask,
+    );
 
     for component in &program.components {
         let mut comp_heading = HEADING_NONE_MASK;
         let labels = collect_ast_label_targets(&component.view);
+        let controllers = collect_ast_composite_controllers(
+            &component.view,
+            &component.actions,
+            &program.functions,
+        );
         let owner = format!("component:{}", component.name);
         ctx.walk_ast_nodes(
             &component.view,
             &owner,
+            &component.actions,
+            &program.functions,
             "view",
             &labels,
+            &controllers,
+            &[],
             false,
             &mut has_main,
             &mut comp_heading,
         );
     }
 
-    for actor in &program.actors {
-        let mut actor_heading = heading_mask;
+    for (actor_idx, actor) in program.actors.iter().enumerate() {
         if !actor.view.is_empty() {
             let labels = collect_ast_label_targets(&actor.view);
+            let controllers =
+                collect_ast_composite_controllers(&actor.view, &actor.actions, &program.functions);
             ctx.walk_ast_nodes(
                 &actor.view,
                 &actor.name,
+                &actor.actions,
+                &program.functions,
                 "view",
                 &labels,
+                &controllers,
+                &[],
                 false,
                 &mut has_main,
-                &mut actor_heading,
+                &mut heading_mask,
             );
         }
-        for surface in &actor.surfaces {
-            let mut surface_heading = heading_mask;
+        for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
+            if !visited_surfaces.insert((actor_idx, surface_idx)) {
+                continue;
+            }
             let labels = collect_ast_label_targets(&surface.view);
+            let controllers = collect_ast_composite_controllers(
+                &surface.view,
+                &actor.actions,
+                &program.functions,
+            );
             let branch = format!("surface:{}", surface.slot);
             ctx.walk_ast_nodes(
                 &surface.view,
                 &actor.name,
+                &actor.actions,
+                &program.functions,
                 &branch,
                 &labels,
+                &controllers,
+                &[],
                 false,
                 &mut has_main,
-                &mut surface_heading,
+                &mut heading_mask,
             );
         }
     }
@@ -651,15 +713,21 @@ fn collect_ir_label_targets_into(nodes: &[ir::Node], scope_path: &[usize], out: 
                 ..
             } => {
                 if tag == "label" {
-                    if let Some(id) = attributes.get("for")
-                        && !id.is_empty()
-                    {
-                        out.static_for_ids.insert(id.clone());
-                    }
-                    if let Some(expr) = dynamic.get("for")
-                        && let Some(key) = expr_ref_key_ir(expr, scope_path)
-                    {
-                        out.dynamic_for_refs.insert(key);
+                    let attrs_ref: BTreeMap<&str, &str> = attributes
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    if ir_label_guarantees_name(&attrs_ref, dynamic, children) {
+                        if let Some(id) = attributes.get("for")
+                            && !id.is_empty()
+                        {
+                            out.static_for_ids.insert(id.clone());
+                        }
+                        if let Some(expr) = dynamic.get("for")
+                            && let Some(key) = expr_ref_key_ir(expr, scope_path)
+                        {
+                            out.dynamic_for_refs.insert(key);
+                        }
                     }
                 }
                 collect_ir_label_targets_into(children, scope_path, out);
@@ -727,19 +795,29 @@ fn collect_ast_label_targets_into(nodes: &[ast::Node], out: &mut LabelTargets) {
                 ..
             } => {
                 if tag == "label" {
+                    let mut attrs_ref: BTreeMap<&str, &str> = BTreeMap::new();
+                    let mut dyn_ref: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
                     for attr in attributes {
                         match attr {
-                            ast::Attribute::Static { name, value, .. }
-                                if name == "for" && !value.is_empty() =>
-                            {
-                                out.static_for_ids.insert(value.clone());
+                            ast::Attribute::Static { name, value, .. } => {
+                                attrs_ref.insert(name.as_str(), value.as_str());
                             }
-                            ast::Attribute::Dynamic { name, value, .. } if name == "for" => {
-                                if let Some(key) = expr_ref_key_ast(value) {
-                                    out.dynamic_for_refs.insert(key);
-                                }
+                            ast::Attribute::Dynamic { name, value, .. } => {
+                                dyn_ref.insert(name.as_str(), value);
                             }
                             _ => {}
+                        }
+                    }
+                    if ast_label_guarantees_name(&attrs_ref, &dyn_ref, children) {
+                        if let Some(&id) = attrs_ref.get("for")
+                            && !id.is_empty()
+                        {
+                            out.static_for_ids.insert(id.to_owned());
+                        }
+                        if let Some(&expr) = dyn_ref.get("for")
+                            && let Some(key) = expr_ref_key_ast(expr)
+                        {
+                            out.dynamic_for_refs.insert(key);
                         }
                     }
                 }
@@ -836,71 +914,201 @@ impl<'a> Collector<'a> {
         self.diagnostics.push(diag);
     }
 
-    fn walk_layout(&mut self, nodes: &[LayoutNode], has_main: &mut bool, last_heading: &mut u8) {
-        for node in nodes {
-            if let LayoutNode::Element {
-                tag,
-                attributes,
-                children,
-                span,
-            } = node
-            {
-                let attrs: BTreeMap<&str, &str> = attributes
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                if tag == "main" || attrs.get("role").copied() == Some("main") {
-                    *has_main = true;
-                }
-                self.check_aria_and_tabindex_static(tag, &attrs, *span, "layout", "layout");
-                if let Some(level) = wodget_dom_vocab::heading_level(tag) {
-                    self.check_heading_level(level, *last_heading, *span, "layout", "layout");
-                    *last_heading = 1 << level;
-                    let text = collect_layout_text(children);
-                    self.review.headings.push(HumanReviewHeading {
+    fn check_layout_element(
+        &mut self,
+        tag: &str,
+        attributes: &[(String, String)],
+        children: &[LayoutNode],
+        span: Span,
+        has_main: &mut bool,
+        last_heading: &mut u8,
+    ) {
+        let attrs: BTreeMap<&str, &str> = attributes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if tag == "main" || attrs.get("role").copied() == Some("main") {
+            *has_main = true;
+        }
+        self.check_aria_and_tabindex_static(tag, &attrs, span, "layout", "layout");
+        if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+            self.check_heading_level(level, *last_heading, span, "layout", "layout");
+            *last_heading = 1 << level;
+            let text = collect_layout_text(children);
+            self.review.headings.push(HumanReviewHeading {
+                actor: "layout".into(),
+                branch: "layout".into(),
+                level,
+                text,
+                dynamic: false,
+            });
+        }
+        if tag == "img" {
+            let alt = attrs.get("alt").copied();
+            let hidden = is_decorative_static(&attrs);
+            match alt {
+                None => self.emit(
+                    "A11Y_IMG_ALT",
+                    &["1.1.1"],
+                    "<img> is missing an `alt` attribute",
+                    "Add descriptive alt=\"...\" text, or mark decorative images with alt=\"\" and aria-hidden=\"true\".",
+                    span,
+                    "layout",
+                    "layout",
+                ),
+                Some("") if !hidden => self.emit(
+                    "A11Y_IMG_ALT",
+                    &["1.1.1"],
+                    "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
+                    "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
+                    span,
+                    "layout",
+                    "layout",
+                ),
+                Some(text) if !text.is_empty() => {
+                    self.review.alt_texts.push(HumanReviewItem {
                         actor: "layout".into(),
                         branch: "layout".into(),
-                        level,
-                        text,
+                        tag: "img".into(),
+                        text: text.to_owned(),
                         dynamic: false,
+                        wcag_sc: vec!["1.1.1".into()],
                     });
                 }
-                if tag == "img" {
-                    let alt = attrs.get("alt").copied();
-                    let hidden = is_decorative_static(&attrs);
-                    match alt {
-                        None => self.emit(
-                            "A11Y_IMG_ALT",
-                            &["1.1.1"],
-                            "<img> is missing an `alt` attribute",
-                            "Add descriptive alt=\"...\" text, or mark decorative images with alt=\"\" and aria-hidden=\"true\".",
-                            *span,
-                            "layout",
-                            "layout",
-                        ),
-                        Some("") if !hidden => self.emit(
-                            "A11Y_IMG_ALT",
-                            &["1.1.1"],
-                            "<img> has empty alt=\"\" without explicit decorative aria-hidden=\"true\" or role=\"presentation\"",
-                            "Add aria-hidden=\"true\" for decorative images, or provide descriptive alt text.",
-                            *span,
-                            "layout",
-                            "layout",
-                        ),
-                        Some(text) if !text.is_empty() => {
-                            self.review.alt_texts.push(HumanReviewItem {
-                                actor: "layout".into(),
-                                branch: "layout".into(),
-                                tag: "img".into(),
-                                text: text.to_owned(),
-                                dynamic: false,
-                                wcag_sc: vec!["1.1.1".into()],
-                            });
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_layout_ir(
+        &mut self,
+        nodes: &[LayoutNode],
+        ir_program: &ir::Program,
+        visited_surfaces: &mut BTreeSet<(usize, usize)>,
+        has_main: &mut bool,
+        last_heading: &mut u8,
+    ) {
+        for node in nodes {
+            match node {
+                LayoutNode::Element {
+                    tag,
+                    attributes,
+                    children,
+                    span,
+                } => {
+                    self.check_layout_element(
+                        tag,
+                        attributes,
+                        children,
+                        *span,
+                        has_main,
+                        last_heading,
+                    );
+                    self.walk_layout_ir(
+                        children,
+                        ir_program,
+                        visited_surfaces,
+                        has_main,
+                        last_heading,
+                    );
+                }
+                LayoutNode::ActorSlot { name, .. } => {
+                    for (actor_idx, actor) in ir_program.actors.iter().enumerate() {
+                        for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
+                            if surface.slot == *name
+                                && visited_surfaces.insert((actor_idx, surface_idx))
+                            {
+                                let labels = collect_ir_label_targets(&surface.view, &[]);
+                                let controllers = collect_ir_composite_controllers(
+                                    &surface.view,
+                                    &[],
+                                    &actor.actions,
+                                );
+                                let branch = format!("surface:{}", surface.slot);
+                                self.walk_ir_nodes(
+                                    &surface.view,
+                                    actor,
+                                    &branch,
+                                    &[],
+                                    &labels,
+                                    &controllers,
+                                    &[],
+                                    false,
+                                    has_main,
+                                    last_heading,
+                                );
+                            }
                         }
-                        _ => {}
                     }
                 }
-                self.walk_layout(children, has_main, last_heading);
+                LayoutNode::Text { .. } => {}
+            }
+        }
+    }
+
+    fn walk_layout_ast(
+        &mut self,
+        nodes: &[LayoutNode],
+        program: &ast::Program,
+        visited_surfaces: &mut BTreeSet<(usize, usize)>,
+        has_main: &mut bool,
+        last_heading: &mut u8,
+    ) {
+        for node in nodes {
+            match node {
+                LayoutNode::Element {
+                    tag,
+                    attributes,
+                    children,
+                    span,
+                } => {
+                    self.check_layout_element(
+                        tag,
+                        attributes,
+                        children,
+                        *span,
+                        has_main,
+                        last_heading,
+                    );
+                    self.walk_layout_ast(
+                        children,
+                        program,
+                        visited_surfaces,
+                        has_main,
+                        last_heading,
+                    );
+                }
+                LayoutNode::ActorSlot { name, .. } => {
+                    for (actor_idx, actor) in program.actors.iter().enumerate() {
+                        for (surface_idx, surface) in actor.surfaces.iter().enumerate() {
+                            if surface.slot == *name
+                                && visited_surfaces.insert((actor_idx, surface_idx))
+                            {
+                                let labels = collect_ast_label_targets(&surface.view);
+                                let controllers = collect_ast_composite_controllers(
+                                    &surface.view,
+                                    &actor.actions,
+                                    &program.functions,
+                                );
+                                let branch = format!("surface:{}", surface.slot);
+                                self.walk_ast_nodes(
+                                    &surface.view,
+                                    &actor.name,
+                                    &actor.actions,
+                                    &program.functions,
+                                    &branch,
+                                    &labels,
+                                    &controllers,
+                                    &[],
+                                    false,
+                                    has_main,
+                                    last_heading,
+                                );
+                            }
+                        }
+                    }
+                }
+                LayoutNode::Text { .. } => {}
             }
         }
     }
@@ -909,14 +1117,17 @@ impl<'a> Collector<'a> {
     fn walk_ir_nodes(
         &mut self,
         nodes: &[ir::Node],
-        actor: &str,
+        actor_ir: &ir::Actor,
         branch: &str,
         scope_path: &[usize],
         labels: &LabelTargets,
+        controllers: &CompositeControllers,
+        composite_ancestors: &[CompositeAncestor],
         in_label: bool,
         has_main: &mut bool,
         last_heading: &mut u8,
     ) {
+        let actor = actor_ir.name.as_str();
         for node in nodes {
             match node {
                 ir::Node::Element {
@@ -1142,35 +1353,27 @@ impl<'a> Collector<'a> {
                         });
                     }
 
-                    // Rule 7: A11Y_CLICKABLE_NON_INTERACTIVE
+                    // Rule 7: A11Y_CLICKABLE_NON_INTERACTIVE (P1-02: require semantics +
+                    // reachable keyboard focus + role-appropriate keyboard activation, or
+                    // genuine managed composite focus & keyboard handling).
                     if events.contains_key("click")
                         && !wodget_dom_vocab::is_interactive_html_tag(tag)
                     {
                         let role = attrs.get("role").copied();
-                        let composite_managed = matches!(
+                        let reachable_focus = ir_has_reachable_focus(&attrs, dynamic);
+                        let key_stats = ir_element_key_handler_stats(events, &actor_ir.actions);
+                        if let Some(reason) = evaluate_clickable_non_interactive(
+                            tag,
                             role,
-                            Some(
-                                "option"
-                                    | "treeitem"
-                                    | "menuitem"
-                                    | "menuitemcheckbox"
-                                    | "menuitemradio"
-                                    | "tab"
-                                    | "gridcell"
-                            )
-                        );
-                        let keyboard_accessible_role = matches!(
-                            role,
-                            Some("button" | "link" | "checkbox" | "radio" | "switch" | "row")
-                        ) && (events.contains_key("keydown")
-                            || attrs.contains_key("tabindex")
-                            || dynamic.contains_key("tabindex"));
-                        if !composite_managed && !keyboard_accessible_role {
+                            reachable_focus,
+                            key_stats,
+                            composite_ancestors,
+                        ) {
                             self.emit(
                                 "A11Y_CLICKABLE_NON_INTERACTIVE",
                                 &["2.1.1", "4.1.2"],
-                                format!("non-interactive <{tag}> handles on:click without native button/link semantics"),
-                                format!("Convert <{tag}> to <button type=\"button\"> or <a>, or use an accessible primitive."),
+                                reason,
+                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and role-appropriate Enter/Space/Arrow keyboard activation."),
                                 *span,
                                 actor,
                                 branch,
@@ -1181,13 +1384,31 @@ impl<'a> Collector<'a> {
                     // Collect Tier 3 human-review error/status copy & composite widgets.
                     self.record_review_signals_ir(tag, &attrs, dynamic, children, actor, branch);
 
+                    let next_in_label = in_label
+                        || (tag == "label" && ir_label_guarantees_name(&attrs, dynamic, children));
+
+                    let mut next_ancestors = composite_ancestors.to_vec();
+                    if let Some(anc) = ir_composite_ancestor(
+                        tag,
+                        &attrs,
+                        dynamic,
+                        events,
+                        scope_path,
+                        &actor_ir.actions,
+                        controllers,
+                    ) {
+                        next_ancestors.push(anc);
+                    }
+
                     self.walk_ir_nodes(
                         children,
-                        actor,
+                        actor_ir,
                         branch,
                         scope_path,
                         labels,
-                        in_label || tag == "label",
+                        controllers,
+                        &next_ancestors,
+                        next_in_label,
                         has_main,
                         last_heading,
                     );
@@ -1198,10 +1419,12 @@ impl<'a> Collector<'a> {
                     Some(true) => {
                         self.walk_ir_nodes(
                             yes,
-                            actor,
+                            actor_ir,
                             branch,
                             scope_path,
                             labels,
+                            controllers,
+                            composite_ancestors,
                             in_label,
                             has_main,
                             last_heading,
@@ -1210,10 +1433,12 @@ impl<'a> Collector<'a> {
                     Some(false) => {
                         self.walk_ir_nodes(
                             no,
-                            actor,
+                            actor_ir,
                             branch,
                             scope_path,
                             labels,
+                            controllers,
+                            composite_ancestors,
                             in_label,
                             has_main,
                             last_heading,
@@ -1228,24 +1453,38 @@ impl<'a> Collector<'a> {
                             labels.union_with(&collect_ir_label_targets(yes, scope_path));
                         let no_labels =
                             labels.union_with(&collect_ir_label_targets(no, scope_path));
+                        let yes_ctrls = controllers.union_with(&collect_ir_composite_controllers(
+                            yes,
+                            scope_path,
+                            &actor_ir.actions,
+                        ));
+                        let no_ctrls = controllers.union_with(&collect_ir_composite_controllers(
+                            no,
+                            scope_path,
+                            &actor_ir.actions,
+                        ));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
                         self.walk_ir_nodes(
                             yes,
-                            actor,
+                            actor_ir,
                             &yes_branch,
                             scope_path,
                             &yes_labels,
+                            &yes_ctrls,
+                            composite_ancestors,
                             in_label,
                             &mut yes_main,
                             &mut yes_heading,
                         );
                         self.walk_ir_nodes(
                             no,
-                            actor,
+                            actor_ir,
                             &no_branch,
                             scope_path,
                             &no_labels,
+                            &no_ctrls,
+                            composite_ancestors,
                             in_label,
                             &mut no_main,
                             &mut no_heading,
@@ -1257,28 +1496,49 @@ impl<'a> Collector<'a> {
                 ir::Node::Each { children, .. } => {
                     let each_labels =
                         labels.union_with(&collect_ir_label_targets(children, scope_path));
+                    let each_ctrls = controllers.union_with(&collect_ir_composite_controllers(
+                        children,
+                        scope_path,
+                        &actor_ir.actions,
+                    ));
+                    // Compute finite 7-bit heading fixpoint across 0, 1, 2+ iterations
+                    // before walking `children` once (catching cross-iteration skips
+                    // without emitting duplicate diagnostics or Tier 3 headings).
+                    let mut loop_entry = *last_heading;
+                    for _ in 0..8 {
+                        let after = heading_mask_transfer_ir(children, loop_entry);
+                        let next = loop_entry | after;
+                        if next == loop_entry {
+                            break;
+                        }
+                        loop_entry = next;
+                    }
                     let mut loop_main = *has_main;
-                    let mut loop_heading = *last_heading;
+                    let mut loop_heading = loop_entry;
                     let loop_branch = format!("{branch}/each");
                     self.walk_ir_nodes(
                         children,
-                        actor,
+                        actor_ir,
                         &loop_branch,
                         scope_path,
                         &each_labels,
+                        &each_ctrls,
+                        composite_ancestors,
                         in_label,
                         &mut loop_main,
                         &mut loop_heading,
                     );
-                    *last_heading |= loop_heading;
+                    *last_heading = loop_entry | loop_heading;
                 }
                 ir::Node::Fragment { children, .. } => {
                     self.walk_ir_nodes(
                         children,
-                        actor,
+                        actor_ir,
                         branch,
                         scope_path,
                         labels,
+                        controllers,
+                        composite_ancestors,
                         in_label,
                         has_main,
                         last_heading,
@@ -1306,12 +1566,28 @@ impl<'a> Collector<'a> {
                             scope_labels.dynamic_for_refs.insert(exp_k);
                         }
                     }
+                    let mut scope_ctrls =
+                        collect_ir_composite_controllers(children, &child_scope, &actor_ir.actions);
+                    scope_ctrls
+                        .static_control_ids
+                        .extend(controllers.static_control_ids.iter().cloned());
+                    for alias in reference_aliases {
+                        if let (Some(cons_k), Some(exp_k)) = (
+                            expr_ref_key_ir(&alias.consumer, scope_path),
+                            expr_ref_key_ir(&alias.exported, &child_scope),
+                        ) && controllers.dynamic_control_refs.contains(&cons_k)
+                        {
+                            scope_ctrls.dynamic_control_refs.insert(exp_k);
+                        }
+                    }
                     self.walk_ir_nodes(
                         children,
-                        actor,
+                        actor_ir,
                         branch,
                         &child_scope,
                         &scope_labels,
+                        &scope_ctrls,
+                        composite_ancestors,
                         in_label,
                         has_main,
                         last_heading,
@@ -1320,15 +1596,22 @@ impl<'a> Collector<'a> {
                 ir::Node::Slot { fallback, .. } => {
                     let fb_labels =
                         labels.union_with(&collect_ir_label_targets(fallback, scope_path));
+                    let fb_ctrls = controllers.union_with(&collect_ir_composite_controllers(
+                        fallback,
+                        scope_path,
+                        &actor_ir.actions,
+                    ));
                     let mut fb_main = *has_main;
                     let mut fb_heading = *last_heading;
                     let fb_branch = format!("{branch}/slot-fallback");
                     self.walk_ir_nodes(
                         fallback,
-                        actor,
+                        actor_ir,
                         &fb_branch,
                         scope_path,
                         &fb_labels,
+                        &fb_ctrls,
+                        composite_ancestors,
                         in_label,
                         &mut fb_main,
                         &mut fb_heading,
@@ -1345,8 +1628,12 @@ impl<'a> Collector<'a> {
         &mut self,
         nodes: &[ast::Node],
         actor: &str,
+        actions: &[ast::Action],
+        functions: &[ast::Function],
         branch: &str,
         labels: &LabelTargets,
+        controllers: &CompositeControllers,
+        composite_ancestors: &[CompositeAncestor],
         in_label: bool,
         has_main: &mut bool,
         last_heading: &mut u8,
@@ -1365,8 +1652,12 @@ impl<'a> Collector<'a> {
                         self.walk_ast_nodes(
                             children,
                             actor,
+                            actions,
+                            functions,
                             branch,
                             labels,
+                            controllers,
+                            composite_ancestors,
                             in_label,
                             has_main,
                             last_heading,
@@ -1376,7 +1667,7 @@ impl<'a> Collector<'a> {
                     let mut attrs: BTreeMap<&str, &str> = BTreeMap::new();
                     let mut dyn_attrs: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
                     let mut has_click = false;
-                    let mut has_keydown = false;
+                    let mut key_events: Vec<(&str, &[ast::Expr])> = Vec::new();
                     for attr in attributes {
                         match attr {
                             ast::Attribute::Static { name, value, .. } => {
@@ -1385,12 +1676,17 @@ impl<'a> Collector<'a> {
                             ast::Attribute::Dynamic { name, value, .. } => {
                                 dyn_attrs.insert(name.as_str(), value);
                             }
-                            ast::Attribute::Event { event, .. } => {
+                            ast::Attribute::Event {
+                                event,
+                                action,
+                                arguments,
+                                ..
+                            } => {
                                 if event == "click" {
                                     has_click = true;
                                 }
                                 if event == "keydown" || event == "textkeydown" {
-                                    has_keydown = true;
+                                    key_events.push((action.as_str(), arguments.as_slice()));
                                 }
                             }
                             ast::Attribute::Bind { .. } | ast::Attribute::Types { .. } => {}
@@ -1606,30 +1902,21 @@ impl<'a> Collector<'a> {
 
                     if has_click && !wodget_dom_vocab::is_interactive_html_tag(tag) {
                         let role = attrs.get("role").copied();
-                        let composite_managed = matches!(
+                        let reachable_focus = ast_has_reachable_focus(&attrs, &dyn_attrs);
+                        let key_stats =
+                            ast_element_key_handler_stats(&key_events, actions, functions);
+                        if let Some(reason) = evaluate_clickable_non_interactive(
+                            tag,
                             role,
-                            Some(
-                                "option"
-                                    | "treeitem"
-                                    | "menuitem"
-                                    | "menuitemcheckbox"
-                                    | "menuitemradio"
-                                    | "tab"
-                                    | "gridcell"
-                            )
-                        );
-                        let keyboard_accessible_role = matches!(
-                            role,
-                            Some("button" | "link" | "checkbox" | "radio" | "switch" | "row")
-                        ) && (has_keydown
-                            || attrs.contains_key("tabindex")
-                            || dyn_attrs.contains_key("tabindex"));
-                        if !composite_managed && !keyboard_accessible_role {
+                            reachable_focus,
+                            key_stats,
+                            composite_ancestors,
+                        ) {
                             self.emit(
                                 "A11Y_CLICKABLE_NON_INTERACTIVE",
                                 &["2.1.1", "4.1.2"],
-                                format!("non-interactive <{tag}> handles on:click without native button/link semantics"),
-                                format!("Convert <{tag}> to <button type=\"button\"> or <a>, or use an accessible primitive."),
+                                reason,
+                                format!("Convert <{tag}> to native <button type=\"button\"> or <a>, or provide reachable keyboard focus and role-appropriate Enter/Space/Arrow keyboard activation."),
                                 *span,
                                 actor,
                                 branch,
@@ -1637,12 +1924,33 @@ impl<'a> Collector<'a> {
                         }
                     }
 
+                    let next_in_label = in_label
+                        || (tag == "label"
+                            && ast_label_guarantees_name(&attrs, &dyn_attrs, children));
+
+                    let mut next_ancestors = composite_ancestors.to_vec();
+                    if let Some(anc) = ast_composite_ancestor(
+                        tag,
+                        &attrs,
+                        &dyn_attrs,
+                        &key_events,
+                        actions,
+                        functions,
+                        controllers,
+                    ) {
+                        next_ancestors.push(anc);
+                    }
+
                     self.walk_ast_nodes(
                         children,
                         actor,
+                        actions,
+                        functions,
                         branch,
                         labels,
-                        in_label || tag == "label",
+                        controllers,
+                        &next_ancestors,
+                        next_in_label,
                         has_main,
                         last_heading,
                     );
@@ -1654,8 +1962,12 @@ impl<'a> Collector<'a> {
                         self.walk_ast_nodes(
                             yes,
                             actor,
+                            actions,
+                            functions,
                             branch,
                             labels,
+                            controllers,
+                            composite_ancestors,
                             in_label,
                             has_main,
                             last_heading,
@@ -1665,8 +1977,12 @@ impl<'a> Collector<'a> {
                         self.walk_ast_nodes(
                             no,
                             actor,
+                            actions,
+                            functions,
                             branch,
                             labels,
+                            controllers,
+                            composite_ancestors,
                             in_label,
                             has_main,
                             last_heading,
@@ -1679,13 +1995,22 @@ impl<'a> Collector<'a> {
                         let mut no_main = *has_main;
                         let yes_labels = labels.union_with(&collect_ast_label_targets(yes));
                         let no_labels = labels.union_with(&collect_ast_label_targets(no));
+                        let yes_ctrls = controllers.union_with(&collect_ast_composite_controllers(
+                            yes, actions, functions,
+                        ));
+                        let no_ctrls = controllers
+                            .union_with(&collect_ast_composite_controllers(no, actions, functions));
                         let yes_branch = format!("{branch}/if:then");
                         let no_branch = format!("{branch}/if:else");
                         self.walk_ast_nodes(
                             yes,
                             actor,
+                            actions,
+                            functions,
                             &yes_branch,
                             &yes_labels,
+                            &yes_ctrls,
+                            composite_ancestors,
                             in_label,
                             &mut yes_main,
                             &mut yes_heading,
@@ -1693,8 +2018,12 @@ impl<'a> Collector<'a> {
                         self.walk_ast_nodes(
                             no,
                             actor,
+                            actions,
+                            functions,
                             &no_branch,
                             &no_labels,
+                            &no_ctrls,
+                            composite_ancestors,
                             in_label,
                             &mut no_main,
                             &mut no_heading,
@@ -1705,26 +2034,46 @@ impl<'a> Collector<'a> {
                 },
                 ast::Node::Each { children, .. } => {
                     let each_labels = labels.union_with(&collect_ast_label_targets(children));
+                    let each_ctrls = controllers.union_with(&collect_ast_composite_controllers(
+                        children, actions, functions,
+                    ));
+                    let mut loop_entry = *last_heading;
+                    for _ in 0..8 {
+                        let after = heading_mask_transfer_ast(children, loop_entry);
+                        let next = loop_entry | after;
+                        if next == loop_entry {
+                            break;
+                        }
+                        loop_entry = next;
+                    }
                     let mut loop_main = *has_main;
-                    let mut loop_heading = *last_heading;
+                    let mut loop_heading = loop_entry;
                     let loop_branch = format!("{branch}/each");
                     self.walk_ast_nodes(
                         children,
                         actor,
+                        actions,
+                        functions,
                         &loop_branch,
                         &each_labels,
+                        &each_ctrls,
+                        composite_ancestors,
                         in_label,
                         &mut loop_main,
                         &mut loop_heading,
                     );
-                    *last_heading |= loop_heading;
+                    *last_heading = loop_entry | loop_heading;
                 }
                 ast::Node::Outlet { children, .. } => {
                     self.walk_ast_nodes(
                         children,
                         actor,
+                        actions,
+                        functions,
                         branch,
                         labels,
+                        controllers,
+                        composite_ancestors,
                         in_label,
                         has_main,
                         last_heading,
@@ -3656,4 +4005,1181 @@ fn suggest_contrast_fix(
     } else {
         format!("Lighten `{fg_label}` to achieve at least {min_ratio:.1}:1 contrast.")
     }
+}
+
+// ============================================================================
+// P2-04: Label accessible-name content verification (excluding wrapped controls)
+// ============================================================================
+
+fn is_hidden_from_label_ir(attrs: &BTreeMap<String, String>) -> bool {
+    if attrs.get("aria-hidden").map(String::as_str) == Some("true") {
+        return true;
+    }
+    if let Some(h) = attrs.get("hidden") {
+        return !h.eq_ignore_ascii_case("false");
+    }
+    false
+}
+
+fn is_hidden_from_label_ast(attributes: &[ast::Attribute]) -> bool {
+    attributes.iter().any(|a| match a {
+        ast::Attribute::Static { name, value, .. } => {
+            (name == "aria-hidden" && value == "true")
+                || (name == "hidden" && !value.eq_ignore_ascii_case("false"))
+        }
+        _ => false,
+    })
+}
+
+fn ir_label_nodes_guarantee_name(nodes: &[ir::Node], depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    for node in nodes {
+        match node {
+            ir::Node::Text { value } => {
+                if ir_expr_guarantees_name(value, 0).0 {
+                    return true;
+                }
+            }
+            ir::Node::Element {
+                tag,
+                attributes,
+                dynamic,
+                children,
+                ..
+            } => {
+                if is_hidden_from_label_ir(attributes) {
+                    continue;
+                }
+                // Never count a wrapped form control's own value, placeholder,
+                // aria-label, or `<option>` children as its `<label>` text!
+                if wodget_dom_vocab::is_form_control_tag(tag) {
+                    continue;
+                }
+                if tag == "img" {
+                    if attributes
+                        .get("alt")
+                        .is_some_and(|alt| !alt.trim().is_empty())
+                    {
+                        return true;
+                    }
+                    if let Some(expr) = dynamic.get("alt")
+                        && ir_expr_guarantees_name(expr, 0).0
+                    {
+                        return true;
+                    }
+                } else if attributes
+                    .get("aria-label")
+                    .is_some_and(|lbl| !lbl.trim().is_empty())
+                {
+                    return true;
+                } else if let Some(expr) = dynamic.get("aria-label")
+                    && ir_expr_guarantees_name(expr, 0).0
+                {
+                    return true;
+                }
+                if ir_label_nodes_guarantee_name(children, depth + 1) {
+                    return true;
+                }
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => {
+                    if ir_label_nodes_guarantee_name(yes, depth + 1) {
+                        return true;
+                    }
+                }
+                Some(false) => {
+                    if ir_label_nodes_guarantee_name(no, depth + 1) {
+                        return true;
+                    }
+                }
+                None => {
+                    if ir_label_nodes_guarantee_name(yes, depth + 1)
+                        && ir_label_nodes_guarantee_name(no, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            },
+            ir::Node::Each { .. } => {
+                // Loop may render zero items and cannot alone guarantee label content.
+            }
+            ir::Node::Scope { children, .. } | ir::Node::Fragment { children, .. } => {
+                if ir_label_nodes_guarantee_name(children, depth + 1) {
+                    return true;
+                }
+            }
+            ir::Node::Slot { fallback, .. } => {
+                if ir_label_nodes_guarantee_name(fallback, depth + 1) {
+                    return true;
+                }
+            }
+            ir::Node::Host { .. } => {}
+        }
+    }
+    false
+}
+
+fn ir_label_guarantees_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+    children: &[ir::Node],
+) -> bool {
+    if attrs.get("aria-hidden").copied() == Some("true")
+        || attrs
+            .get("hidden")
+            .is_some_and(|h| !h.eq_ignore_ascii_case("false"))
+    {
+        return false;
+    }
+    ir_attr_guarantees_name(attrs, dynamic, "aria-label").0
+        || ir_attr_guarantees_name(attrs, dynamic, "aria-labelledby").0
+        || ir_attr_guarantees_name(attrs, dynamic, "title").0
+        || ir_label_nodes_guarantee_name(children, 0)
+}
+
+fn ast_label_nodes_guarantee_name(nodes: &[ast::Node], depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    for node in nodes {
+        match node {
+            ast::Node::Text { value } => {
+                if ast_expr_guarantees_name(value, 0).0 {
+                    return true;
+                }
+            }
+            ast::Node::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "slot" {
+                    if ast_label_nodes_guarantee_name(children, depth + 1) {
+                        return true;
+                    }
+                    continue;
+                }
+                if is_hidden_from_label_ast(attributes) {
+                    continue;
+                }
+                if wodget_dom_vocab::is_form_control_tag(tag) {
+                    continue;
+                }
+                for a in attributes {
+                    match a {
+                        ast::Attribute::Static { name, value, .. }
+                            if ((tag == "img" && name == "alt") || name == "aria-label")
+                                && !value.trim().is_empty() =>
+                        {
+                            return true;
+                        }
+                        ast::Attribute::Dynamic { name, value, .. }
+                            if (tag == "img" && name == "alt") || name == "aria-label" =>
+                        {
+                            if ast_expr_guarantees_name(value, 0).0 {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if ast_label_nodes_guarantee_name(children, depth + 1) {
+                    return true;
+                }
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => {
+                    if ast_label_nodes_guarantee_name(yes, depth + 1) {
+                        return true;
+                    }
+                }
+                Some(false) => {
+                    if ast_label_nodes_guarantee_name(no, depth + 1) {
+                        return true;
+                    }
+                }
+                None => {
+                    if ast_label_nodes_guarantee_name(yes, depth + 1)
+                        && ast_label_nodes_guarantee_name(no, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            },
+            ast::Node::Each { .. } => {}
+            ast::Node::Outlet { children, .. } => {
+                if ast_label_nodes_guarantee_name(children, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ast_label_guarantees_name(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+    children: &[ast::Node],
+) -> bool {
+    if attrs.get("aria-hidden").copied() == Some("true")
+        || attrs
+            .get("hidden")
+            .is_some_and(|h| !h.eq_ignore_ascii_case("false"))
+    {
+        return false;
+    }
+    ast_attr_guarantees_name(attrs, dynamic, "aria-label").0
+        || ast_attr_guarantees_name(attrs, dynamic, "aria-labelledby").0
+        || ast_attr_guarantees_name(attrs, dynamic, "title").0
+        || ast_label_nodes_guarantee_name(children, 0)
+}
+
+// ============================================================================
+// P2-05: Pure finite 7-bit heading-mask transfer for repeated #each iterations
+// ============================================================================
+
+fn heading_mask_transfer_ir(nodes: &[ir::Node], mut mask: u8) -> u8 {
+    for node in nodes {
+        match node {
+            ir::Node::Element { tag, children, .. } => {
+                if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+                    mask = 1 << level;
+                }
+                mask = heading_mask_transfer_ir(children, mask);
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => mask = heading_mask_transfer_ir(yes, mask),
+                Some(false) => mask = heading_mask_transfer_ir(no, mask),
+                None => {
+                    mask = heading_mask_transfer_ir(yes, mask) | heading_mask_transfer_ir(no, mask);
+                }
+            },
+            ir::Node::Each { children, .. } => {
+                let mut cur = mask;
+                for _ in 0..8 {
+                    let next = cur | heading_mask_transfer_ir(children, cur);
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                mask = cur;
+            }
+            ir::Node::Fragment { children, .. } | ir::Node::Scope { children, .. } => {
+                mask = heading_mask_transfer_ir(children, mask);
+            }
+            ir::Node::Slot { fallback, .. } => {
+                mask |= heading_mask_transfer_ir(fallback, mask);
+            }
+            ir::Node::Text { .. } | ir::Node::Host { .. } => {}
+        }
+    }
+    mask
+}
+
+fn heading_mask_transfer_ast(nodes: &[ast::Node], mut mask: u8) -> u8 {
+    for node in nodes {
+        match node {
+            ast::Node::Element { tag, children, .. } => {
+                if let Some(level) = wodget_dom_vocab::heading_level(tag) {
+                    mask = 1 << level;
+                }
+                mask = heading_mask_transfer_ast(children, mask);
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => mask = heading_mask_transfer_ast(yes, mask),
+                Some(false) => mask = heading_mask_transfer_ast(no, mask),
+                None => {
+                    mask =
+                        heading_mask_transfer_ast(yes, mask) | heading_mask_transfer_ast(no, mask);
+                }
+            },
+            ast::Node::Each { children, .. } => {
+                let mut cur = mask;
+                for _ in 0..8 {
+                    let next = cur | heading_mask_transfer_ast(children, cur);
+                    if next == cur {
+                        break;
+                    }
+                    cur = next;
+                }
+                mask = cur;
+            }
+            ast::Node::Outlet { children, .. } => {
+                mask = heading_mask_transfer_ast(children, mask);
+            }
+            ast::Node::Text { .. } => {}
+        }
+    }
+    mask
+}
+
+// ============================================================================
+// P1-02: Keyboard operability & managed composite evidence (IR + AST)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyHandlerStats {
+    present: bool,
+    has_effect: bool,
+    checks_enter: bool,
+    checks_space: bool,
+    checks_arrows: bool,
+    checks_any_key: bool,
+}
+
+impl KeyHandlerStats {
+    fn merge(&mut self, other: Self) {
+        self.present |= other.present;
+        self.has_effect |= other.has_effect;
+        self.checks_enter |= other.checks_enter;
+        self.checks_space |= other.checks_space;
+        self.checks_arrows |= other.checks_arrows;
+        self.checks_any_key |= other.checks_any_key;
+    }
+
+    fn record_key_literal(&mut self, key: &str) {
+        self.checks_any_key = true;
+        match key {
+            "Enter" => self.checks_enter = true,
+            " " | "Space" | "Spacebar" => self.checks_space = true,
+            "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
+                self.checks_arrows = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn supports_composite_management(self, container_role: &str) -> bool {
+        if !self.present || !self.has_effect {
+            return false;
+        }
+        match container_role {
+            "tablist" => self.checks_arrows,
+            _ => self.checks_arrows && (self.checks_enter || self.checks_space),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CompositeAncestor {
+    role: String,
+    managed_roving_keyboard: bool,
+    managed_activedescendant: bool,
+    container_key_stats: KeyHandlerStats,
+}
+
+#[derive(Clone, Default)]
+struct CompositeControllers {
+    /// Static `id`s controlled via `aria-controls` by a focusable widget that
+    /// declares `aria-activedescendant` and verified composite keyboard handling.
+    static_control_ids: BTreeSet<String>,
+    /// Canonical `ref` keys controlled via `aria-controls` by such a widget.
+    dynamic_control_refs: BTreeSet<String>,
+}
+
+impl CompositeControllers {
+    fn union_with(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        out.static_control_ids
+            .extend(other.static_control_ids.iter().cloned());
+        out.dynamic_control_refs
+            .extend(other.dynamic_control_refs.iter().cloned());
+        out
+    }
+
+    fn intersect_with(&self, other: &Self) -> Self {
+        Self {
+            static_control_ids: self
+                .static_control_ids
+                .intersection(&other.static_control_ids)
+                .cloned()
+                .collect(),
+            dynamic_control_refs: self
+                .dynamic_control_refs
+                .intersection(&other.dynamic_control_refs)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+fn composite_container_matches_child(container_role: &str, child_role: &str) -> bool {
+    match child_role {
+        "option" => container_role == "listbox",
+        "treeitem" => container_role == "tree",
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" => {
+            matches!(container_role, "menu" | "menubar")
+        }
+        "tab" => container_role == "tablist",
+        "gridcell" => matches!(container_role, "grid" | "treegrid"),
+        _ => false,
+    }
+}
+
+fn is_composite_container_role(role: &str) -> bool {
+    matches!(
+        role,
+        "listbox" | "tree" | "menu" | "menubar" | "tablist" | "grid" | "treegrid"
+    )
+}
+
+fn is_composite_child_role(role: &str) -> bool {
+    matches!(
+        role,
+        "option"
+            | "treeitem"
+            | "menuitem"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+            | "tab"
+            | "gridcell"
+    )
+}
+
+fn ir_has_reachable_focus(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+) -> bool {
+    if let Some(&tab) = attrs.get("tabindex")
+        && tab.trim().parse::<i32>().is_ok_and(|n| n == 0)
+    {
+        return true;
+    }
+    if let Some(expr) = dynamic.get("tabindex") {
+        return !matches!(
+            &expr.kind,
+            ir::ExprKind::Literal(Value::Number(n)) if *n < 0.0
+        ) && !matches!(
+            &expr.kind,
+            ir::ExprKind::Literal(Value::Text(s)) if s.trim().parse::<i32>().is_ok_and(|n| n < 0)
+        );
+    }
+    false
+}
+
+fn ast_has_reachable_focus(
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+) -> bool {
+    if let Some(&tab) = attrs.get("tabindex")
+        && tab.trim().parse::<i32>().is_ok_and(|n| n == 0)
+    {
+        return true;
+    }
+    if let Some(expr) = dynamic.get("tabindex") {
+        return !matches!(
+            &expr.kind,
+            ast::ExprKind::Literal(Value::Number(n)) if *n < 0.0
+        ) && !matches!(
+            &expr.kind,
+            ast::ExprKind::Unary(ast::UnaryOp::Negate, inner)
+                if matches!(inner.kind, ast::ExprKind::Literal(Value::Number(n)) if n > 0.0)
+        ) && !matches!(
+            &expr.kind,
+            ast::ExprKind::Literal(Value::Text(s)) if s.trim().parse::<i32>().is_ok_and(|n| n < 0)
+        );
+    }
+    false
+}
+
+fn inspect_ir_expr_keys(expr: &ir::Expr, stats: &mut KeyHandlerStats, depth: usize) {
+    if depth > 24 {
+        return;
+    }
+    match &expr.kind {
+        ir::ExprKind::Binary(op, lhs, rhs) => {
+            if matches!(op, ast::BinaryOp::Equal | ast::BinaryOp::NotEqual) {
+                if let ir::ExprKind::Literal(Value::Text(s)) = &lhs.kind {
+                    stats.record_key_literal(s);
+                }
+                if let ir::ExprKind::Literal(Value::Text(s)) = &rhs.kind {
+                    stats.record_key_literal(s);
+                }
+            }
+            inspect_ir_expr_keys(lhs, stats, depth + 1);
+            inspect_ir_expr_keys(rhs, stats, depth + 1);
+        }
+        ir::ExprKind::Unary(_, inner)
+        | ir::ExprKind::Field(inner, _)
+        | ir::ExprKind::Length(inner) => {
+            inspect_ir_expr_keys(inner, stats, depth + 1);
+        }
+        ir::ExprKind::If(c, y, n) => {
+            inspect_ir_expr_keys(c, stats, depth + 1);
+            inspect_ir_expr_keys(y, stats, depth + 1);
+            inspect_ir_expr_keys(n, stats, depth + 1);
+        }
+        ir::ExprKind::Match { value, arms } => {
+            inspect_ir_expr_keys(value, stats, depth + 1);
+            for arm in arms {
+                inspect_ir_expr_keys(&arm.body, stats, depth + 1);
+            }
+        }
+        ir::ExprKind::Let { bindings, body } => {
+            for (_, v) in bindings {
+                inspect_ir_expr_keys(v, stats, depth + 1);
+            }
+            inspect_ir_expr_keys(body, stats, depth + 1);
+        }
+        ir::ExprKind::Call(_, args)
+        | ir::ExprKind::List(args)
+        | ir::ExprKind::UserCall {
+            arguments: args, ..
+        } => {
+            for a in args {
+                inspect_ir_expr_keys(a, stats, depth + 1);
+            }
+        }
+        ir::ExprKind::Record(fields) => {
+            for (_, v) in fields {
+                inspect_ir_expr_keys(v, stats, depth + 1);
+            }
+        }
+        ir::ExprKind::Transform { items, body, .. } => {
+            inspect_ir_expr_keys(items, stats, depth + 1);
+            inspect_ir_expr_keys(body, stats, depth + 1);
+        }
+        ir::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            inspect_ir_expr_keys(items, stats, depth + 1);
+            inspect_ir_expr_keys(initial, stats, depth + 1);
+            inspect_ir_expr_keys(body, stats, depth + 1);
+        }
+        ir::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            inspect_ir_expr_keys(items, stats, depth + 1);
+            if let Some(o) = other {
+                inspect_ir_expr_keys(o, stats, depth + 1);
+            }
+            inspect_ir_expr_keys(body, stats, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn inspect_ir_stmts_keys(stmts: &[ir::Statement], stats: &mut KeyHandlerStats, depth: usize) {
+    if depth > 24 {
+        return;
+    }
+    for stmt in stmts {
+        match stmt {
+            ir::Statement::Set { value, .. }
+            | ir::Statement::Update { value, .. }
+            | ir::Statement::Invoke {
+                argument: value, ..
+            }
+            | ir::Statement::InvokeUpdate { value, .. }
+            | ir::Statement::Await {
+                argument: value, ..
+            } => {
+                stats.has_effect = true;
+                inspect_ir_expr_keys(value, stats, depth + 1);
+            }
+            ir::Statement::Emit {
+                argument,
+                arguments,
+                ..
+            } => {
+                stats.has_effect = true;
+                inspect_ir_expr_keys(argument, stats, depth + 1);
+                for a in arguments {
+                    inspect_ir_expr_keys(a, stats, depth + 1);
+                }
+            }
+            ir::Statement::ResourceCommand { .. }
+            | ir::Statement::Invalidate { .. }
+            | ir::Statement::Refresh(_, _)
+            | ir::Statement::Cancel(_, _)
+            | ir::Statement::CancelAction(_, _) => {
+                stats.has_effect = true;
+            }
+            ir::Statement::For { items, body, .. } => {
+                inspect_ir_expr_keys(items, stats, depth + 1);
+                inspect_ir_stmts_keys(body, stats, depth + 1);
+            }
+            ir::Statement::If {
+                condition, yes, no, ..
+            } => {
+                inspect_ir_expr_keys(condition, stats, depth + 1);
+                inspect_ir_stmts_keys(yes, stats, depth + 1);
+                inspect_ir_stmts_keys(no, stats, depth + 1);
+            }
+            ir::Statement::Match { value, arms, .. } => {
+                inspect_ir_expr_keys(value, stats, depth + 1);
+                for arm in arms {
+                    inspect_ir_stmts_keys(&arm.body, stats, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+fn ir_element_key_handler_stats(
+    events: &BTreeMap<String, ir::Event>,
+    actions: &[ir::Action],
+) -> KeyHandlerStats {
+    let mut total = KeyHandlerStats::default();
+    for key_ev in ["keydown", "textkeydown"] {
+        if let Some(ev) = events.get(key_ev) {
+            total.present = true;
+            for arg in &ev.arguments {
+                inspect_ir_expr_keys(arg, &mut total, 0);
+            }
+            if let Some(action) = actions.iter().find(|a| a.name == ev.action) {
+                inspect_ir_stmts_keys(&action.body, &mut total, 0);
+            }
+        }
+    }
+    total
+}
+
+fn inspect_ast_expr_keys(
+    expr: &ast::Expr,
+    functions: &[ast::Function],
+    stats: &mut KeyHandlerStats,
+    visited_fns: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 20 {
+        return;
+    }
+    match &expr.kind {
+        ast::ExprKind::Binary(op, lhs, rhs) => {
+            if matches!(op, ast::BinaryOp::Equal | ast::BinaryOp::NotEqual) {
+                if let ast::ExprKind::Literal(Value::Text(s)) = &lhs.kind {
+                    stats.record_key_literal(s);
+                }
+                if let ast::ExprKind::Literal(Value::Text(s)) = &rhs.kind {
+                    stats.record_key_literal(s);
+                }
+            }
+            inspect_ast_expr_keys(lhs, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(rhs, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::Unary(_, inner) | ast::ExprKind::Field(inner, _) => {
+            inspect_ast_expr_keys(inner, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::Index(base, idx) => {
+            inspect_ast_expr_keys(base, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(idx, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::If(c, y, n) => {
+            inspect_ast_expr_keys(c, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(y, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(n, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::Match { value, arms } => {
+            inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
+            for arm in arms {
+                inspect_ast_expr_keys(&arm.body, functions, stats, visited_fns, depth + 1);
+            }
+        }
+        ast::ExprKind::Call(name, args) => {
+            for a in args {
+                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
+            }
+            if visited_fns.insert(name.clone()) {
+                if let Some(func) = functions.iter().find(|f| f.name == *name) {
+                    inspect_ast_expr_keys(&func.body, functions, stats, visited_fns, depth + 1);
+                }
+                visited_fns.remove(name);
+            }
+        }
+        ast::ExprKind::List(items) => {
+            for a in items {
+                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
+            }
+        }
+        ast::ExprKind::Record(_, fields) | ast::ExprKind::Patch(_, fields) => {
+            for (_, v) in fields {
+                inspect_ast_expr_keys(v, functions, stats, visited_fns, depth + 1);
+            }
+        }
+        ast::ExprKind::Variant { value: Some(v), .. } => {
+            inspect_ast_expr_keys(v, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::AssociatedCall { arguments, .. } => {
+            for a in arguments {
+                inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
+            }
+        }
+        ast::ExprKind::Transform { items, body, .. } => {
+            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(initial, functions, stats, visited_fns, depth + 1);
+            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
+        }
+        ast::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
+            if let Some(o) = other {
+                inspect_ast_expr_keys(o, functions, stats, visited_fns, depth + 1);
+            }
+            inspect_ast_expr_keys(body, functions, stats, visited_fns, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn inspect_ast_stmts_keys(
+    stmts: &[ast::Statement],
+    functions: &[ast::Function],
+    stats: &mut KeyHandlerStats,
+    visited_fns: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth > 20 {
+        return;
+    }
+    for stmt in stmts {
+        match stmt {
+            ast::Statement::Set { value, .. }
+            | ast::Statement::Update { value, .. }
+            | ast::Statement::Invoke {
+                argument: value, ..
+            }
+            | ast::Statement::InvokeUpdate { value, .. }
+            | ast::Statement::Await {
+                argument: value, ..
+            }
+            | ast::Statement::Emit {
+                argument: value, ..
+            } => {
+                stats.has_effect = true;
+                inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
+            }
+            ast::Statement::Deliver {
+                argument,
+                arguments,
+                ..
+            } => {
+                stats.has_effect = true;
+                inspect_ast_expr_keys(argument, functions, stats, visited_fns, depth + 1);
+                for a in arguments {
+                    inspect_ast_expr_keys(a, functions, stats, visited_fns, depth + 1);
+                }
+            }
+            ast::Statement::ResourceCommand { .. }
+            | ast::Statement::Invalidate { .. }
+            | ast::Statement::Refresh(_, _)
+            | ast::Statement::Cancel(_, _)
+            | ast::Statement::CancelAction(_, _) => {
+                stats.has_effect = true;
+            }
+            ast::Statement::For { items, body, .. } => {
+                inspect_ast_expr_keys(items, functions, stats, visited_fns, depth + 1);
+                inspect_ast_stmts_keys(body, functions, stats, visited_fns, depth + 1);
+            }
+            ast::Statement::If {
+                condition, yes, no, ..
+            } => {
+                inspect_ast_expr_keys(condition, functions, stats, visited_fns, depth + 1);
+                inspect_ast_stmts_keys(yes, functions, stats, visited_fns, depth + 1);
+                inspect_ast_stmts_keys(no, functions, stats, visited_fns, depth + 1);
+            }
+            ast::Statement::Match { value, arms, .. } => {
+                inspect_ast_expr_keys(value, functions, stats, visited_fns, depth + 1);
+                for arm in arms {
+                    inspect_ast_stmts_keys(&arm.body, functions, stats, visited_fns, depth + 1);
+                }
+            }
+        }
+    }
+}
+
+fn ast_element_key_handler_stats(
+    key_events: &[(&str, &[ast::Expr])],
+    actions: &[ast::Action],
+    functions: &[ast::Function],
+) -> KeyHandlerStats {
+    let mut total = KeyHandlerStats::default();
+    let mut visited_fns = BTreeSet::new();
+    for &(action_name, args) in key_events {
+        total.present = true;
+        for arg in args {
+            inspect_ast_expr_keys(arg, functions, &mut total, &mut visited_fns, 0);
+        }
+        if let Some(action) = actions.iter().find(|a| a.name == action_name) {
+            inspect_ast_stmts_keys(&action.body, functions, &mut total, &mut visited_fns, 0);
+        }
+    }
+    total
+}
+
+fn collect_ir_composite_controllers_into(
+    nodes: &[ir::Node],
+    scope_path: &[usize],
+    actions: &[ir::Action],
+    out: &mut CompositeControllers,
+) {
+    for node in nodes {
+        match node {
+            ir::Node::Element {
+                tag,
+                attributes,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                let attrs_ref: BTreeMap<&str, &str> = attributes
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let focusable = wodget_dom_vocab::is_interactive_html_tag(tag)
+                    || ir_has_reachable_focus(&attrs_ref, dynamic);
+                let has_activedescendant = attributes.contains_key("aria-activedescendant")
+                    || dynamic.contains_key("aria-activedescendant");
+                if focusable && has_activedescendant {
+                    let stats = ir_element_key_handler_stats(events, actions);
+                    if stats.supports_composite_management("listbox") {
+                        if let Some(ctrl_id) = attributes.get("aria-controls") {
+                            for id in ctrl_id.split_whitespace() {
+                                if !id.is_empty() {
+                                    out.static_control_ids.insert(id.to_owned());
+                                }
+                            }
+                        }
+                        if let Some(expr) = dynamic.get("aria-controls")
+                            && let Some(key) = expr_ref_key_ir(expr, scope_path)
+                        {
+                            out.dynamic_control_refs.insert(key);
+                        }
+                    }
+                }
+                collect_ir_composite_controllers_into(children, scope_path, actions, out);
+            }
+            ir::Node::Fragment { children, .. } => {
+                collect_ir_composite_controllers_into(children, scope_path, actions, out);
+            }
+            ir::Node::Scope {
+                instance,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                let mut child_scope = scope_path.to_vec();
+                child_scope.push(instance.0);
+                let child = collect_ir_composite_controllers(children, &child_scope, actions);
+                out.static_control_ids
+                    .extend(child.static_control_ids.iter().cloned());
+                for alias in reference_aliases {
+                    if let (Some(exp_k), Some(cons_k)) = (
+                        expr_ref_key_ir(&alias.exported, &child_scope),
+                        expr_ref_key_ir(&alias.consumer, scope_path),
+                    ) && child.dynamic_control_refs.contains(&exp_k)
+                    {
+                        out.dynamic_control_refs.insert(cons_k);
+                    }
+                }
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => match ir_const_bool(condition) {
+                Some(true) => collect_ir_composite_controllers_into(yes, scope_path, actions, out),
+                Some(false) => collect_ir_composite_controllers_into(no, scope_path, actions, out),
+                None => {
+                    let both = collect_ir_composite_controllers(yes, scope_path, actions)
+                        .intersect_with(&collect_ir_composite_controllers(no, scope_path, actions));
+                    out.static_control_ids.extend(both.static_control_ids);
+                    out.dynamic_control_refs.extend(both.dynamic_control_refs);
+                }
+            },
+            ir::Node::Each { .. }
+            | ir::Node::Slot { .. }
+            | ir::Node::Text { .. }
+            | ir::Node::Host { .. } => {}
+        }
+    }
+}
+
+fn collect_ir_composite_controllers(
+    nodes: &[ir::Node],
+    scope_path: &[usize],
+    actions: &[ir::Action],
+) -> CompositeControllers {
+    let mut out = CompositeControllers::default();
+    collect_ir_composite_controllers_into(nodes, scope_path, actions, &mut out);
+    out
+}
+
+fn collect_ast_composite_controllers_into(
+    nodes: &[ast::Node],
+    actions: &[ast::Action],
+    functions: &[ast::Function],
+    out: &mut CompositeControllers,
+) {
+    for node in nodes {
+        match node {
+            ast::Node::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                let mut attrs_ref: BTreeMap<&str, &str> = BTreeMap::new();
+                let mut dyn_ref: BTreeMap<&str, &ast::Expr> = BTreeMap::new();
+                let mut key_events: Vec<(&str, &[ast::Expr])> = Vec::new();
+                for attr in attributes {
+                    match attr {
+                        ast::Attribute::Static { name, value, .. } => {
+                            attrs_ref.insert(name.as_str(), value.as_str());
+                        }
+                        ast::Attribute::Dynamic { name, value, .. } => {
+                            dyn_ref.insert(name.as_str(), value);
+                        }
+                        ast::Attribute::Event {
+                            event,
+                            action,
+                            arguments,
+                            ..
+                        } if event == "keydown" || event == "textkeydown" => {
+                            key_events.push((action.as_str(), arguments.as_slice()));
+                        }
+                        _ => {}
+                    }
+                }
+                let focusable = wodget_dom_vocab::is_interactive_html_tag(tag)
+                    || ast_has_reachable_focus(&attrs_ref, &dyn_ref);
+                let has_activedescendant = attrs_ref.contains_key("aria-activedescendant")
+                    || dyn_ref.contains_key("aria-activedescendant");
+                if focusable && has_activedescendant {
+                    let stats = ast_element_key_handler_stats(&key_events, actions, functions);
+                    if stats.supports_composite_management("listbox") {
+                        if let Some(&ctrl_id) = attrs_ref.get("aria-controls") {
+                            for id in ctrl_id.split_whitespace() {
+                                if !id.is_empty() {
+                                    out.static_control_ids.insert(id.to_owned());
+                                }
+                            }
+                        }
+                        if let Some(&expr) = dyn_ref.get("aria-controls")
+                            && let Some(key) = expr_ref_key_ast(expr)
+                        {
+                            out.dynamic_control_refs.insert(key);
+                        }
+                    }
+                }
+                if tag != "slot" {
+                    collect_ast_composite_controllers_into(children, actions, functions, out);
+                }
+            }
+            ast::Node::Outlet { children, .. } => {
+                collect_ast_composite_controllers_into(children, actions, functions, out);
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => match ast_const_bool(condition) {
+                Some(true) => {
+                    collect_ast_composite_controllers_into(yes, actions, functions, out);
+                }
+                Some(false) => {
+                    collect_ast_composite_controllers_into(no, actions, functions, out);
+                }
+                None => {
+                    let both = collect_ast_composite_controllers(yes, actions, functions)
+                        .intersect_with(&collect_ast_composite_controllers(no, actions, functions));
+                    out.static_control_ids.extend(both.static_control_ids);
+                    out.dynamic_control_refs.extend(both.dynamic_control_refs);
+                }
+            },
+            ast::Node::Each { .. } | ast::Node::Text { .. } => {}
+        }
+    }
+}
+
+fn collect_ast_composite_controllers(
+    nodes: &[ast::Node],
+    actions: &[ast::Action],
+    functions: &[ast::Function],
+) -> CompositeControllers {
+    let mut out = CompositeControllers::default();
+    collect_ast_composite_controllers_into(nodes, actions, functions, &mut out);
+    out
+}
+
+fn ir_composite_ancestor(
+    tag: &str,
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<String, ir::Expr>,
+    events: &BTreeMap<String, ir::Event>,
+    scope_path: &[usize],
+    actions: &[ir::Action],
+    controllers: &CompositeControllers,
+) -> Option<CompositeAncestor> {
+    let role = attrs.get("role").copied()?;
+    if !is_composite_container_role(role) {
+        return None;
+    }
+    let key_stats = ir_element_key_handler_stats(events, actions);
+    let managed_roving_keyboard = key_stats.supports_composite_management(role);
+    let focusable =
+        wodget_dom_vocab::is_interactive_html_tag(tag) || ir_has_reachable_focus(attrs, dynamic);
+    let own_activedescendant = focusable
+        && (attrs.contains_key("aria-activedescendant")
+            || dynamic.contains_key("aria-activedescendant"))
+        && managed_roving_keyboard;
+    let id_controlled = attrs
+        .get("id")
+        .is_some_and(|id| controllers.static_control_ids.contains(*id));
+    let ref_controlled = dynamic
+        .get("ref")
+        .and_then(|e| expr_ref_key_ir(e, scope_path))
+        .is_some_and(|k| controllers.dynamic_control_refs.contains(&k));
+    Some(CompositeAncestor {
+        role: role.to_owned(),
+        managed_roving_keyboard,
+        managed_activedescendant: own_activedescendant || id_controlled || ref_controlled,
+        container_key_stats: key_stats,
+    })
+}
+
+fn ast_composite_ancestor(
+    tag: &str,
+    attrs: &BTreeMap<&str, &str>,
+    dynamic: &BTreeMap<&str, &ast::Expr>,
+    key_events: &[(&str, &[ast::Expr])],
+    actions: &[ast::Action],
+    functions: &[ast::Function],
+    controllers: &CompositeControllers,
+) -> Option<CompositeAncestor> {
+    let role = attrs.get("role").copied()?;
+    if !is_composite_container_role(role) {
+        return None;
+    }
+    let key_stats = ast_element_key_handler_stats(key_events, actions, functions);
+    let managed_roving_keyboard = key_stats.supports_composite_management(role);
+    let focusable =
+        wodget_dom_vocab::is_interactive_html_tag(tag) || ast_has_reachable_focus(attrs, dynamic);
+    let own_activedescendant = focusable
+        && (attrs.contains_key("aria-activedescendant")
+            || dynamic.contains_key("aria-activedescendant"))
+        && managed_roving_keyboard;
+    let id_controlled = attrs
+        .get("id")
+        .is_some_and(|id| controllers.static_control_ids.contains(*id));
+    let ref_controlled = dynamic
+        .get("ref")
+        .and_then(|e| expr_ref_key_ast(e))
+        .is_some_and(|k| controllers.dynamic_control_refs.contains(&k));
+    Some(CompositeAncestor {
+        role: role.to_owned(),
+        managed_roving_keyboard,
+        managed_activedescendant: own_activedescendant || id_controlled || ref_controlled,
+        container_key_stats: key_stats,
+    })
+}
+
+/// Evaluates `A11Y_CLICKABLE_NON_INTERACTIVE` for a non-interactive HTML element
+/// with `on:click`. Returns `None` when keyboard operability is statically
+/// established, or `Some(message)` explaining the specific missing requirement.
+fn evaluate_clickable_non_interactive(
+    tag: &str,
+    role: Option<&str>,
+    reachable_focus: bool,
+    key_stats: KeyHandlerStats,
+    composite_ancestors: &[CompositeAncestor],
+) -> Option<String> {
+    let Some(role) = role else {
+        return Some(format!(
+            "non-interactive <{tag}> handles on:click without native button/link semantics or an interactive ARIA role"
+        ));
+    };
+
+    if is_composite_child_role(role) {
+        let matching = composite_ancestors
+            .iter()
+            .rev()
+            .find(|a| composite_container_matches_child(&a.role, role));
+        let Some(anc) = matching else {
+            return Some(format!(
+                "non-interactive <{tag} role=\"{role}\"> handles on:click outside a keyboard-managed composite container"
+            ));
+        };
+        if anc.managed_activedescendant {
+            return None;
+        }
+        let mut combined_keys = anc.container_key_stats;
+        combined_keys.merge(key_stats);
+        let roving_ok = reachable_focus
+            && (anc.managed_roving_keyboard
+                || combined_keys.supports_composite_management(&anc.role));
+        if roving_ok {
+            return None;
+        }
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> inside role=\"{}\" lacks verified keyboard focus management (roving tabindex or aria-activedescendant) and composite keyboard handling",
+            anc.role
+        ));
+    }
+
+    if !matches!(
+        role,
+        "button" | "link" | "checkbox" | "radio" | "switch" | "row"
+    ) {
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> handles on:click without interactive widget semantics"
+        ));
+    }
+
+    if !reachable_focus {
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> handles on:click without reachable keyboard focus (tabindex=\"0\" or roving tabindex)"
+        ));
+    }
+
+    if !key_stats.present {
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> handles on:click with focusability but no on:keydown keyboard activation handler"
+        ));
+    }
+
+    if !key_stats.has_effect {
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> has a no-op on:keydown handler that cannot activate the control"
+        ));
+    }
+
+    let activation_ok = match role {
+        "button" => key_stats.checks_enter && key_stats.checks_space,
+        "link" => key_stats.checks_enter,
+        "checkbox" | "switch" => key_stats.checks_space,
+        "radio" => key_stats.checks_space || key_stats.checks_arrows,
+        "row" => key_stats.checks_enter || key_stats.checks_space || key_stats.checks_arrows,
+        _ => false,
+    };
+    if !activation_ok {
+        return Some(format!(
+            "non-interactive <{tag} role=\"{role}\"> on:keydown handler does not statically verify required keyboard activation keys for role=\"{role}\""
+        ));
+    }
+
+    None
 }

@@ -1964,3 +1964,696 @@ app "InheritedAliasComputedValue" {
         "inherited alias must pass cleanly without false positive or unresolved: {ledger_inh:?}"
     );
 }
+
+#[test]
+fn p1_02_keyboard_operable_custom_controls_and_composite_patterns() {
+    // 1. role="button" + tabindex="0" + on:click WITHOUT on:keydown -> MUST FAIL (IR + AST)!
+    let focus_only_button = r#"
+app "FocusOnlyBtn" {
+  layout workspace;
+  actor main {
+    state count: number = 0;
+    action save() { set count = count + 1; }
+    view {
+      <div role="button" tabindex={0} on:click={save()}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(focus_only_button, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_diags, _) = analyse_ast(&parser::parse(focus_only_button).unwrap(), "en", true);
+    assert!(
+        ast_diags
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 2. role="button" + valid on:keydown (Enter/Space) WITHOUT reachable focus -> MUST FAIL!
+    let no_focus_button = r#"
+app "NoFocusBtn" {
+  layout workspace;
+  actor main {
+    state count: number = 0;
+    action save() { set count = count + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") { set count = count + 1; }
+    }
+    view {
+      <div role="button" on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(no_focus_button, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_diags2, _) = analyse_ast(&parser::parse(no_focus_button).unwrap(), "en", true);
+    assert!(
+        ast_diags2
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 3. Unrelated keydown handler (Escape only, or no-op) -> MUST FAIL!
+    let unrelated_keydown = r#"
+app "UnrelatedKeydown" {
+  layout workspace;
+  actor main {
+    state open: bool = true;
+    action save() { set open = false; }
+    action on_key(k: text) {
+      if (k == "Escape") { set open = false; }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(unrelated_keydown, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+    let (ast_diags3, _) = analyse_ast(&parser::parse(unrelated_keydown).unwrap(), "en", true);
+    assert!(
+        ast_diags3
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 4. Correct custom keyboard-accessible control (role + tabindex=0 + Enter & Space activation) -> PASS!
+    let valid_custom_btn = r#"
+app "ValidCustomBtn" {
+  layout workspace;
+  actor main {
+    state count: number = 0;
+    action save() { set count = count + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") { set count = count + 1; }
+    }
+    view {
+      <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(valid_custom_btn, &["main"])
+            .expect("valid custom keyboard-operable button must pass")
+            .tier1_static
+            .passed
+    );
+    let (ast_valid, _) = analyse_ast(&parser::parse(valid_custom_btn).unwrap(), "en", true);
+    assert!(
+        !ast_valid
+            .iter()
+            .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE")
+    );
+
+    // 5. ALL 7 standalone unmanaged composite roles MUST FAIL (no unconditional exemptions)!
+    for role in [
+        "option",
+        "treeitem",
+        "menuitem",
+        "menuitemcheckbox",
+        "menuitemradio",
+        "tab",
+        "gridcell",
+    ] {
+        let unmanaged = format!(
+            r#"app "UnmanagedRole" {{
+  layout workspace;
+  actor main {{
+    state n: number = 0;
+    action pick() {{ set n = n + 1; }}
+    view {{ <div role="{role}" on:click={{pick()}}>Item</div> }}
+  }}
+}}"#
+        );
+        let err = check_strict_wcag(&unmanaged, &["main"])
+            .err()
+            .unwrap_or_else(|| panic!("unmanaged role={role} must fail"));
+        assert_eq!(err.code, "A11Y_CLICKABLE_NON_INTERACTIVE", "role={role}");
+        let (ast_d, _) = analyse_ast(&parser::parse(&unmanaged).unwrap(), "en", true);
+        assert!(
+            ast_d
+                .iter()
+                .any(|d| d.code == "A11Y_CLICKABLE_NON_INTERACTIVE"),
+            "AST must also reject unmanaged role={role}"
+        );
+    }
+
+    // 6. Managed composite pattern (roving tabindex + container keyboard management) -> PASS!
+    let managed_roving = r#"
+app "ManagedRovingMenu" {
+  layout workspace;
+  actor main {
+    state active: number = 0;
+    state chosen: number = 0;
+    action pick(i: number) { set chosen = i; }
+    action on_menu_key(k: text) {
+      if (k == "ArrowDown") { set active = 1; }
+      if (k == "ArrowUp") { set active = 0; }
+      if (k == "Enter" || k == " ") { set chosen = active; }
+    }
+    view {
+      <div role="menu" aria-label="Actions" on:keydown={on_menu_key(event.key)}>
+        <div role="menuitem" tabindex={if active == 0 then 0 else -1} on:click={pick(0)}>Open</div>
+        <div role="menuitem" tabindex={if active == 1 then 0 else -1} on:click={pick(1)}>Close</div>
+      </div>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(managed_roving, &["main"])
+            .expect("managed roving-tabindex menu must pass")
+            .tier1_static
+            .passed
+    );
+
+    // 7. Keyboard support present in ONLY one reachable branch -> MUST FAIL!
+    let branch_missing_key = r#"
+app "BranchMissingKey" {
+  layout workspace;
+  actor main {
+    state ready: bool = true;
+    state count: number = 0;
+    action save() { set count = count + 1; }
+    action on_key(k: text) {
+      if (k == "Enter" || k == " ") { set count = count + 1; }
+    }
+    view {
+      {#if ready}
+        <div role="button" tabindex={0} on:click={save()} on:keydown={on_key(event.key)}>Save</div>
+      {:else}
+        <div role="button" tabindex={0} on:click={save()}>Save</div>
+      {/if}
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(branch_missing_key, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CLICKABLE_NON_INTERACTIVE"
+    );
+}
+
+#[test]
+fn p2_04_label_content_required_for_explicit_and_wrapping_labels() {
+    // 1. Empty explicit <label for={el}></label> -> FAIL (IR + AST)
+    let empty_explicit = r#"
+app "EmptyExplicitLabel" {
+  layout workspace;
+  actor main {
+    ref el: element_ref<text_input>;
+    state v: text = "";
+    view {
+      <label for={el}></label>
+      <input ref={el} type="text" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(empty_explicit, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+    let (ast_d1, _) = analyse_ast(&parser::parse(empty_explicit).unwrap(), "en", true);
+    assert!(ast_d1.iter().any(|d| d.code == "A11Y_CONTROL_LABEL"));
+
+    // 2. Empty wrapping <label><input ...></label> (even with placeholder/value!) -> FAIL (IR + AST)
+    let empty_wrap = r#"
+app "EmptyWrapLabel" {
+  layout workspace;
+  actor main {
+    state v: text = "Email";
+    view {
+      <label><input type="text" placeholder="Email" bind:value={v}></label>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(empty_wrap, &["main"]).unwrap_err().code,
+        "A11Y_CONTROL_LABEL"
+    );
+    let (ast_d2, _) = analyse_ast(&parser::parse(empty_wrap).unwrap(), "en", true);
+    assert!(ast_d2.iter().any(|d| d.code == "A11Y_CONTROL_LABEL"));
+
+    // 3. Whitespace-only label -> FAIL
+    let ws_label = r#"
+app "WhitespaceLabel" {
+  layout workspace;
+  actor main {
+    ref el: element_ref<text_input>;
+    state v: text = "";
+    view {
+      <label for={el}>   </label>
+      <input ref={el} type="text" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(ws_label, &["main"]).unwrap_err().code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 4. Decorative/hidden-only label (`aria-hidden="true"` / `hidden`) -> FAIL
+    let hidden_label = r#"
+app "HiddenOnlyLabel" {
+  layout workspace;
+  actor main {
+    ref el: element_ref<text_input>;
+    state v: text = "";
+    view {
+      <label for={el}><span aria-hidden="true">*</span><span hidden="true">Hidden</span></label>
+      <input ref={el} type="text" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(hidden_label, &["main"]).unwrap_err().code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 5. Label empty in one reachable branch -> FAIL
+    let branch_empty_label = r#"
+app "BranchEmptyLabel" {
+  layout workspace;
+  actor main {
+    ref el: element_ref<text_input>;
+    state show: bool = true;
+    state v: text = "";
+    view {
+      <label for={el}>{#if show}Email{/if}</label>
+      <input ref={el} type="text" bind:value={v}>
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(branch_empty_label, &["main"])
+            .unwrap_err()
+            .code,
+        "A11Y_CONTROL_LABEL"
+    );
+
+    // 6. Valid nested text label, multiple labels with one meaningful, and empty label + independent aria-label -> PASS!
+    let valid_labels = r#"
+app "ValidLabels" {
+  layout workspace;
+  actor main {
+    ref r1: element_ref<text_input>;
+    ref r2: element_ref<text_input>;
+    ref r3: element_ref<text_input>;
+    state v: text = "";
+    view {
+      <label for={r1}><span>Email Address</span></label>
+      <input ref={r1} type="text" bind:value={v}>
+      <label for={r2}></label>
+      <label for={r2}><span>Work Phone</span></label>
+      <input ref={r2} type="text" bind:value={v}>
+      <label for={r3}></label>
+      <input ref={r3} type="text" aria-label="Fallback Label" bind:value={v}>
+      <label><span>Nested Wrap</span><input type="text" bind:value={v}></label>
+    }
+  }
+}
+"#;
+    assert!(
+        check_strict_wcag(valid_labels, &["main"])
+            .expect("valid nested, multi-label, and aria-label controls must pass")
+            .tier1_static
+            .passed
+    );
+}
+
+#[test]
+fn p2_05_composed_layout_slot_heading_order_and_loop_iterations() {
+    // 1. Exact prompt example: layout h1 -> slot details h2 -> layout h3 PASSES with ordered, deduplicated headings!
+    let composed_ok = r#"
+app "ComposedHeadingsOk" {
+  layout workspace {
+    <main>
+      <h1>Workspace</h1>
+      <actor-slot name="details" />
+      <h3>Activity</h3>
+    </main>
+  }
+  actor details_actor {
+    view in details {
+      <h2>Details</h2>
+    }
+  }
+}
+"#;
+    let ledger_ok = check_strict_wcag(composed_ok, &["details_actor"])
+        .expect("layout h1 -> slot h2 -> layout h3 must pass");
+    assert!(ledger_ok.tier1_static.passed);
+    let levels: Vec<u8> = ledger_ok
+        .tier3_human_review
+        .headings
+        .iter()
+        .map(|h| h.level)
+        .collect();
+    assert_eq!(
+        levels,
+        vec![1, 2, 3],
+        "headings must appear in composed document order without duplicates"
+    );
+
+    // 2. Layout h1 -> slot h4 FAILS!
+    let slot_skip = r#"
+app "ComposedSlotSkip" {
+  layout workspace {
+    <main>
+      <h1>Workspace</h1>
+      <actor-slot name="details" />
+    </main>
+  }
+  actor details_actor {
+    view in details { <h4>Skipped</h4> }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(slot_skip, &["details_actor"])
+            .unwrap_err()
+            .code,
+        "A11Y_HEADING_ORDER"
+    );
+
+    // 3. Layout h1 -> conditionally empty slot h2 -> layout h3 FAILS on empty path!
+    let cond_empty_slot = r#"
+app "CondEmptySlot" {
+  layout workspace {
+    <main>
+      <h1>Workspace</h1>
+      <actor-slot name="details" />
+      <h3>Activity</h3>
+    </main>
+  }
+  actor details_actor {
+    state show: bool = true;
+    view in details {
+      {#if show}
+        <h2>Details</h2>
+      {/if}
+    }
+  }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(cond_empty_slot, &["details_actor"])
+            .unwrap_err()
+            .code,
+        "A11Y_HEADING_ORDER"
+    );
+
+    // 4. Consecutive slots with actor declaration order differing from layout order -> PASS!
+    let reordered_slots = r#"
+app "ReorderedSlots" {
+  layout workspace {
+    <main>
+      <actor-slot name="slot_a" />
+      <actor-slot name="slot_b" />
+    </main>
+  }
+  actor second {
+    view in slot_b { <h2>Second</h2> }
+  }
+  actor first {
+    view in slot_a { <h1>First</h1> }
+  }
+}
+"#;
+    let ledger_reord = check_strict_wcag(reordered_slots, &["second", "first"])
+        .expect("layout slot order must take precedence over actor declaration order");
+    assert_eq!(
+        ledger_reord
+            .tier3_human_review
+            .headings
+            .iter()
+            .map(|h| h.level)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // 5. Consecutive slots with invalid heading transition (h1 -> h3) -> FAIL!
+    let bad_consecutive = r#"
+app "BadConsecutiveSlots" {
+  layout workspace {
+    <main>
+      <actor-slot name="slot_a" />
+      <actor-slot name="slot_b" />
+    </main>
+  }
+  actor first { view in slot_a { <h1>First</h1> } }
+  actor second { view in slot_b { <h3>Skip</h3> } }
+}
+"#;
+    assert_eq!(
+        check_strict_wcag(bad_consecutive, &["first", "second"])
+            .unwrap_err()
+            .code,
+        "A11Y_HEADING_ORDER"
+    );
+
+    // 6. Multi-surface actor interleaved with layout headings -> PASS with zero duplicates!
+    let multi_surface = r#"
+app "MultiSurfaceHeadings" {
+  layout workspace {
+    <main>
+      <actor-slot name="top_slot" />
+      <actor-slot name="mid_slot" />
+      <h3>Summary</h3>
+    </main>
+  }
+  actor main {
+    view in top_slot { <h1>Top</h1> }
+    view in mid_slot { <h2>Mid</h2> }
+  }
+}
+"#;
+    let ledger_ms = check_strict_wcag(multi_surface, &["main"])
+        .expect("multi-surface actor heading order must compose cleanly");
+    assert_eq!(
+        ledger_ms
+            .tier3_human_review
+            .headings
+            .iter()
+            .map(|h| h.level)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    // 7. Repeated #each iteration heading transition (iteration 1 ends at h2, iteration 2 starts at h4 -> skip!)
+    let loop_iter_skip = r#"
+app "LoopIterSkip" {
+  layout workspace;
+  actor main {
+    state items: list<text> = ["a", "b"];
+    view {
+      <h1>Root</h1>
+      {#each items as item key item}
+        {#if item == "a"}
+          <h2>Section</h2>
+        {:else}
+          <h4>SkipAfterH2</h4>
+        {/if}
+      {/each}
+    }
+  }
+}
+"#;
+    let (_, ledger_loop) = check_default(loop_iter_skip, &["main"]);
+    assert_eq!(
+        ledger_loop
+            .tier1_static
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "A11Y_HEADING_ORDER")
+            .count(),
+        1,
+        "must detect cross-iteration heading skip exactly once without duplicates"
+    );
+}
+
+#[test]
+fn p2_07_strict_cli_reports_emit_error_severity_and_preserve_parity() {
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("wodget_p2_07_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let pol_path = tmp.join("policy.json");
+    std::fs::write(
+        &pol_path,
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_wodget");
+
+    // A. App with genuine violation (heading skip):
+    let bad_app = tmp.join("bad.wodget");
+    std::fs::write(
+        &bad_app,
+        r#"app "BadCli" { layout workspace; actor main { view { <h1>A</h1><h4>Skip</h4> } } }"#,
+    )
+    .unwrap();
+
+    // 1. Default mode with --a11y-report: exits 0, severity == "warning", require_wcag_aa == false.
+    let warn_rep = tmp.join("warn.json");
+    let out_warn = Command::new(bin)
+        .args([
+            "check",
+            "--a11y-report",
+            warn_rep.to_str().unwrap(),
+            bad_app.to_str().unwrap(),
+            pol_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out_warn.status.success());
+    let l_warn: WcagLedger =
+        serde_json::from_str(&std::fs::read_to_string(&warn_rep).unwrap()).unwrap();
+    assert!(!l_warn.require_wcag_aa);
+    assert_eq!(l_warn.tier1_static.violation_count, 1);
+    assert_eq!(l_warn.tier1_static.diagnostics[0].severity, "warning");
+
+    // 2. Strict mode WITHOUT report: exits non-zero.
+    let out_strict_no_rep = Command::new(bin)
+        .args([
+            "check",
+            "--require-wcag-aa",
+            bad_app.to_str().unwrap(),
+            pol_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_strict_no_rep.status.success());
+
+    // 3. Strict mode WITH report across ALL CLI build/check commands:
+    //    exits non-zero, writes report with `severity == "error"`, and publishes NO output dir!
+    for subcmd in [
+        "check",
+        "compile",
+        "compile-web",
+        "compile-wasm",
+        "compile-wasm-embed",
+    ] {
+        let rep = tmp.join(format!("strict-{subcmd}.json"));
+        let out_dir = tmp.join(format!("strict-out-{subcmd}"));
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            subcmd,
+            "--require-wcag-aa",
+            "--a11y-report",
+            rep.to_str().unwrap(),
+            bad_app.to_str().unwrap(),
+            pol_path.to_str().unwrap(),
+        ]);
+        if subcmd != "check" {
+            cmd.arg(out_dir.to_str().unwrap());
+        }
+        let res = cmd.output().unwrap();
+        assert!(
+            !res.status.success(),
+            "{subcmd} --require-wcag-aa --a11y-report must exit non-zero"
+        );
+        assert!(rep.is_file(), "{subcmd} must write report before failing");
+        if subcmd != "check" {
+            assert!(
+                !out_dir.exists(),
+                "{subcmd} must not publish output directory on WCAG failure"
+            );
+        }
+        let l: WcagLedger = serde_json::from_str(&std::fs::read_to_string(&rep).unwrap()).unwrap();
+        assert!(l.require_wcag_aa, "{subcmd}: require_wcag_aa must be true");
+        assert_eq!(l.tier1_static.violation_count, 1);
+        assert_eq!(
+            l.tier1_static.diagnostics[0].severity, "error",
+            "{subcmd}: strict report diagnostic must have error severity, not warning!"
+        );
+    }
+
+    // B. Strict mode with BOTH unresolved contrast AND a genuine violation:
+    let mixed_app = tmp.join("mixed.wodget");
+    std::fs::write(
+        &mixed_app,
+        r#"app "MixedCli" {
+  layout workspace;
+  tokens {
+    light { --text: #111111; --bg: #ffffff; }
+    dark { --text: currentColor; }
+  }
+  actor main { view { <h1>A</h1><h4>Skip</h4> } }
+}"#,
+    )
+    .unwrap();
+    let mixed_rep = tmp.join("mixed.json");
+    let res_mixed = Command::new(bin)
+        .args([
+            "check",
+            "--require-wcag-aa",
+            "--a11y-report",
+            mixed_rep.to_str().unwrap(),
+            mixed_app.to_str().unwrap(),
+            pol_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_mixed.status.success());
+    let l_mixed: WcagLedger =
+        serde_json::from_str(&std::fs::read_to_string(&mixed_rep).unwrap()).unwrap();
+    assert!(l_mixed.require_wcag_aa);
+    assert_eq!(l_mixed.tier1_static.violation_count, 1);
+    assert_eq!(l_mixed.tier1_static.diagnostics[0].severity, "error");
+    assert!(!l_mixed.tier3_human_review.unresolved_contrast.is_empty());
+
+    // C. Clean passing app under strict mode + report:
+    let good_app = tmp.join("good.wodget");
+    std::fs::write(
+        &good_app,
+        r#"app "GoodCli" { layout workspace; actor main { view { <h1>Ok</h1><h2>Sub</h2> } } }"#,
+    )
+    .unwrap();
+    let good_rep = tmp.join("good.json");
+    let res_good = Command::new(bin)
+        .args([
+            "check",
+            "--require-wcag-aa",
+            "--a11y-report",
+            good_rep.to_str().unwrap(),
+            good_app.to_str().unwrap(),
+            pol_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(res_good.status.success());
+    let l_good: WcagLedger =
+        serde_json::from_str(&std::fs::read_to_string(&good_rep).unwrap()).unwrap();
+    assert!(l_good.require_wcag_aa);
+    assert!(l_good.tier1_static.passed);
+    assert_eq!(l_good.tier1_static.violation_count, 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

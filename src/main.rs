@@ -793,7 +793,7 @@ fn write_and_enforce_a11y_report(
         return Ok(());
     };
     let mut out_ledger = ledger.clone();
-    out_ledger.require_wcag_aa = require_wcag_aa;
+    out_ledger.finalize_for_mode(require_wcag_aa);
     if let Some(parent) = report_path.parent()
         && !parent.as_os_str().is_empty()
     {
