@@ -238,9 +238,8 @@ impl FrameBuilder {
     }
 }
 
-fn broker_with_two_actors() -> Broker {
-    let mut broker = Broker::new();
-    let slots = encode_init_dom_slots(&InitDomSlotsInput {
+fn two_actor_slots() -> InitDomSlotsInput {
+    InitDomSlotsInput {
         actor_count: 2,
         slots: vec![
             DomSlotDecl {
@@ -257,9 +256,250 @@ fn broker_with_two_actors() -> Broker {
             },
         ],
         nested_pairs: Vec::new(),
-    });
+    }
+}
+
+fn broker_with_two_actors() -> Broker {
+    let mut broker = Broker::new();
+    let slots = encode_init_dom_slots(&two_actor_slots());
     assert_eq!(broker.init_dom_slots_bytes(&slots), STATUS_ADMITTED);
     broker
+}
+
+mod staged {
+    use super::*;
+    use fetch_broker_wasm::host_session::{Ack, Fault, HostSession};
+
+    fn success(applied: u32) -> Ack {
+        Ack {
+            applied,
+            failure: None,
+        }
+    }
+
+    #[test]
+    #[ignore = "paired native 6C.2 release measurements"]
+    fn benchmark_projection_and_finish() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut init = FrameBuilder::new();
+        init.mount_root(1, 0, "A")
+            .create_element(2, "div", false)
+            .insert_child(1, 2, 0);
+        for id in 3..1003 {
+            init.create_text(id, "row").insert_child(2, id, 0);
+        }
+        let init = init.build();
+        let mut moves = FrameBuilder::new();
+        for id in (4..1003).rev() {
+            moves.insert_child(2, id, id - 1);
+        }
+        for (name, frame) in [
+            ("small", FrameBuilder::new().set_text(3, "new").build()),
+            (
+                "text256k",
+                FrameBuilder::new()
+                    .set_text(3, &"x".repeat(256 * 1024))
+                    .build(),
+            ),
+            ("reorder", moves.build()),
+            ("remove", FrameBuilder::new().remove_node(2).build()),
+        ] {
+            let mut samples = [Vec::new(), Vec::new()];
+            let mut bytes = 0;
+            for round in 0..110 {
+                let mut immediate = broker_with_two_actors();
+                let mut staged = HostSession::bind(1, two_actor_slots()).unwrap();
+                let owner = staged.binding(0).unwrap();
+                assert_eq!(immediate.validate_frame_bytes(0, &init), 1);
+                let initial = staged.prepare(owner, 1, &init).unwrap();
+                staged
+                    .finish(initial.ticket, success(initial.count))
+                    .unwrap();
+                for side in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    if side == 0 {
+                        assert_eq!(black_box(immediate.validate_frame_bytes(0, &frame)), 1);
+                    } else {
+                        let data = black_box(staged.prepare(owner, 2, &frame)).unwrap();
+                        bytes = data.commands.len();
+                        black_box(staged.finish(data.ticket, success(data.count))).unwrap();
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    if round >= 10 {
+                        samples[side].push(elapsed);
+                    }
+                }
+                let reference = immediate.dom_state().unwrap();
+                assert_eq!(reference.node_count(), staged.dom().node_count());
+                assert_eq!(
+                    reference.child_count_in_actor(0, 2),
+                    staged.dom().child_count_in_actor(0, 2)
+                );
+            }
+            let timings = samples.map(|mut ns| {
+                ns.sort_unstable();
+                (ns[49], ns[94])
+            });
+            println!(
+                "{name}: frame={} projection={bytes} immediate/staged ns (p50,p95)={timings:?}",
+                frame.len()
+            );
+        }
+    }
+
+    fn mount(actor: u32) -> Vec<u8> {
+        FrameBuilder::new()
+            .mount_root(1, actor, "main")
+            .create_element(7, "div", false)
+            .create_text(8, "child")
+            .insert_child(7, 8, 0)
+            .insert_child(1, 7, 0)
+            .fetch_effect(9, actor, 0, "list")
+            .build()
+    }
+
+    #[test]
+    fn projected_text_uses_only_validated_snapshot_ranges() {
+        let mut session = HostSession::bind(5, two_actor_slots()).unwrap();
+        let owner = session.binding(0).unwrap();
+        let value = "é".repeat(512);
+        let input = FrameBuilder::new()
+            .mount_root(1, 0, "A")
+            .create_text(2, &value)
+            .set_text(2, "x")
+            .set_text(2, &value)
+            .build();
+        let batch = session.prepare(owner, 1, &input).unwrap();
+        let mut rest = batch.commands.as_slice();
+        for (index, tag) in [0u16, 258, 3, 259].into_iter().enumerate() {
+            assert_eq!(&rest[..2], &tag.to_le_bytes());
+            let len = u32::from_le_bytes(rest[2..6].try_into().unwrap()) as usize;
+            assert_eq!(&rest[6..10], &(index as u32).to_le_bytes());
+            if tag > 255 {
+                assert_eq!(len, 16);
+                let offset = u32::from_le_bytes(rest[14..18].try_into().unwrap()) as usize;
+                let bytes = u32::from_le_bytes(rest[18..22].try_into().unwrap()) as usize;
+                assert_eq!(&input[offset..offset + bytes], value.as_bytes());
+            }
+            rest = &rest[6 + len..];
+        }
+        assert!(rest.is_empty());
+        session.finish(batch.ticket, success(4)).unwrap();
+    }
+
+    #[test]
+    fn publication_requires_exactly_one_matching_ticket() {
+        let mut session = HostSession::bind(42, two_actor_slots()).unwrap();
+        let a = session.binding(0).unwrap();
+        let b = session.binding(1).unwrap();
+        let mut bytes = mount(0);
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&23u32.to_le_bytes());
+        let batch = session.prepare(a, 1, &bytes).unwrap();
+        assert_eq!(session.dom().node_count(), 0);
+        assert_eq!(batch.count, 5);
+        assert!(!batch.commands.windows(4).any(|w| w == b"list"));
+        assert_eq!(session.prepare(b, 1, &mount(1)), Err(Fault::Busy));
+        let mut wrong = batch.ticket;
+        wrong.binding = b;
+        assert_eq!(session.finish(wrong, success(5)), Err(Fault::Stale));
+        let published = session.finish(batch.ticket, success(5)).unwrap();
+        assert_eq!(published.telemetry[6], 23);
+        assert_eq!(published.effect_count, 1);
+        assert_eq!(session.dom().child_count_in_actor(0, 7), 1);
+        assert_eq!(session.prepare(a, 1, &bytes), Err(Fault::Stale));
+        assert_eq!(session.finish(batch.ticket, success(5)), Err(Fault::Stale));
+        let remove = FrameBuilder::new().remove_node(7).build();
+        let batch = session.prepare(a, 2, &remove).unwrap();
+        assert_eq!(session.dom().node_count(), 3);
+        // tag, body length, source index, root id, count, released ids
+        assert_eq!(
+            batch.commands,
+            [
+                9, 0, 20, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0
+            ]
+        );
+        session.finish(batch.ticket, success(1)).unwrap();
+        assert_eq!(session.dom().node_count(), 1);
+    }
+
+    #[test]
+    fn every_partial_write_fences_only_the_producer() {
+        for index in 0..5 {
+            let mut session = HostSession::bind(1, two_actor_slots()).unwrap();
+            let a = session.binding(0).unwrap();
+            let b = session.binding(1).unwrap();
+            let other = session.prepare(b, 1, &mount(1)).unwrap();
+            session.finish(other.ticket, success(5)).unwrap();
+            let batch = session.prepare(a, 1, &mount(0)).unwrap();
+            assert_eq!(
+                session.finish(
+                    batch.ticket,
+                    Ack {
+                        applied: index,
+                        failure: Some((index, -7))
+                    }
+                ),
+                Err(Fault::ApplyFailed { index, code: -7 })
+            );
+            assert_eq!(session.finish(batch.ticket, success(5)), Err(Fault::Stale));
+            assert_eq!(session.binding(0), None);
+            assert_eq!(session.dom().node_count(), 3);
+            let text = FrameBuilder::new().set_text(8, "next").build();
+            let next = session.prepare(b, 2, &text).unwrap();
+            session.finish(next.ticket, success(1)).unwrap();
+        }
+    }
+
+    #[test]
+    fn disposal_and_bad_prefix_never_publish() {
+        for dispose in [true, false] {
+            let mut session = HostSession::bind(99, two_actor_slots()).unwrap();
+            let a = session.binding(0).unwrap();
+            let batch = session.prepare(a, 1, &mount(0)).unwrap();
+            if dispose {
+                assert!(session.retire(a));
+            } else {
+                assert_eq!(
+                    session.finish(batch.ticket, success(4)),
+                    Err(Fault::InvalidAck)
+                );
+            }
+            assert!(!session.retire(a));
+            assert_eq!(session.finish(batch.ticket, success(5)), Err(Fault::Stale));
+            assert_eq!(session.dom().node_count(), 0);
+        }
+    }
+
+    #[test]
+    fn rejected_frames_match_immediate_error_and_never_publish() {
+        let mut truncated = mount(0);
+        truncated.pop();
+        let mut trailing = mount(0);
+        trailing.push(0);
+        let bad_effect = FrameBuilder::new()
+            .mount_root(1, 0, "a")
+            .fetch_effect(9, 1, 0, "list")
+            .build();
+        let bad_patch = FrameBuilder::new()
+            .mount_root(1, 0, "a")
+            .create_element(2, "script", false)
+            .build();
+        for bytes in [truncated, trailing, bad_effect, bad_patch] {
+            let mut reference = broker_with_two_actors();
+            let code = reference.validate_frame_bytes(0, &bytes);
+            let index = u32::from_le_bytes(reference.output()[5..9].try_into().unwrap());
+            let mut session = HostSession::bind(1, two_actor_slots()).unwrap();
+            let a = session.binding(0).unwrap();
+            assert_eq!(
+                session.prepare(a, 1, &bytes),
+                Err(Fault::InvalidFrame { code, index })
+            );
+            assert!(session.binding(0).is_none());
+            assert_eq!(session.dom().node_count(), 0);
+        }
+    }
 }
 
 #[test]

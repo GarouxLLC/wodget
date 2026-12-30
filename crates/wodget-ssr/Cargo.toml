@@ -11,6 +11,9 @@ description = "Program-agnostic chunked HTML streaming SSR host for Wodget WebAs
 name = "wodget_ssr"
 path = "src/lib.rs"
 
+[features]
+candidate-host = []
+
 [[bin]]
 name = "wodget-ssr"
 path = "src/main.rs"

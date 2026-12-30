@@ -17,6 +17,8 @@ mod documents;
 mod drag;
 mod force_graph;
 mod history;
+#[doc(hidden)]
+pub mod host;
 mod hydrate;
 mod legacy;
 #[cfg(feature = "minify-js")]

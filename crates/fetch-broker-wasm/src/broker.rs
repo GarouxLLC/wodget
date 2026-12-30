@@ -153,6 +153,7 @@ impl HostOpSession {
 /// Safe Rust broker state with owned input/output linear-memory scratch buffers.
 #[derive(Default)]
 pub struct Broker {
+    host: crate::host_wire::Channel,
     session: Option<Session>,
     relay_session: Option<RelaySession>,
     host_op_session: Option<HostOpSession>,
@@ -166,6 +167,7 @@ pub struct Broker {
 impl Broker {
     pub const fn new() -> Self {
         Self {
+            host: crate::host_wire::Channel::new(),
             session: None,
             relay_session: None,
             host_op_session: None,
@@ -178,7 +180,37 @@ impl Broker {
     }
 
     pub fn dom_state(&self) -> Option<&DomBrokerState> {
-        self.dom_state.as_ref()
+        self.dom_state.as_ref().or_else(|| self.host.dom())
+    }
+
+    pub fn reserve_host_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > crate::host_wire::MAX_REQUEST_BYTES {
+            return None;
+        }
+        if len > self.input.len() {
+            self.input.try_reserve(len - self.input.len()).ok()?;
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
+    pub fn host_step_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        let Some(bytes) = self.input.get(..len) else {
+            return ERR_BAD_INPUT_LEN;
+        };
+        if self.dom_state.is_some() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
+        self.host.step(bytes, &mut self.output)
+    }
+
+    pub fn host_step_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.output.clear();
+        if self.dom_state.is_some() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
+        self.host.step(bytes, &mut self.output)
     }
 
     pub fn reserve_wfrm_input(&mut self, len: usize) -> Option<*mut u8> {
@@ -249,6 +281,7 @@ impl Broker {
 
     pub fn reset(&mut self) -> i32 {
         self.output.clear();
+        self.host = crate::host_wire::Channel::new();
         self.relay_session = None;
         self.host_op_session = None;
         self.replay_ops = None;
@@ -1058,6 +1091,9 @@ impl Broker {
 
     pub fn init_dom_slots_bytes(&mut self, bytes: &[u8]) -> i32 {
         self.output.clear();
+        if self.host.is_bound() {
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         self.dom_state = None;
         let input = match dom_broker::decode_init_dom_slots(bytes) {
             Ok(v) => v,
@@ -1077,6 +1113,10 @@ impl Broker {
     }
 
     pub fn init_dom_slots_from_input(&mut self, len: usize) -> i32 {
+        if self.host.is_bound() {
+            self.output.clear();
+            return crate::host_wire::ERR_PROTOCOL;
+        }
         let bytes = match self.input_slice(len) {
             Ok(s) => s.to_vec(),
             Err(code) => {

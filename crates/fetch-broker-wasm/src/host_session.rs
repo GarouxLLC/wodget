@@ -1,0 +1,282 @@
+//! A synchronous DOM handoff. No callbacks or borrowed WASM input survive prepare.
+//! The session exclusively owns its DOM namespace table, so immediate validation
+//! cannot change the base of a pending delta.
+
+use crate::dom_broker::{
+    DomBrokerState, InitDomSlotsInput, MAX_TRACKED_NODES, MAX_WFRM_BYTES, MAX_WFRM_PATCHES,
+    OP_REMOVE_NODE, PreparedFrame,
+};
+use crate::wire::ERR_LIMIT_EXCEEDED;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    pub epoch: u64,
+    pub actor: u32,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    pub binding: Binding,
+    pub turn: u64,
+    pub serial: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fault {
+    Stale,
+    Busy,
+    Exhausted,
+    InvalidFrame { code: i32, index: u32 },
+    ApplyFailed { index: u32, code: i32 },
+    InvalidAck,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Batch {
+    pub ticket: Ticket,
+    pub count: u32,
+    pub commands: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub count: u32,
+    pub telemetry: [u32; 7],
+    pub effect_count: u32,
+    // Only the broker's effect coordinator should consume these bytes.
+    pub(crate) intents: Vec<u8>,
+}
+
+struct Pending {
+    ticket: Ticket,
+    frame: PreparedFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ack {
+    pub applied: u32,
+    pub failure: Option<(u32, i32)>,
+}
+
+#[derive(Clone)]
+struct Actor {
+    generation: u64,
+    next_turn: u64,
+}
+
+pub struct HostSession {
+    epoch: u64,
+    serial: u64,
+    actors: Vec<Actor>,
+    dom: DomBrokerState,
+    pending: Option<Pending>,
+}
+
+impl HostSession {
+    pub fn bind(epoch: u64, slots: InitDomSlotsInput) -> Result<Self, i32> {
+        let dom = DomBrokerState::new(slots)?;
+        let actors = vec![
+            Actor {
+                generation: 1,
+                next_turn: 1
+            };
+            dom.actor_count()
+        ];
+        Ok(Self {
+            epoch,
+            serial: 0,
+            actors,
+            dom,
+            pending: None,
+        })
+    }
+
+    pub fn dom(&self) -> &DomBrokerState {
+        &self.dom
+    }
+
+    pub fn binding(&self, actor: u32) -> Option<Binding> {
+        let slot = self.actors.get(actor as usize)?;
+        self.dom.is_actor_live(actor as usize).then_some(Binding {
+            epoch: self.epoch,
+            actor,
+            generation: slot.generation,
+        })
+    }
+
+    pub fn retire(&mut self, binding: Binding) -> bool {
+        if self.binding(binding.actor) != Some(binding) {
+            return false;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.ticket.binding == binding)
+        {
+            self.pending = None;
+        }
+        self.dom.retire_actor(binding.actor as usize);
+        self.dom.reset_actor_dom(binding.actor);
+        true
+    }
+
+    pub fn prepare(&mut self, binding: Binding, turn: u64, bytes: &[u8]) -> Result<Batch, Fault> {
+        self.prepare_with(binding, turn, bytes, Projection::default())
+    }
+
+    pub(crate) fn prepare_fixture(
+        &mut self,
+        binding: Binding,
+        turn: u64,
+        bytes: &[u8],
+    ) -> Result<Batch, Fault> {
+        self.prepare_with(
+            binding,
+            turn,
+            bytes,
+            Projection {
+                fixture: true,
+                ..Projection::default()
+            },
+        )
+    }
+
+    fn prepare_with(
+        &mut self,
+        binding: Binding,
+        turn: u64,
+        bytes: &[u8],
+        mut projection: Projection,
+    ) -> Result<Batch, Fault> {
+        let idx = binding.actor as usize;
+        if self.binding(binding.actor) != Some(binding) || self.actors[idx].next_turn != turn {
+            return Err(Fault::Stale);
+        }
+        if self.pending.is_some() {
+            return Err(Fault::Busy);
+        }
+        if self.serial == u64::MAX || turn == u64::MAX {
+            self.retire(binding);
+            return Err(Fault::Exhausted);
+        }
+        let require_adopted = self.dom.has_adopted_in_ns(binding.actor);
+        let frame = match self.dom.prepare_frame(
+            binding.actor,
+            bytes,
+            require_adopted,
+            Some(&mut projection),
+        ) {
+            Ok(f) => f,
+            Err((code, index)) => {
+                self.retire(binding);
+                return Err(Fault::InvalidFrame { code, index });
+            }
+        };
+        self.serial += 1;
+        let ticket = Ticket {
+            binding,
+            turn,
+            serial: self.serial,
+        };
+        let count = frame.patch_count;
+        self.pending = Some(Pending { ticket, frame });
+        Ok(Batch {
+            ticket,
+            count,
+            commands: projection.bytes,
+        })
+    }
+
+    pub fn finish(&mut self, ticket: Ticket, result: Ack) -> Result<Publication, Fault> {
+        let current = self
+            .pending
+            .take_if(|p| p.ticket == ticket)
+            .ok_or(Fault::Stale)?;
+        let frame = current.frame;
+        if result.failure.is_some() || result.applied != frame.patch_count {
+            self.retire(ticket.binding);
+            return match result.failure {
+                Some((index, code)) if index == result.applied && index < frame.patch_count => {
+                    Err(Fault::ApplyFailed { index, code })
+                }
+                _ => Err(Fault::InvalidAck),
+            };
+        }
+        frame.delta.commit(&mut self.dom);
+        self.actors[ticket.binding.actor as usize].next_turn += 1;
+        Ok(Publication {
+            count: frame.patch_count,
+            telemetry: frame.telemetry,
+            effect_count: frame.effect_count,
+            intents: frame.intents,
+        })
+    }
+}
+
+// The envelope adds a u16 tag, a u32 length and source index, and at most one
+// release count per patch. A node can be released only once unless recreated.
+// At most MAX_TRACKED_NODES old and MAX_WFRM_PATCHES new nodes can be released.
+pub const MAX_COMMAND_BYTES: usize =
+    MAX_WFRM_BYTES + 14 * MAX_WFRM_PATCHES + 4 * (MAX_TRACKED_NODES + MAX_WFRM_PATCHES);
+
+#[derive(Default)]
+pub(crate) struct Projection {
+    pub(crate) fixture: bool,
+    bytes: Vec<u8>,
+}
+
+impl Projection {
+    pub(crate) fn command(
+        &mut self,
+        index: u32,
+        tag: u8,
+        start: usize,
+        operands: &[u8],
+        releases: &[u32],
+    ) -> Result<(), i32> {
+        if self.fixture && !matches!(tag, 0..=3 | 7..=9) {
+            return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
+        }
+        let extra = if tag == OP_REMOVE_NODE {
+            4 + releases.len() * 4
+        } else {
+            0
+        };
+        // Only directly validated text operands use ranges. Preserve the
+        // original node ID and never ask the executor to interpret a patch.
+        use crate::dom_broker::{OP_CREATE_TEXT, OP_SET_TEXT};
+        use wodget_dom_vocab::host::{MIN_TEXT_REF_BYTES, TEXT_REF};
+        let by_ref =
+            matches!(tag, OP_CREATE_TEXT | OP_SET_TEXT) && operands.len() >= 8 + MIN_TEXT_REF_BYTES;
+        let wire_tag = u16::from(tag) | if by_ref { TEXT_REF } else { 0 };
+        let body = 4 + if by_ref { 12 } else { operands.len() + extra };
+        let size = body + 6;
+        if size > MAX_COMMAND_BYTES - self.bytes.len() {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        self.bytes
+            .try_reserve(size)
+            .map_err(|_| ERR_LIMIT_EXCEEDED)?;
+        self.bytes.extend_from_slice(&wire_tag.to_le_bytes());
+        self.bytes.extend_from_slice(&(body as u32).to_le_bytes());
+        self.bytes.extend_from_slice(&index.to_le_bytes());
+        if by_ref {
+            // The frame length and all positions fit in MAX_WFRM_BYTES.
+            self.bytes.extend_from_slice(&operands[..4]);
+            self.bytes
+                .extend_from_slice(&((start + 8) as u32).to_le_bytes());
+            self.bytes.extend_from_slice(&operands[4..8]);
+        } else {
+            self.bytes.extend_from_slice(operands);
+        }
+        if tag == OP_REMOVE_NODE {
+            self.bytes
+                .extend_from_slice(&(releases.len() as u32).to_le_bytes());
+            for id in releases {
+                self.bytes.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}

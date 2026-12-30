@@ -10,6 +10,10 @@ description = "Zero-dependency WebAssembly C-ABI unified broker wrapping fetch-b
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# 6C.2 fixture builds only. Production shells continue using the 6B exports.
+candidate-host = []
+
 [dependencies]
 actor-broker-checked = { path = "../actor-broker-checked" }
 fetch-boundary-checked = { path = "../fetch-boundary-checked" }

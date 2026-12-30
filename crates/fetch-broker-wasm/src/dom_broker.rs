@@ -391,6 +391,20 @@ impl DomBrokerState {
         bytes: &[u8],
         require_adopted: bool,
     ) -> Result<u32, (i32, u32)> {
+        let frame = self.prepare_frame(actor_idx, bytes, require_adopted, None)?;
+        frame.delta.commit(self);
+        Ok(frame.patch_count)
+    }
+
+    /// Both host protocols run this same validation walk. The optional projection
+    /// is private scratch until the final byte (including telemetry) is admitted.
+    pub(crate) fn prepare_frame(
+        &self,
+        actor_idx: u32,
+        bytes: &[u8],
+        require_adopted: bool,
+        mut projection: Option<&mut crate::host_session::Projection>,
+    ) -> Result<PreparedFrame, (i32, u32)> {
         if bytes.len() > MAX_WFRM_BYTES {
             return Err((ERR_LIMIT_EXCEEDED, 0));
         }
@@ -411,32 +425,62 @@ impl DomBrokerState {
         }
         let patch_count = dec.read_count(MAX_WFRM_PATCHES).map_err(|c| (c, 0))?;
         let mut overlay = StagedDomOverlay::new(self, actor_idx, false);
+        overlay.collect_releases = projection.is_some();
 
         for op_idx in 0..patch_count {
             let idx_u32 = u32::try_from(op_idx).unwrap_or(u32::MAX);
             let op = dec.read_u8().map_err(|c| (c, idx_u32))?;
+            let start = dec.pos;
             validate_patch_op(actor_idx, op, require_adopted, &mut dec, &mut overlay)
                 .map_err(|code| (code, idx_u32))?;
             if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
                 return Err((ERR_LIMIT_EXCEEDED, idx_u32));
             }
+            if let Some(p) = projection.as_deref_mut() {
+                p.command(
+                    idx_u32,
+                    op,
+                    start,
+                    &bytes[start..dec.pos],
+                    &overlay.releases,
+                )
+                .map_err(|code| (code, idx_u32))?;
+                overlay.releases.clear();
+            }
         }
 
         // Structurally validate effects and telemetry + enforce zero trailing bytes.
         let effect_count = dec.read_count(MAX_VEC_LEN).map_err(|c| (c, 0))?;
+        let effect_start = dec.pos;
         for ef_idx in 0..effect_count {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
+            let start = dec.pos;
             validate_effect_intent(actor_idx, self, &mut dec).map_err(|c| (c, idx_u32))?;
+            if projection.as_ref().is_some_and(|p| p.fixture) && bytes[start] != EFFECT_TIMER {
+                return Err((ERR_DOM_UNSUPPORTED_OP, idx_u32));
+            }
         }
-        // 7 u32 telemetry counters.
-        for _ in 0..7 {
-            dec.read_u32().map_err(|c| (c, 0))?;
+        let effect_end = dec.pos;
+        let mut telemetry = [0; 7];
+        for counter in &mut telemetry {
+            *counter = dec.read_u32().map_err(|c| (c, 0))?;
         }
         dec.finish().map_err(|c| (c, 0))?;
 
-        let delta = overlay.into_delta();
-        delta.commit(self);
-        Ok(u32::try_from(patch_count).unwrap_or(u32::MAX))
+        let mut intents = Vec::new();
+        if projection.is_some() {
+            intents
+                .try_reserve_exact(effect_end - effect_start)
+                .map_err(|_| (ERR_LIMIT_EXCEEDED, 0))?;
+            intents.extend_from_slice(&bytes[effect_start..effect_end]);
+        }
+        Ok(PreparedFrame {
+            delta: overlay.into_delta(),
+            patch_count: patch_count as u32,
+            effect_count: effect_count as u32,
+            intents,
+            telemetry,
+        })
     }
 
     /// Validates an SSR walked slot subtree atomically against closed DOM vocabulary,
@@ -626,6 +670,8 @@ impl DomBrokerState {
 }
 
 struct StagedDomOverlay<'a> {
+    collect_releases: bool,
+    releases: Vec<u32>,
     base: &'a DomBrokerState,
     base_ns: Option<&'a ActorDomNs>,
     base_total_nodes: usize,
@@ -645,6 +691,8 @@ struct StagedDomOverlay<'a> {
 impl<'a> StagedDomOverlay<'a> {
     fn new(base: &'a DomBrokerState, ns: u32, mark_adopted: bool) -> Self {
         Self {
+            collect_releases: false,
+            releases: Vec::new(),
             base,
             base_ns: base.namespaces.get(&ns),
             base_total_nodes: base.total_nodes,
@@ -875,6 +923,9 @@ impl<'a> StagedDomOverlay<'a> {
             self.clear_children_of(cur);
             if self.get_node(cur).is_some() {
                 self.net_node_delta -= 1;
+                if self.collect_releases {
+                    self.releases.push(cur);
+                }
             }
             self.upserted.remove(&cur);
             self.removed.insert(cur);
@@ -899,7 +950,15 @@ impl<'a> StagedDomOverlay<'a> {
     }
 }
 
-struct StagedDomDelta {
+pub(crate) struct PreparedFrame {
+    pub(crate) delta: StagedDomDelta,
+    pub(crate) patch_count: u32,
+    pub(crate) effect_count: u32,
+    pub(crate) intents: Vec<u8>,
+    pub(crate) telemetry: [u32; 7],
+}
+
+pub(crate) struct StagedDomDelta {
     ns: u32,
     mark_adopted: bool,
     upserted: BTreeMap<u32, TrackedNode>,
@@ -913,7 +972,7 @@ struct StagedDomDelta {
 }
 
 impl StagedDomDelta {
-    fn commit(self, base: &mut DomBrokerState) {
+    pub(crate) fn commit(self, base: &mut DomBrokerState) {
         let ns_state = base.namespaces.entry(self.ns).or_default();
 
         for p in self.cleared_parents {

@@ -1,0 +1,47 @@
+//! Candidate browser command schema shared by the Rust broker and JS emitter.
+//! u = u32, b = bool byte, y = byte, s = UTF-8, v = tagged property,
+//! r = counted vector of release IDs. Order matches the validated patch operands.
+
+pub const VERSION: u16 = 1;
+pub const MAGIC: [u8; 4] = *b"WHST";
+pub const BIND: u16 = 1;
+pub const PREPARE: u16 = 2;
+pub const FINISH: u16 = 3;
+pub const OBSERVE: u16 = 4;
+pub const DISPOSE: u16 = 5;
+pub const ADOPT: u16 = 6;
+
+pub const BOUND: u16 = 101;
+pub const APPLY: u16 = 102;
+pub const INSPECT: u16 = 103;
+pub const WORK: u16 = 104;
+pub const RETIRE: u16 = 105;
+pub const STALE: u16 = 106;
+pub const REJECT: u16 = 107;
+pub const CLEANUP: u16 = 108;
+
+/// Large text uses (node, byte offset, length) into the host-owned input
+/// snapshot. Its lifetime ends at synchronous batch decode.
+pub const TEXT_REF: u16 = 0x100;
+pub const MIN_TEXT_REF_BYTES: usize = 1024;
+
+pub const COMMANDS: [&str; 18] = [
+    "uus",    // MountRoot
+    "usb",    // CreateElement
+    "us",     // CreateText
+    "us",     // SetText
+    "uss",    // SetAttr
+    "us",     // RemoveAttr
+    "uv",     // SetProp
+    "usuy",   // SetEventListener
+    "uuu",    // InsertChild
+    "ur",     // RemoveNode
+    "ubb",    // SyncDialog
+    "ub",     // SyncPopover
+    "ub",     // FocusNode
+    "usus",   // SyncHost
+    "uusu",   // BindRoot
+    "uuuysu", // BindNode
+    "uuss",   // MountSlotRoot
+    "uussu",  // BindSlotRoot
+];

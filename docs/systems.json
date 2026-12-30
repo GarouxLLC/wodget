@@ -45,6 +45,28 @@
       ]
     },
     {
+      "id": "PRE-STAGE-6C-HOST-SESSION",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/pre-stage-6c-dom-shell-spec.md",
+        "docs/pre-stage-6c-benchmarks.md",
+        "crates/wodget-dom-vocab/src/host.rs",
+        "crates/fetch-broker-wasm/Cargo.toml",
+        "crates/fetch-broker-wasm/src/lib.rs",
+        "crates/fetch-broker-wasm/src/broker.rs",
+        "crates/fetch-broker-wasm/src/host_session.rs",
+        "crates/fetch-broker-wasm/src/host_wire.rs",
+        "crates/fetch-broker-wasm/src/dom_broker.rs",
+        "crates/fetch-broker-wasm/tests/dom_hydration_broker.rs",
+        "crates/fetch-broker-wasm/tests/host_wire.rs",
+        "src/backends/wasm/dom_shell/host.rs",
+        "crates/wodget-ssr/Cargo.toml",
+        "crates/wodget-ssr/tests/pre_stage6_browser.rs",
+        "crates/wodget-ssr/tests/pre_stage6_browser/host.rs"
+      ]
+    },
+    {
       "id": "PRE-STAGE-6-DOM-FREEZE",
       "level": "C1",
       "paths": [

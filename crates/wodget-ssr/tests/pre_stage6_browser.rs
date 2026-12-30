@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "candidate-host")]
+#[path = "pre_stage6_browser/host.rs"]
+mod host;
+
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

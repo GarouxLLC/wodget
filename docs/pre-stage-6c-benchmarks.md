@@ -1,0 +1,85 @@
+# Pre-Stage 6C implementation evidence
+
+This is an in-progress C1 record for the [implementation specification](pre-stage-6c-dom-shell-spec.md). Promotion is pending. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+
+## 6C.0 baseline
+
+The implementation worktree starts at `d0a3b10`. The [6B measurements](pre-stage-6b-benchmarks.md) record 130,156 minified bytes and 38,177 gzip bytes for mask `0x1000`, and 187,235 minified bytes and 52,151 gzip bytes for `0x1800`. These are historical numbers. Use matched local rebuilds for deltas.
+
+The local pre-change build used rustc 1.99.1 on Windows and `cargo build --locked --release --target wasm32-wasip1` from each individual crate. The SSR browser driver reads the actor and broker under the respective crate targets. It stages those files in a runtime directory. The digest of an artifact loaded through a catalog must be checked separately from embedded default pins.
+
+| Artifact | Local bytes | SHA-256 |
+|---|---:|---|
+| actor_wasm_runtime.wasm | 682,948 | `8db149ee2edc920a80f2254764dde90e470667fd77fc04eec889ea109a8246b0` |
+| fetch_broker_wasm.wasm | 311,533 | `4f4d710ae8ad8f1b87caba08fadc9f735d5cbf53f38eaa882631a431fa2ad048` |
+| gateway_capability_wasm.wasm | 113,082 | `0eca318ab4505b38401acc3aa7d181f62a73790859b5df104fdedf7f2ef3cb32` |
+
+The broker differs from the recorded 6B artifact (312,317 bytes). Preserve both identities until the build configuration and pin provenance have been reconciled. The first browser run lacked the unknown-unknown broker and document artifacts, and could not connect to Chromium in the sandbox. Exclude that run from timing comparisons.
+
+### Reference paths to exercise
+
+All paths below refer to the original isolated Rust emitter fragments under `src/backends/wasm/dom_shell/`. Masks identify representative cases. Check the actual emitted profile in each run. Capture actor binding, turn, intended work, ordinal result, applied count, published telemetry and remaining handles. Do not record user payloads or credentials.
+
+| Entry points | Scenario and expected order | Owner after migration |
+|---|---|---|
+| `core.rs` mount helpers and `applyFrameForActor` | CSR 0x1000, initial mount before listener activation, headless and per-slot roots | Host session and DOM executor |
+| `installDomListener`, `dispatchJsonEventForActor`, queued strict events | Click and native validation in 0x1000, held edit replay in 0x1800. Apply synchronous flags before frame application. | Browser event capture, bound actor, session |
+| `deliverResponse`, tagged delivery, `deliverError`, `caps.rs` response handling | 0x1600, preserve successful, rejected and late result dispositions including any output on actor error | Broker effect coordinator |
+| `brokerStep` wrappers for Enter, Open, Issue, Deliver, Return, Cancel, Dispose | 0x1600, preserve legal call order and terminal cleanup, never repeat a dispatched mutation | Broker session and existing admissions |
+| `drainRelayQueue` store batch, single update and invalidation | 0x1000, transaction admission before ordered deliveries, reader fault isolated, deferred cancellation before dispatch | Broker relay drain |
+| `hydrate.rs` preparation and `decodeHydrateEffects` after store or response replay | 0x1800, no live publication from replay, preserve replay cursor and matching | Hydration coordinator |
+| `adoptSubtreeBeforeHydrateFrame`, final hydrate, fallback mount and snapshot delivery | 0x1800, confirm before activation in strict mode, preserve approved non-strict recovery | Gate and browser walker |
+| `applyFrame` live containment checks, activation, sync, stats and hooks | Reparented anchor, focus reentrancy, adapter replacement, partial write and cleanup. Review logged skips individually before changing failure semantics. | Staged ownership and live host checks |
+
+## 6C.1 staged ownership
+
+The ordinary and staged paths share the existing validation walk. The focused native suite in `crates/fetch-broker-wasm` passed 21 cases including the four new `staged::` cases in `dom_hydration_broker`. They exercise wrong and duplicate tickets, both actors using local node 7, release of nested handles, every failed prefix of a five-command frame, disposal, incomplete acknowledgement and error-index parity with the immediate wrapper. This run preceded the addition of the candidate wire exports.
+
+## 6C.2 protocol experiment
+
+The re-run with `cargo test --locked --features candidate-host --test dom_hydration_broker --test host_wire` in the broker crate passed 21 DOM cases and three independent wire cases. The latter cover the timer release bytes and acknowledgement, malformed framing, protocol selection, request limits and pre-application rejection of an unsupported intent.
+
+Local release builds for `wasm32-unknown-unknown` measured 293,814 bytes without candidate exports and 300,389 bytes with them (SHA-256 `b7bcd3eec76c21777487a249c5b115af1786239ce30a0d34c5d6ed6eceb89177`). Both include the refactored validator. The difference of 6,575 bytes isolates the incremental fixture exports and their reachable code in these builds. It excludes the JS bridge and any changes to the underlying validator since 6B.
+
+Reproduce the browser experiment from the worktree root with the following commands. The separate target directory prevents the candidate from replacing the default broker.
+
+```powershell
+Push-Location crates/fetch-broker-wasm
+cargo build --locked --release --features candidate-host --target wasm32-unknown-unknown --target-dir target/candidate
+Pop-Location
+cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --features candidate-host --test pre_stage6_browser cdp_staged_ -- --ignored --test-threads=1 --nocapture
+```
+
+Use the `candidate-host` Cargo feature for the broker in a separate target directory. The initial fixture uses the 12-byte WHST envelope, isolated profile 1, a counted slot table and one pending ticket. The maximum request is 16 MiB plus 64 bytes. Command capacity is bounded by the actor frame ceiling plus 14 bytes per possible command and four bytes per possible release of a prior or newly allocated node. The timer recording sink consumes only acknowledged work. No real provider is involved.
+
+### Decision on frame representation
+
+The first release measurement showed a median of 156.6 µs for staging a 256 KiB text write compared with 17.3 µs for immediate validation. That projection copied 262,162 bytes. For validated CreateText and SetText operands at least 1,024 bytes long, the broker now returns the node ID and a byte range into the stable host-owned frame. The browser checks the range, decodes strict UTF-8 during synchronous preflight and retains no view into the frame. A golden case covers both opcodes and a following inline operand.
+
+Run `cargo test --locked --release --features candidate-host --test dom_hydration_broker benchmark_projection_and_finish -- --ignored --nocapture` inside the broker crate. The driver alternates both paths on freshly populated 1,000-row fixtures for ten warmups and 100 measured pairs. Timings below cover native Rust validation and projection through finish. They exclude the browser, JS decoding, WASM transfer and paint. The immediate path returns only status and count.
+
+| Update | Input bytes | Projected bytes | Immediate p50 / p95 µs | Staged p50 / p95 µs |
+|---|---:|---:|---:|---:|
+| Single text | 52 | 21 | 1.5 / 3.9 | 2.1 / 4.2 |
+| 256 KiB text | 262,193 | 22 | 14.2 / 30.6 | 14.1 / 31.3 |
+| Reorder 999 children | 13,027 | 21,978 | 666.9 / 1,498.6 | 661.2 / 1,647.5 |
+| Remove 1,001 nodes | 45 | 4,022 | 461.6 / 876.4 | 431.7 / 1,473.8 |
+
+The removal tail varies substantially across runs. The initial staged p95 was 740.1 µs. Investigate repeated subtree churn and allocator cost in the full workload comparison. Keep the compact text descriptors and continue candidate work. These observations do not clear the interaction or memory gates.
+
+The descriptor-enabled candidate broker measured 300,487 bytes (`5686d024b69dc6a6529bc5e963997131135166005c4c6c0444ce5c6eb1958586`, wasm32-unknown-unknown). The release DOM suite passed 22 cases, the wire suite passed three, and the ignored native measurement ran separately. All 12 existing Chromium cases passed across runs after building the required targets and running outside the sandbox. The staged-listener case needed a separate retry after a navigation timeout.
+
+### Browser fixtures
+
+The partial-write fixture uses the actor encoder and an actual DOM. Its first two turns require four broker steps after Bind. The successful click changes text, inserts before a sibling and records timer 42 once. Externally removing the anchor causes a partial-write failure. The failed frame releases no timer. Both paths check that no old callback fires after release and the root is empty.
+
+The separate compiled counter exercises 100 warmup clicks and 40 interleaved groups of 25 clicks per path. Both rendered 1,100, with 2,203 broker steps and 299,885 channel bytes for the candidate through the measured turns. The early prototype used different actor targets and measured 32 vs 40 µs median batch means. After reusing small response storage and simplifying message writes, the same-WASI-actor run measured 48 vs 40 µs. The reference path includes the full shell, while the fixture uses a direct binding and synthetic pointer payload. Treat these as feasibility samples. They cannot isolate the effect of the optimization or establish end-to-paint percentiles.
+
+## Promotion ledger
+
+| Increment | Status |
+|---|---|
+| 6C.0 | Local artifact identities recorded. Matched performance series pending. |
+| 6C.1 | Native handoff and error parity cases passed. |
+| 6C.2 | Proceed with the candidate using range descriptors. Keep the previous default. Revisit tail latency before promotion. |
+| 6C.3–6 | Pending. Retain the previous default until the gates in the specification are met. |

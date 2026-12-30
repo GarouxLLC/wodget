@@ -13,6 +13,10 @@ pub mod broker;
 #[forbid(unsafe_code)]
 pub mod dom_broker;
 #[forbid(unsafe_code)]
+pub mod host_session;
+#[forbid(unsafe_code)]
+pub mod host_wire;
+#[forbid(unsafe_code)]
 pub mod hydration;
 #[forbid(unsafe_code)]
 pub mod transport;
@@ -51,6 +55,28 @@ fn with_broker<R>(fallback: R, f: impl FnOnce(&mut Broker) -> R) -> R {
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_abi_version() -> u32 {
     wire::ABI_VERSION
+}
+
+#[cfg(feature = "candidate-host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_host_abi_version() -> u32 {
+    u32::from(wodget_dom_vocab::host::VERSION)
+}
+
+#[cfg(feature = "candidate-host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_host_input_ptr(len: u32) -> usize {
+    with_broker(0, |broker| {
+        broker
+            .reserve_host_input(len as usize)
+            .map_or(0, |p| p as usize)
+    })
+}
+
+#[cfg(feature = "candidate-host")]
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_host_step(len: u32) -> i32 {
+    with_broker(0, |broker| broker.host_step_from_input(len as usize))
 }
 
 /// Returns the versioned ABI identifier for the shared closed DOM vocabulary.

@@ -1,0 +1,207 @@
+//! The candidate is emitted only on explicit request by the Rust browser harness.
+//! All DOM commands use the shared operand schema. This code never reads WFRM.
+
+use std::fmt::Write;
+use wodget_dom_vocab::host::*;
+
+pub fn emit() -> String {
+    let mut out = String::new();
+    writeln!(out, "const ABI={VERSION}, BIND={BIND}, PREPARE={PREPARE}, FINISH={FINISH}, DISPOSE={DISPOSE}, BOUND={BOUND}, APPLY={APPLY}, WORK={WORK}, RETIRE={RETIRE}, CLEANUP={CLEANUP};").unwrap();
+    out.push_str("function command(tag,r,frame){ switch(tag){\n");
+    for op in [2u16, 3] {
+        writeln!(
+            out,
+            "case {}:return [{op},r.u(),r.textRange(frame)];",
+            op | TEXT_REF
+        )
+        .unwrap();
+    }
+    for (tag, fields) in COMMANDS.iter().enumerate() {
+        write!(out, "case {tag}:return [{tag}").unwrap();
+        for field in fields.chars() {
+            write!(out, ",r.{field}()").unwrap();
+        }
+        out.push_str("];\n");
+    }
+    out.push_str("default:throw Error('unknown command');}}\n");
+    out.push_str(BRIDGE);
+    out
+}
+
+const BRIDGE: &str = r#"
+const decoder = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
+class Read {
+  constructor(bytes){this.bytes=bytes;this.view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);this.pos=0;}
+  take(n){const p=this.pos;if(n>this.bytes.length-p)throw Error('truncated');this.pos+=n;return this.bytes.subarray(p,p+n);}
+  end(){if(this.pos!==this.bytes.length)throw Error('trailing bytes');}
+  u(){const n=this.view.getUint32(this.pos,true);this.pos+=4;return n;}
+  short(){const n=this.view.getUint16(this.pos,true);this.pos+=2;return n;}
+  y(){return this.view.getUint8(this.pos++);}
+  b(){const v=this.y();if(v>1)throw Error('bool');return v!==0;}
+  s(){return decoder.decode(this.take(this.u()));}
+  textRange(frame){
+    const offset=this.u(),len=this.u();
+    guard(offset<=frame.length && len<=frame.length-offset);
+    return decoder.decode(frame.subarray(offset,offset+len));
+  }
+  v(){const k=this.y();if(k>7)throw Error('prop');return [k,k===0?this.s():this.b()];}
+  r(){const count=this.u();if(count>(this.bytes.length-this.pos)/4)throw Error('count');return Array.from({length:count},()=>this.u());}
+}
+function guard(ok){if(!ok)throw Error('host protocol');}
+
+function channel(ex,metrics){
+  guard(ex.broker_host_abi_version()===ABI);
+  const small=new Uint8Array(1024);
+  function call(tag,bodyLen,write){
+    const len=12+bodyLen;
+    const p=ex.broker_host_input_ptr(len)>>>0;
+    guard(p!==0);
+    const buffer=new Uint8Array(ex.memory.buffer),view=new DataView(buffer.buffer);
+    view.setUint32(p,0x54534857,true);
+    view.setUint16(p+4,ABI,true);
+    view.setUint16(p+6,tag,true);
+    view.setUint32(p+8,bodyLen,true);
+    write(view,buffer,p+12);
+    guard(ex.broker_host_step(len)===1);
+    const offset=ex.broker_output_ptr()>>>0, size=ex.broker_output_len()>>>0;
+    const source=new Uint8Array(ex.memory.buffer,offset,size);
+    // Copy before returning. Small replies share host scratch only until the
+    // next request, which copies its ticket into the input before overwriting it.
+    const bytes=size<=small.length?small.subarray(0,size):new Uint8Array(size);
+    bytes.set(source);
+    const r=new Read(bytes);
+    metrics.calls++;metrics.copied+=size+len;
+    guard(r.u()===0x54534857 && r.short()===ABI);
+    const result=r.short();
+    guard(r.u()===size-12);
+    return [result,r];
+  }
+  return {
+    bind(slots){
+      return call(BIND,13+slots.length,(v,a,p)=>{
+        v.setBigUint64(p,1n,true);a[p+8]=1;v.setUint32(p+9,slots.length,true);a.set(slots,p+13);
+      });
+    },
+    prepare(owner,turn,frame){
+      return call(PREPARE,34+frame.length,(v,a,p)=>{
+        a.set(owner,p);v.setBigUint64(p+20,turn,true);v.setUint16(p+28,0,true);
+        v.setUint32(p+30,frame.length,true);a.set(frame,p+34);
+      });
+    },
+    finish(ticket,i,failed){
+      return call(FINISH,failed?49:41,(v,a,p)=>{
+        a.set(ticket,p);v.setUint32(p+36,i,true);a[p+40]=failed?1:0;
+        if(failed){v.setUint32(p+41,i,true);v.setUint32(p+45,1,true);}
+      });
+    },
+    dispose(){
+      return call(DISPOSE,5,(v,a,p)=>{a[p]=0;v.setUint32(p+1,0,true);});
+    }
+  };
+}
+
+function decodeBatch(r,maxBytes,frame){
+  const ticket=r.take(36);
+  const count=r.u();
+  guard(count<=262144 && r.bytes.length-r.pos<=maxBytes);
+  const ops=[];
+  for(let i=0;i<count;i++){
+    const tag=r.short(),size=r.u(),end=r.pos+size;
+    guard(end<=r.bytes.length && r.u()===i);
+    ops.push(command(tag,r,frame));
+    guard(r.pos===end);
+  }
+  r.end();
+  return {ticket,ops};
+}
+
+function executor(root,actor,onEvent){
+  const nodes=new Map(), listeners=new Map();
+  const node=id=>{const el=nodes.get(id);guard(el && (!el.isConnected || root.contains(el)));return el;};
+  function forget(id){
+    for(const [name,fn] of listeners.get(id)||[])nodes.get(id)?.removeEventListener(name,fn);
+    listeners.delete(id);
+    nodes.delete(id);
+  }
+  function listen(id,name,lid,flags){
+    const el=node(id),map=listeners.get(id)||new Map();
+    const old=map.get(name);
+    if(old){el.removeEventListener(name,old);map.delete(name);}
+    if(!lid)return;
+    const fn=e=>{
+      if(nodes.get(id)!==el||map.get(name)!==fn||!root.contains(el))return;
+      onEvent(lid,flags,e);
+    };
+    map.set(name,fn);
+    listeners.set(id,map);
+    el.addEventListener(name,fn);
+  }
+  function apply([tag,id,x,y,z]){
+    switch(tag){
+      case 0:guard(actor===x && (!nodes.has(id)||nodes.get(id)===root));nodes.set(id,root);break;
+      case 1:nodes.set(id,y?document.createElementNS('http://www.w3.org/2000/svg',x):document.createElement(x));break;
+      case 2:nodes.set(id,document.createTextNode(x));break;
+      case 3:node(id).data=x;break;
+      case 7:listen(id,x,y,z);break;
+      case 8:node(id).insertBefore(node(x),y?node(y):null);break;
+      case 9:node(id).remove();for(const released of x)forget(released);break;
+      default:throw Error('unsupported fixture command');
+    }
+  }
+  function dispose(){
+    for(const [id,el] of nodes){
+      if(el!==root && el.parentNode===root)el.remove();
+      forget(id);
+    }
+  }
+  return {apply,dispose};
+}
+
+function createFixtureHost(ex,root,slots,onEvent,recordTimer){
+  const metrics={calls:0,copied:0};
+  const step=channel(ex,metrics);
+  const [result,reply]=step.bind(slots);
+  guard(result===BOUND && reply.u()===1);
+  const owner=reply.take(20).slice(),maxFrame=reply.u(),maxBytes=reply.u();
+  reply.end();
+  const dom=executor(root,0,onEvent);
+  let turn=1n,busy=false,closed=false;
+  function close(){
+    if(closed)return;
+    closed=true;
+    try{guard(step.dispose()[0]===CLEANUP);}finally{dom.dispose();}
+  }
+  function fail(){closed=true;dom.dispose();}
+  function run(frame){
+    guard(!busy && !closed && frame.length<=maxFrame);
+    busy=true;
+    try{
+      const [tag,r]=step.prepare(owner,turn,frame);
+      if(tag===RETIRE){fail();return false;}
+      guard(tag===APPLY);
+      const {ticket,ops}=decodeBatch(r,maxBytes,frame);
+      let i=0,failed=false;
+      try{
+        for(;i<ops.length;i++)dom.apply(ops[i]);
+      }catch{
+        failed=true;
+      }
+      const [outcome,work]=step.finish(ticket,i,failed);
+      if(outcome===RETIRE){fail();return false;}
+      guard(outcome===WORK && work.u()===ops.length);
+      work.take(28);
+      const count=work.u(),timers=[];
+      for(let j=0;j<count;j++){
+        guard(work.short()===3 && work.u()===8);
+        timers.push([work.u(),work.u()]);
+      }
+      work.end();
+      turn++;
+      for(const args of timers)recordTimer(...args);
+      return true;
+    }catch(err){fail();throw err;}
+    finally{busy=false;}
+  }
+  return {run,close,metrics};
+}
+"#;
