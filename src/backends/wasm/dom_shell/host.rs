@@ -14,13 +14,15 @@ pub(super) fn codec() -> String {
     let mut out = String::new();
     writeln!(out, "const ABI={VERSION}, BIND={BIND}, PREPARE={PREPARE}, FINISH={FINISH}, DISPOSE={DISPOSE}, BOUND={BOUND}, APPLY={APPLY}, WORK={WORK}, RETIRE={RETIRE}, CLEANUP={CLEANUP};").unwrap();
     out.push_str("function command(tag,r,frame){ switch(tag){\n");
-    for op in [2u16, 3] {
-        writeln!(
-            out,
-            "case {}:return [{op},r.u(),r.textRange(frame)];",
-            op | TEXT_REF
-        )
-        .unwrap();
+    for &op in RANGED_COMMANDS {
+        let fields = COMMANDS[usize::from(op)]
+            .strip_suffix('s')
+            .expect("range requires a final string");
+        write!(out, "case {}:return [{op}", u16::from(op) | TEXT_REF).unwrap();
+        for field in fields.chars() {
+            write!(out, ",r.{field}()").unwrap();
+        }
+        out.push_str(",r.textRange(frame)];\n");
     }
     for (tag, fields) in COMMANDS.iter().enumerate() {
         write!(out, "case {tag}:return [{tag}").unwrap();

@@ -151,9 +151,7 @@ pub(super) const ISOLATED_CLEANUP: &str = r#"
     activeNativeEvent = null;
     disposeOnMountError = null;
     actorTelemetryByIdx.clear();
-    originToId.clear();
-    idToOrigin.clear();
-    actorGrantMap.clear();
+    clearGrantMaps();
   }
 
   function unmount() {

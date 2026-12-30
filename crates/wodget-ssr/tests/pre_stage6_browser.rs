@@ -338,15 +338,17 @@ impl BrowserSession {
     }
 
     fn navigate(&mut self, url: &str) {
-        self.cdp
+        let navigation = self
+            .cdp
             .call("Page.navigate", json!({ "url": url }))
-            .unwrap();
-        // Wait for document readyState === 'complete'
+            .unwrap_or_else(|err| panic!("navigate to {url}: {err}"));
+        assert!(navigation["errorText"].is_null(), "{url}: {navigation}");
+        // Chromium can report a complete about:blank before committing the response.
         for _ in 0..200 {
             if let Ok(v) = self
                 .cdp
-                .eval_promise("Promise.resolve(document.readyState)")
-                && v.as_str() == Some("complete")
+                .eval_promise("Promise.resolve(document.readyState === 'complete' && location.href !== 'about:blank')")
+                && v == true
             {
                 return;
             }
@@ -447,7 +449,19 @@ impl StaticServer {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    // An abandoned speculative connection must not stop the
+                    // listener while the actual navigation is still queued.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("accept browser fixture request on {addr}: {e}"),
                 }
             }
         });
@@ -463,7 +477,10 @@ impl Drop for StaticServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let result = h.join();
+            if !thread::panicking() {
+                result.expect("browser fixture listener");
+            }
         }
     }
 }
@@ -4973,7 +4990,10 @@ app "P6bSriRetry" {{
     let deferred_bundle = make_tile_bundle(false);
     let eager_bundle = make_tile_bundle(true);
     #[cfg(feature = "candidate-host")]
-    let (deferred_bundle,eager_bundle) = (host::adapter_fixture(deferred_bundle),host::adapter_fixture(eager_bundle));
+    let (deferred_bundle, eager_bundle) = (
+        host::adapter_fixture(deferred_bundle),
+        host::adapter_fixture(eager_bundle),
+    );
     let valid_tile_js = deferred_bundle
         .extra_text_files
         .get("adapters/tile-map.mjs")

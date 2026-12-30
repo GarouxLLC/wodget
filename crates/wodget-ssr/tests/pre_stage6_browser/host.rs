@@ -729,6 +729,10 @@ fn paired_counters() -> (StaticServer, BrowserSession, [usize; 2]) {
 #[path = "applications.rs"]
 mod applications;
 
+#[path = "gates.rs"]
+mod gates;
+use gates::Gates;
+
 #[path = "measure.rs"]
 mod measure;
 
@@ -741,6 +745,7 @@ mod workloads;
 #[test]
 #[ignore = "paired compiled list and grid workloads in Chromium"]
 fn cdp_staged_large_updates() {
+    let mut gates = Gates::default();
     let policy=WodgetPolicy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"actors":{"main":{"reads":[],"uses":[]}}}"#).unwrap();
     for (kind, n) in [("grid", 1000), ("list", 100), ("list", 500), ("list", 2000)] {
         let grid = kind == "grid";
@@ -796,7 +801,11 @@ fn cdp_staged_large_updates() {
                 t[499], t[949], t[989], pages[k]
             );
         }
+        let name = format!("{kind} {n} ms");
+        gates.interaction(&name, &timings);
+        gates.memory(&name, pages);
     }
+    gates.finish();
 }
 
 const LARGE: &str = r#"async (k,grid)=>{
@@ -870,6 +879,7 @@ fn scale_bundle(count: usize, dense: bool) -> wodget::wasm::WasmBundle {
 #[test]
 #[ignore = "paired local actor and relay scaling in Chromium"]
 fn cdp_staged_scale() {
+    let mut gates = Gates::default();
     for (count, dense) in [(1, false), (8, false), (32, false), (64, false), (32, true)] {
         let (_server, mut browser, _) = paired_bundle(scale_bundle(count, dense));
         let mut mounts = [Vec::new(), Vec::new()];
@@ -923,7 +933,12 @@ fn cdp_staged_scale() {
                 peak[k]
             );
         }
+        let name = format!("{count} actors dense={dense}");
+        gates.mount(&name, &mounts);
+        gates.interaction(&name, &clicks);
+        gates.memory(&name, peak);
     }
+    gates.finish();
 }
 
 const SCALE: &str = r#"async (k,dense)=>{
@@ -977,6 +992,7 @@ fn paired_bundle(mut b: wodget::wasm::WasmBundle) -> (StaticServer, BrowserSessi
 #[test]
 #[ignore = "paired sustained Chromium run, 100000 clicks per profile"]
 fn cdp_staged_sustained() {
+    let mut gates = Gates::default();
     let (_server, mut browser, _) = paired_counters();
     let summaries=browser.cdp.eval_promise(r#"(async()=>{
       if(!crossOriginIsolated)throw Error('high-resolution timing unavailable');
@@ -1023,11 +1039,21 @@ fn cdp_staged_sustained() {
         assert_eq!(summaries[i]["live"], 0);
         assert_eq!(summaries[i]["frames"], 100002);
     }
+    let values = |key: &str| [0usize, 1].map(|k| summaries[k][key].as_f64().unwrap());
+    gates.tails("100000 sustained us", values("p95"), values("p99"));
+    gates.memory(
+        "100000 sustained",
+        [0usize, 1].map(|k| {
+            summaries[k]["actor"].as_u64().unwrap() + summaries[k]["peak"].as_u64().unwrap()
+        }),
+    );
+    gates.finish();
 }
 
 #[test]
 #[ignore = "paired local Chromium measurements using release WASI runtimes"]
 fn cdp_staged_measure_mounted() {
+    let mut gates = Gates::default();
     let (_server, mut browser, bytes) = paired_counters();
     let mut rows = [Vec::new(), Vec::new()];
     let mut clicks = [Vec::new(), Vec::new()];
@@ -1078,6 +1104,9 @@ fn cdp_staged_measure_mounted() {
             bytes[k], rows[k][49], rows[k][94], clicks[k][499], clicks[k][949], clicks[k][989]
         );
     }
+    gates.mount("two actors", &rows);
+    gates.interaction("two actors us", &clicks);
+    gates.finish();
 }
 
 const MEASURE: &str = r#"async k=>{

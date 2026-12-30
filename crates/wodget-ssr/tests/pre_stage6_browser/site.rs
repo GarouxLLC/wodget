@@ -126,6 +126,7 @@ fn paired_site() {
     let mut mounts = [open(0, &stage_runtime_dir()), open(1, &candidate_runtime())];
     let mut samples = [Vec::new(), Vec::new()];
     let mut peaks = [0, 0];
+    let mut cold = [0; 2];
     for i in 0..100 {
         let mut pair = [Value::Null, Value::Null];
         for k in [i % 2, 1 - i % 2] {
@@ -137,6 +138,7 @@ fn paired_site() {
                 .unwrap_or_else(|err| panic!("site profile={k}: {err:?}"));
             if i == 0 {
                 let gzip = browser.cdp.eval_promise(super::measure::GZIP).unwrap();
+                cold[k] = gzip[0].as_u64().unwrap();
                 println!("site profile={k} first={v} gzip={gzip}");
             }
             assert_eq!(v["ok"], true, "{v}");
@@ -153,11 +155,16 @@ fn paired_site() {
             assert_eq!(pair[0][key], pair[1][key], "{pair:?}");
         }
     }
-    for (k, mut times) in samples.into_iter().enumerate() {
+    for (k, times) in samples.iter_mut().enumerate() {
         times.sort_by(f64::total_cmp);
         println!(
             "site profile={k} navigation to observed host ready ms={:.3}/{:.3} peak={}",
             times[49], times[94], peaks[k]
         );
     }
+    let mut gates = Gates::default();
+    gates.cold("site", cold);
+    gates.memory("site", peaks);
+    gates.mount("site navigation", &samples);
+    gates.finish();
 }

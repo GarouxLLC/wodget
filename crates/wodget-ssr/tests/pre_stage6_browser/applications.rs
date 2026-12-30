@@ -103,6 +103,7 @@ fn open(name: &str, profile: usize, dir: &Path) -> (StaticServer, BrowserSession
 #[test]
 #[ignore = "paired local application mounts with Chromium and both release brokers"]
 fn paired_applications() {
+    let mut gates = Gates::default();
     let dirs = [stage_runtime_dir(), candidate_runtime()];
     for name in [
         "crm",
@@ -149,13 +150,19 @@ fn paired_applications() {
                 assert_eq!(pair[0][key], pair[1][key], "{name} {key} {pair:?}");
             }
         }
-        for (k, mut samples) in times.into_iter().enumerate() {
+        let mut cold = [0; 2];
+        for (k, samples) in times.iter_mut().enumerate() {
             samples.sort_by(f64::total_cmp);
             let gzip = mounts[k].1.cdp.eval_promise(super::measure::GZIP).unwrap();
+            cold[k] = gzip[0].as_u64().unwrap();
             println!(
                 "application {name} profile={k} ms={:.3}/{:.3} peak={} gzip={gzip}",
                 samples[49], samples[94], peaks[k]
             );
         }
+        gates.cold(name, cold);
+        gates.memory(name, peaks);
+        gates.mount(name, &times);
     }
+    gates.finish();
 }

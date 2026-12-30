@@ -1,6 +1,6 @@
 # Pre-Stage 6C implementation evidence
 
-This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#protocol-specific-bundles) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
+This C1 record tracks the [implementation specification](pre-stage-6c-dom-shell-spec.md). See the [current measurements](#large-operands-and-repeatable-gates) and [promotion ledger](#promotion-ledger) for the release decision. A native state transition, a compiled artifact and an observation in Chromium provide distinct evidence.
 
 ## 6C.0 baseline
 
@@ -790,6 +790,67 @@ staged parity command also accepts `chromium_plan_review` and
 and service cases and two target cases on the earlier phase split.
 The development catalog path uses the linked compiler API for those
 two examples. Their ordinary runs continue to exercise the CLI.
+
+## Large operands and repeatable gates
+
+After `520cfa3` the broker checks the trailing UTF-8 value of CreateText,
+SetText, SetAttr and SyncHost once. Starting at 1,024 bytes it emits an
+offset and length into the owned frame snapshot. The generated reader
+checks both bounds and decodes before any DOM write. Shared wire cases
+cover the cutoff on both sides, a 64 KiB payload and multibyte text.
+The synchronous ticket still covers the whole batch. This changes the
+development wire contract. Package matching binaries and shell together.
+
+The local-only shell registers its empty grants and plans directly.
+The network path keeps the full registries. The staged WASI broker was
+345,596 bytes (124,415 gzip), SHA-256
+`36f56a40f2eabb6dcf998b8bc43c3ab448b3d4fafbe04f768dafe18dcfe48564`.
+The import-free digest was
+`3a594eb9eba6d2b2d2d9166c6d3cbb8ef5791337f8710121789af7652e46c2e3`.
+The paired comparison uses the same immediate WASI broker as the
+adjacency measurement.
+
+| Mask | Immediate min / gzip | Staged min / gzip | Staged minified SHA-256 |
+|---|---:|---:|---|
+| 1000 | 126,440 / 38,875 | 96,771 / 32,255 | `d6ce38c7144e145c289a39a9716b9a3be1d5abeb22e6b335743fd5d7322691b3` |
+| 1800 | 183,394 / 52,982 | 143,454 / 45,198 | `1ba63eae54361f23b04eb0c19f268bd1495ec493db576f53778ce8a18225cfa8` |
+| 1fe0 | 269,824 / 75,732 | 225,756 / 67,566 | `f2d3134d9ba8501ff3cb2a6981abde9ea377c758f7185c8c928aedd1643d000d` |
+
+The Rust CDP driver now prints each gate against its matched reference.
+A normal run checks behavior and records all timing misses. Run with
+`WODGET_ENFORCE_6C_GATES` set for promotion. Its presence makes any
+measured miss fail the corresponding case after all its rows have been
+collected. Use the full command below after staging both target builds,
+the ordinary artifacts and the CI site. Do not run other builds or
+browser jobs concurrently. A passing filtered run covers only its rows.
+
+```powershell
+$env:WODGET_ENFORCE_6C_GATES = '1'
+cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --features candidate-host --test pre_stage6_browser -- --ignored --test-threads=1 --nocapture
+```
+
+In the first 100 pairs per example all seven cold and memory checks
+passed. Canvas Board returned to 576 KiB on both profiles. CRM Board
+mount p95 grew from 41.3 to 47.2 ms (+14.3%) and UI Controls from
+33.5 to 37.1 ms (+10.7%). The other five passed. On the two counters
+mount p95 fell from 31.455 to 30.090 ms. Click p50/p95/p99 in µs
+was 25/75/115 → 35/90/185 for 1,000 events on fresh mounts and
+10/15/30 → 10/20/35 for 100,000 sustained clicks. The sustained means
+were 10.94 → 11.50 µs. The observed clock step is 5 µs. Keep the raw
+tail misses visible even when the median ties. Both sustained runs
+delivered exactly 100,002 frames and peaked at 640 KiB.
+
+The 17 library, 35 broker, 22 DOM, 16 host wire and 11 additional
+broker integration cases passed with the candidate feature. One
+opt-in DOM case was excluded. The shell cache checks, 21 packaging
+cases, 58 C1 registry obligations, formatting and strict Clippy passed.
+The five freeze, 11 serving, 54 target and 12 ordinary parity cases
+passed across runs. The seven selected staged parity and two staged
+target cases passed across runs. The web editor, staged codec,
+presentation and staged hydration required retries after Windows
+socket timeouts. The instrumented presentation failure was in
+`Page.navigate` before the behavior assertions. A fresh session
+passed. These are separate observations from a clean single suite run.
 
 ## Promotion ledger
 

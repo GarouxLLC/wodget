@@ -1254,7 +1254,18 @@ impl ParityServer {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    // Chromium may abandon a loopback preconnect before accept.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("accept parity request on {addr}: {e}"),
                 }
             }
         });
@@ -1276,7 +1287,10 @@ impl Drop for ParityServer {
         self.stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(self.addr);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let result = h.join();
+            if !thread::panicking() {
+                result.expect("parity listener");
+            }
         }
     }
 }
@@ -2582,7 +2596,9 @@ impl CdpClient {
         let wire = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))?;
         self.send_frame(&wire)?;
         loop {
-            let msg = self.recv_frame()?;
+            let msg = self
+                .recv_frame()
+                .map_err(|e| format!("CDP {method}: {e}"))?;
             if msg["id"] == id {
                 if !msg["error"].is_null() {
                     return Err(format!("CDP {method} error: {}", msg["error"]).into());

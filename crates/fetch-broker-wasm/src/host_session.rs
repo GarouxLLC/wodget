@@ -410,6 +410,7 @@ impl Projection {
         tag: u8,
         start: usize,
         operands: &[u8],
+        tail_bytes: usize,
         releases: &[u32],
     ) -> Result<(), i32> {
         let index = if self.inspect {
@@ -447,14 +448,23 @@ impl Projection {
         } else {
             0
         };
-        // Only directly validated text operands use ranges. Preserve the
-        // original node ID and never ask the executor to interpret a patch.
-        use crate::dom_broker::{OP_CREATE_TEXT, OP_SET_TEXT};
-        use wodget_dom_vocab::host::{MIN_TEXT_REF_BYTES, TEXT_REF};
-        let by_ref =
-            matches!(tag, OP_CREATE_TEXT | OP_SET_TEXT) && operands.len() >= 8 + MIN_TEXT_REF_BYTES;
+        use wodget_dom_vocab::host::{MIN_TEXT_REF_BYTES, RANGED_COMMANDS, TEXT_REF};
+        let by_ref = tail_bytes >= MIN_TEXT_REF_BYTES;
         let wire_tag = u16::from(tag) | if by_ref { TEXT_REF } else { 0 };
-        let body = 4 + if by_ref { 12 } else { operands.len() + extra };
+        let prefix = if by_ref {
+            // Replace the final counted string with a pair of u32 values.
+            // Keep earlier operands (including the listener) verbatim.
+            if !RANGED_COMMANDS.contains(&tag) {
+                return Err(crate::dom_broker::ERR_DOM_UNSUPPORTED_OP);
+            }
+            operands
+                .len()
+                .checked_sub(4 + tail_bytes)
+                .ok_or(ERR_LIMIT_EXCEEDED)?
+        } else {
+            operands.len()
+        };
+        let body = 4 + prefix + extra + if by_ref { 8 } else { 0 };
         let size = body + 6;
         if size > MAX_COMMAND_BYTES - (self.bytes.len() - self.prefix) {
             return Err(ERR_LIMIT_EXCEEDED);
@@ -465,14 +475,13 @@ impl Projection {
         self.bytes.extend_from_slice(&wire_tag.to_le_bytes());
         self.bytes.extend_from_slice(&(body as u32).to_le_bytes());
         self.bytes.extend_from_slice(&index.to_le_bytes());
+        self.bytes.extend_from_slice(&operands[..prefix]);
         if by_ref {
             // The frame length and all positions fit in MAX_WFRM_BYTES.
-            self.bytes.extend_from_slice(&operands[..4]);
             self.bytes
-                .extend_from_slice(&((start + 8) as u32).to_le_bytes());
-            self.bytes.extend_from_slice(&operands[4..8]);
-        } else {
-            self.bytes.extend_from_slice(operands);
+                .extend_from_slice(&((start + prefix + 4) as u32).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(tail_bytes as u32).to_le_bytes());
         }
         if tag == OP_REMOVE_NODE {
             self.bytes

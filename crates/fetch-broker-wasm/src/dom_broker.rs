@@ -448,8 +448,9 @@ impl DomBrokerState {
             let idx_u32 = u32::try_from(op_idx).unwrap_or(u32::MAX);
             let op = dec.read_u8().map_err(|c| (c, idx_u32))?;
             let start = dec.pos;
-            validate_patch_op(actor_idx, op, require_adopted, &mut dec, &mut overlay)
-                .map_err(|code| (code, idx_u32))?;
+            let tail_bytes =
+                validate_patch_op(actor_idx, op, require_adopted, &mut dec, &mut overlay)
+                    .map_err(|code| (code, idx_u32))?;
             if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
                 return Err((ERR_LIMIT_EXCEEDED, idx_u32));
             }
@@ -459,6 +460,7 @@ impl DomBrokerState {
                     op,
                     start,
                     &bytes[start..dec.pos],
+                    tail_bytes,
                     &overlay.releases,
                 )
                 .map_err(|code| (code, idx_u32))?;
@@ -1029,7 +1031,10 @@ fn validate_patch_op(
     require_adopted: bool,
     dec: &mut RawDecoder<'_>,
     overlay: &mut StagedDomOverlay<'_>,
-) -> Result<(), i32> {
+) -> Result<usize, i32> {
+    // Only these validated final string operands may be referenced from
+    // the host snapshot. Return their byte length to the projector.
+    let mut tail_bytes = 0;
     let is_shared = actor_idx == SHARED_MULTI_ACTOR_SENTINEL;
     match op {
         OP_MOUNT_ROOT => {
@@ -1130,7 +1135,7 @@ fn validate_patch_op(
         }
         OP_CREATE_TEXT => {
             let node_id = dec.read_u32()?;
-            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             if node_id == 0
                 || node_id >= SYNTH_ADOPT_NODE_ID_MIN
                 || overlay.get_node(node_id).is_some()
@@ -1151,7 +1156,7 @@ fn validate_patch_op(
         }
         OP_SET_TEXT => {
             let node_id = dec.read_u32()?;
-            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
@@ -1169,6 +1174,7 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let name = dec.read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)?;
             let value = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = value.len();
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
@@ -1394,7 +1400,7 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let operation = dec.read_str(256)?;
             let _listener_id = dec.read_u32()?;
-            let _arg_json = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             if operation.is_empty() {
                 return Err(ERR_DOM_UNSUPPORTED_OP);
             }
@@ -1495,7 +1501,7 @@ fn validate_patch_op(
                         ERR_DOM_OWNERSHIP_VIOLATION
                     });
                 }
-                return Ok(());
+                return Ok(0);
             }
             if require_adopted {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
@@ -1513,7 +1519,8 @@ fn validate_patch_op(
             Ok(())
         }
         _ => Err(ERR_DOM_UNSUPPORTED_OP),
-    }
+    }?;
+    Ok(tail_bytes)
 }
 
 fn register_or_verify_root(

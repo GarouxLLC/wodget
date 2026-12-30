@@ -66,8 +66,10 @@ pub const MAX_DRAIN_BYTES: usize = 32 * 1024 * 1024;
 /// A manifest can name an unavailable driver. Only failure is admissible.
 pub const DRIVER_DENIED: u8 = 3;
 
-/// Large text uses (node, byte offset, length) into the host-owned input
-/// snapshot. Its lifetime ends at synchronous batch decode.
+/// Replace a large final string with (byte offset, length) into the
+/// host-owned input snapshot. Its lifetime ends at synchronous batch decode.
+/// CreateText, SetText, SetAttr and SyncHost have this alternative encoding.
+pub const RANGED_COMMANDS: &[u8] = &[2, 3, 4, 13];
 pub const TEXT_REF: u16 = 0x100;
 pub const MIN_TEXT_REF_BYTES: usize = 1024;
 

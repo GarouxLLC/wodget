@@ -418,9 +418,7 @@ pub(super) const LEGACY_CLEANUP: &str = r#"
     activeNativeEvent = null;
     disposeOnMountError = null;
     actorTelemetryByIdx.clear();
-    originToId.clear();
-    idToOrigin.clear();
-    actorGrantMap.clear();
+    clearGrantMaps();
   }
 
   function unmount() {
@@ -903,6 +901,8 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     out.push_str(core::IMMEDIATE_FRAME_CALLS);
     out.push_str(core::MOUNT_BROKER_NETWORK);
     out.push_str(core::MOUNT_BROKER_HELPERS);
+    out.push_str(super::registration::NETWORK);
+    out.push_str(super::registration::COMMON);
     out.push_str(super::events::HYDRATION_EVENTS);
     out.push_str(core::MOUNT_LISTENERS);
     out.push_str(core::IMMEDIATE_DELIVERY);

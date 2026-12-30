@@ -73,6 +73,8 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("events", core::MOUNT_LISTENERS),
         ("events", core::MOUNT_JSON_EVENTS),
         ("broker and grants", core::MOUNT_BROKER_HELPERS),
+        ("broker and grants", registration::LOCAL),
+        ("broker and grants", registration::COMMON),
         ("broker and grants", core::MOUNT_BROKER_INIT_RELAYS),
         ("wire and probes", core::LOCAL_ONLY),
         ("wire and probes", core::AMBIENT_PROBE),

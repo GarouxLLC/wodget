@@ -32,6 +32,7 @@ fn build(profile: usize, ssr: bool, runtime: &Path) -> wodget::wasm::WasmBundle 
 #[test]
 #[ignore = "100 alternating pairs including runtime validation and local file reads"]
 fn paired_compilation() {
+    let mut gates = Gates::default();
     let dirs = [stage_runtime_dir(), candidate_runtime()];
     for ssr in [false, true] {
         let mut runs = [Vec::new(), Vec::new()];
@@ -51,14 +52,16 @@ fn paired_compilation() {
                 }
             }
         }
-        for (k, mut samples) in runs.into_iter().enumerate() {
+        for (k, samples) in runs.iter_mut().enumerate() {
             samples.sort_unstable();
             println!(
                 "compile+attach ssr={ssr} profile={k} us={}/{}",
                 samples[49], samples[94]
             );
         }
+        gates.compiler(&format!("counter ssr={ssr}"), &runs);
     }
+    gates.finish();
 }
 
 fn launch(profile: usize, ssr: bool, runtime: &Path) -> (StaticServer, BrowserSession) {
@@ -87,12 +90,14 @@ fn launch(profile: usize, ssr: bool, runtime: &Path) -> (StaticServer, BrowserSe
 #[test]
 #[ignore = "100 alternating strict hydration pairs and no-store transfer accounting"]
 fn paired_startup() {
+    let mut gates = Gates::default();
     let dirs = [stage_runtime_dir(), candidate_runtime()];
     for ssr in [false, true] {
         // Separate origins and module graphs. Never rename a pinned resource.
         let mut mounts = [launch(0, ssr, &dirs[0]), launch(1, ssr, &dirs[1])];
         let mut times = [Vec::new(), Vec::new()];
         let mut peaks = [0, 0];
+        let mut cold = [0; 2];
         for i in 0..100 {
             for k in [i % 2, 1 - i % 2] {
                 let result = mounts[k]
@@ -112,15 +117,21 @@ fn paired_startup() {
                 }
             }
         }
-        for (k, mut samples) in times.into_iter().enumerate() {
+        for (k, samples) in times.iter_mut().enumerate() {
             samples.sort_by(f64::total_cmp);
             let gzip = mounts[k].1.cdp.eval_promise(GZIP).unwrap();
+            cold[k] = gzip[0].as_u64().unwrap();
             println!(
                 "startup ssr={ssr} profile={k} ms={:.3}/{:.3} peak={} gzip={gzip}",
                 samples[49], samples[94], peaks[k]
             );
         }
+        let name = format!("startup ssr={ssr}");
+        gates.cold(&name, cold);
+        gates.mount(&name, &times);
+        gates.memory(&name, peaks);
     }
+    gates.finish();
 }
 
 // The fixture page and stylesheet are fetched explicitly. Time only mount,
@@ -189,6 +200,7 @@ pub(super) const GZIP: &str = r#"(async()=>{
 #[test]
 #[ignore = "paired Chromium renderer traces, 1,000 clicks per profile"]
 fn paired_click_paint() {
+    let mut gates = Gates::default();
     let (_server, mut browser, _) = paired_counters();
     let cdp = &mut browser.cdp;
     cdp.eval_promise(PAINT_SETUP).unwrap();
@@ -236,7 +248,7 @@ fn paired_click_paint() {
     }))"#,
     )
     .unwrap();
-    for (k, mut samples) in times.into_iter().enumerate() {
+    for (k, samples) in times.iter_mut().enumerate() {
         assert_eq!(samples.len(), 1000);
         samples.sort_unstable();
         println!(
@@ -244,6 +256,12 @@ fn paired_click_paint() {
             samples[499], samples[949], samples[989]
         );
     }
+    gates.tails(
+        "first Paint end us",
+        times.each_ref().map(|v| v[949] as f64),
+        times.each_ref().map(|v| v[989] as f64),
+    );
+    gates.finish();
 }
 
 // Tracing.end can interleave trace chunks with the response. Consume both

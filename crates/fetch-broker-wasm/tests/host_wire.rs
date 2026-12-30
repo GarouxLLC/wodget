@@ -342,6 +342,69 @@ fn reject_mixed_protocols_and_bad_inputs_without_stale_output() {
 }
 
 #[test]
+fn range_keeps_the_validated_attribute_name_and_host_listener() {
+    for len in [1023usize, 1024, 65536] {
+        let mut request = bind();
+        request[20] = 2;
+        let mut b = Broker::new();
+        assert_eq!(b.host_step_bytes(&request), 1);
+        let mut frame = b"MRFW".to_vec();
+        frame.extend(3u32.to_le_bytes());
+        frame.extend([1, 2, 0, 0, 0]);
+        frame.extend(counted(b"div"));
+        frame.push(0);
+        let value = "a".repeat(len.min(4096));
+        let json = format!("\"{}\"", "é".repeat((len - 2) / 2));
+        let mut expected = Vec::new();
+        for (tag, name, listener, text) in [
+            (4u8, "title", None, value.as_str()),
+            (13, "render_board", Some(51u32), json.as_str()),
+        ] {
+            frame.push(tag);
+            let mut prefix = 2u32.to_le_bytes().to_vec();
+            prefix.extend(counted(name.as_bytes()));
+            if let Some(id) = listener {
+                prefix.extend(id.to_le_bytes());
+            }
+            frame.extend(&prefix);
+            let start = frame.len() + 4;
+            frame.extend(counted(text.as_bytes()));
+            let wire = if text.len() >= 1024 {
+                prefix.extend((start as u32).to_le_bytes());
+                prefix.extend((text.len() as u32).to_le_bytes());
+                0x100 | u16::from(tag)
+            } else {
+                prefix.extend(counted(text.as_bytes()));
+                u16::from(tag)
+            };
+            expected.push((wire, prefix));
+        }
+        frame.extend([0; 32]);
+        let mut body = prepare(&[])[12..42].to_vec();
+        body.extend(counted(&frame));
+        assert_eq!(b.host_step_bytes(&envelope(2, &body)), 1);
+        assert_eq!(
+            b.output()[6],
+            102,
+            "length {len} status {:?}",
+            &b.output()[32..40]
+        );
+        let mut ops = &b.output()[52..];
+        for i in 0..3usize {
+            let size = u32::from_le_bytes(ops[2..6].try_into().unwrap()) as usize;
+            assert_eq!(&ops[6..10], &(i as u32).to_le_bytes());
+            if i > 0 {
+                let (wire, payload) = &expected[i - 1];
+                assert_eq!(&ops[..2], &wire.to_le_bytes());
+                assert_eq!(&ops[10..6 + size], payload);
+            }
+            ops = &ops[6 + size..];
+        }
+        assert!(ops.is_empty());
+    }
+}
+
+#[test]
 fn live_csr_empty_frame_and_rejected_rebind() {
     let mut request = bind();
     request[20] = 2;

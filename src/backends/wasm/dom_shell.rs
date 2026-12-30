@@ -28,6 +28,7 @@ mod lifecycle;
 mod loader;
 #[cfg(feature = "minify-js")]
 mod precomputed;
+mod registration;
 mod services;
 mod staged;
 mod staged_hydration;
@@ -753,6 +754,12 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         core::LOCAL_ONLY
     });
     out.push_str(core::MOUNT_BROKER_HELPERS);
+    out.push_str(if network {
+        registration::NETWORK
+    } else {
+        registration::LOCAL
+    });
+    out.push_str(registration::COMMON);
     out.push_str(core::MOUNT_BROKER_INIT_RELAYS);
     if features.has_hydration || !staged {
         out.push_str(events::HYDRATION_EVENTS);
@@ -1054,6 +1061,9 @@ mod tests {
             core::LOCAL_ONLY,
             core::AMBIENT_PROBE,
             core::MOUNT_BROKER_HELPERS,
+            registration::NETWORK,
+            registration::LOCAL,
+            registration::COMMON,
             core::MOUNT_BROKER_INIT_RELAYS,
             events::HYDRATION_EVENTS,
             core::MOUNT_LISTENERS,
@@ -1117,6 +1127,9 @@ mod tests {
             let min = staged_shell(features, true);
             assert_eq!(raw.sha256, crate::artifacts::digest(source.as_bytes()));
             assert_eq!(min.sha256, crate::artifacts::digest(expected.as_bytes()));
+            let network = features.has_wasm_caps || features.has_js_caps;
+            assert_eq!(source.contains(registration::NETWORK), network);
+            assert_eq!(source.contains(registration::LOCAL), !network);
             assert!(raw.source == source);
             assert!(min.source == expected);
             let plain = features.without_lazy_adapters();

@@ -331,6 +331,13 @@ admission, including denying `print_page`):
   A new attachment after that clear is visible to the opaque host check.
   Ordered namespace queries use actor keys even after retiring a row.
   The diagnostic opaque host count scans the published nodes on demand.
+  The candidate WHST v1 codec may replace a final string of 1,024
+  bytes or more in CreateText, SetText, SetAttr and SyncHost with
+  a u32 offset and u32 byte length. The tag carries bit 0x100. Only
+  the validated final operand uses the range. The browser checks it
+  against the owned actor snapshot and decodes it before the first
+  mutation. No deferred action keeps the byte view. Earlier experimental
+  builds require their matching pinned shell and broker together.
   A valid prepare stages a complete WFRM,
   keeping intents and telemetry private. Only the exact pending ticket and
   full applied count publish ownership. Failed or inconsistent acknowledgements
