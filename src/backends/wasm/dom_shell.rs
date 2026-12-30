@@ -1260,6 +1260,14 @@ mod tests {
             }
             assert_eq!(source.contains(registration::NETWORK), network);
             assert_eq!(source.contains(registration::LOCAL), !network);
+            assert_eq!(
+                source.contains(include_str!("dom_shell/assets/core/local_observation.mjs")),
+                !network
+            );
+            assert_eq!(
+                source.contains(include_str!("dom_shell/assets/staged/request_budget.mjs")),
+                network
+            );
             assert!(raw.source == source);
             assert!(min.source == expected);
             let plain = features.without_lazy_adapters();

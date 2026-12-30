@@ -3579,6 +3579,46 @@ replay has its own JS encoder and never issues a DOM operation.
 The extra transaction is visible even when warm. It leaves the
 larger early gap in the full shell only partly explained.
 
+## Credential request accounting after `b93c94e`
+
+The [staged adapter](../src/backends/wasm/dom_shell/assets/staged/request_budget.mjs)
+reports canonical sizes before asking for credentials. The [broker](../crates/fetch-broker-wasm/src/transport.rs)
+returns the base charge and complete-neutral exemption for that attempt.
+The browser supplies these fields to the existing masked injection
+check. This removes a JS budget formula and another broker call after
+Issue. The host still measures header and payload bytes and must
+faithfully carry the receipt to the injection check. The browser
+checks the limit and measurements before narrowing them to u32.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 165713 | 86408 | 29596 | 3875 | `0cdd686537911e510d6c67f5da60e70e4ca8e8c6db4ac9de3587610953589789` |
+| 1800 | 247764 | 126820 | 40925 | 5844 | `fe3878967ef9c4d10caefa6adcd961cffd25be1587503ca56437d24c6661c055` |
+| 17e0 | 293469 | 151516 | 49931 | 6750 | `82d930f0bc91669fa27986baef65bdea2af3a473106f7fd1f0ac366318807dcb` |
+| 1fe0 | 375540 | 191961 | 61678 | 8719 | `791ff039047912f7ec06012f0ad7ce6e7b206ad0d1e568a159326d6e53a7495b` |
+
+The local reader consumes the broker observation tag and Enter slot.
+It excludes network invocation decoding. The minimal union has 5,856
+handwritten lines with 12 CSR-only lines. Each profile above includes
+3,124 generated event and command bytes. The actor is unchanged.
+
+| Candidate broker | Raw bytes | Gzip | SHA-256 |
+| --- | ---: | ---: | --- |
+| WASI | 349287 | 127819 | `96b73ab80bbb4e035a2963a0fbaaeef96fad22fb8282215b6a20857d5602cec8` |
+| Import-free | 330557 | 120130 | `abe1706523f4158aff9bfc1f300a3f6dca7388fe393741c8d2e500de6dcd5492` |
+
+The 12 ordinary transport checks passed, including rejection of
+the extended tag. The candidate passed 131 native cases with one
+ignored. The tests cover exact HTTP and field limits, overflow,
+truncation, Wire relative paths and complete-neutral zero budgets.
+The 45 compiler checks, both audits, 506 source pins, 11 serving
+and compatibility cases, formatting, strict Clippy and registry passed.
+The 20 Chromium host cases include 12 new synthetic requests spanning
+direct, confined WASM and trusted JS. Each measures a successful
+outbound request, checks exact admission, withholds a dispatch one
+byte short and excludes credential acquisition on base refusal and an
+oversized limit. Seven adapter and two broader Chromium cases also passed.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

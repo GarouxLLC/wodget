@@ -47,6 +47,70 @@ fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+#[test]
+fn credential_charge_uses_checked_canonical_measurements() {
+    let mut broker = Broker::new();
+    let request = |kind, limit, headers, fields, body| {
+        let mut bytes = vec![kind | 0x80, 0, 0, 1];
+        push_u32(&mut bytes, limit);
+        push_bytes(&mut bytes, b"https://example.org/x");
+        for n in [headers, fields, body] {
+            push_u32(&mut bytes, n);
+        }
+        bytes
+    };
+    let http = request(TRANSPORT_NEUTRAL, 36, 10, 7, 5);
+    if !cfg!(feature = "candidate-host") {
+        assert_eq!(broker.check_request_budget_bytes(&http), ERR_INVALID_TAG);
+        return;
+    }
+    for (input, base, unbounded) in [
+        (http.clone(), 36, 0),
+        (request(TRANSPORT_OTHER, 45, 10, 40, 5), 45, 0),
+        (request(TRANSPORT_NEUTRAL, 0, 10, 40, 5), 45, 1),
+        // Wire admission uses the relative path and body. Any later
+        // credential injection must still fit the full canonical charge.
+        (request(TRANSPORT_WIRE, 7, 10, 40, 5), 45, 0),
+    ] {
+        assert_eq!(broker.check_request_budget_bytes(&input), 1);
+        assert_eq!(broker.output(), &[1, base, 0, 0, 0, unbounded]);
+    }
+    for input in [
+        request(TRANSPORT_NEUTRAL, 35, 10, 7, 5),
+        request(TRANSPORT_OTHER, 44, 10, 40, 5),
+        request(TRANSPORT_WIRE, 6, 10, 40, 5),
+        request(TRANSPORT_NEUTRAL, 0, u32::MAX as usize, 0, 0),
+        request(TRANSPORT_NEUTRAL, 0, 0, u32::MAX as usize, 1),
+    ] {
+        assert_eq!(broker.check_request_budget_bytes(&input), 0);
+        assert_eq!(broker.output(), &[0]);
+    }
+    for index in [1, 2] {
+        let mut bounded = request(TRANSPORT_NEUTRAL, 0, 0, 0, 0);
+        bounded[index] = 1;
+        assert_eq!(broker.check_request_budget_bytes(&bounded), 0);
+    }
+    for end in 0..http.len() {
+        assert_eq!(
+            broker.check_request_budget_bytes(&http[..end]),
+            ERR_TRUNCATED
+        );
+        assert!(broker.output().is_empty());
+    }
+    for (index, value) in [(0, 0x83), (3, 0)] {
+        let mut bad = http.clone();
+        bad[index] = value;
+        assert_eq!(broker.check_request_budget_bytes(&bad), ERR_INVALID_TAG);
+    }
+    let mut extra = http;
+    extra.push(0);
+    assert_eq!(
+        broker.check_request_budget_bytes(&extra),
+        ERR_TRAILING_BYTES
+    );
+    assert!(broker.output().is_empty());
+}
+
 fn encode_route_meta(out: &mut Vec<u8>, m: &RouteMeta) {
     out.push(u8::from(m.local_only));
     out.push(m.transport);

@@ -2,6 +2,7 @@
   const {mount}=await import('/dom-shell.mjs'), root=document.querySelector('main');
   const pause=()=>new Promise(r=>setTimeout(r,10));
   const summaries=[];
+  const credentialSizes=new Map();
   const bytes=new Uint8Array(await (await fetch('/gateway.wasm')).arrayBuffer());
   const expectedDigest=await (await fetch('/gateway.digest')).text();
   const chunks=new Uint8Array(await (await fetch('/chunks.wasm')).arrayBuffer());
@@ -23,6 +24,8 @@
       'wasm-neutral-ok','wasm-neutral-mismatch','wasm-neutral-refused',
       'wasm-neutral-wrong-refused','wasm-neutral-headers-refused',
       'direct-cred-ok','wasm-cred-ok','cap-cred-ok','direct-cred-origin',
+      ...['direct','wasm','cap'].flatMap(driver=>
+        ['exact-ok','short','base','overflow'].map(kind=>driver+'-cred-'+kind)),
       'direct-cred-digest','cap-cred-override','wasm-cred-missing',
       'direct-cred-duplicate','direct-cred-invalid','direct-cred-large',
       'cap-cred-accessor','cap-cred-name','direct-cred-late','direct-cred-declaration',
@@ -46,6 +49,13 @@
       });
       if(mode.endsWith('-declaration'))save.credential_headers={'Bad Header':10};
       if(mode.endsWith('-width'))save.credential_headers={'x-local-key':2**32+marker.length};
+      if(mode.endsWith('-base'))save.request_bytes=1;
+      if(mode.endsWith('-overflow'))save.request_bytes=2**32+65536;
+      if(mode.endsWith('-exact-ok') || mode.endsWith('-short')){
+        const size=credentialSizes.get(mode.split('-')[0]);
+        if(!size)throw Error('missing measured credential request');
+        save.request_bytes=size-Number(mode.endsWith('-short'));
+      }
     }
     function getCredentials(req){
       acquired++;
@@ -184,6 +194,12 @@
         if(!path.startsWith('/api/'))return fetch(url,options);
         calls.push(path);
         if(new Headers(options.headers).get('x-local-key')===marker)attached++;
+        if(path==='/api/save' && mode.endsWith('-cred-ok')){
+          const utf8=s=>new TextEncoder().encode(s).length;
+          let size=utf8(url)+(options.body?.byteLength||0);
+          for(const [name,value] of Object.entries(options.headers))size+=utf8(name)+utf8(value);
+          credentialSizes.set(mode.split('-')[0],size);
+        }
         if(path==='/api/load'){
           if(mode==='direct-load-unavailable')return new Response('{}',{status:503});
           if(mode==='disposed')await new Promise(resolve=>{release=resolve;});

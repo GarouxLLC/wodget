@@ -95,21 +95,10 @@
     if (!live()) return {cancelled:true};
     if (!result.ok) return result;
 
-    const {wireReq,url}=canonical;
-    const body=wireReq?.body?.byteLength || 0;
-    let http=enc.encode(url).byteLength, fields=0;
-    for (const [k,v] of Object.entries(existing)) http+=enc.encode(k).byteLength+enc.encode(v).byteLength;
-    for (const f of wireReq?.fields || []) fields+=f.value?.byteLength || 0;
-    const baseRequestBytes=body+Math.max(http,fields);
-    const limit=route.request_bytes;
-    const bounded=Number.isFinite(limit) && limit>0;
-    if (baseRequestBytes>0xffffffff || (bounded && (!Number.isInteger(limit) || limit>0xffffffff)))
-      return {ok:false,...mapBrokerCredError(10)};
     const approved=brokerValidateCredentials({
       ...policy,checkInjection:true,
       existingHeaderNames:[...getFixedRouteHeaderNames(route),...policy.existingHeaderNames],
       suppliedPairs:result.pairs.map(([name,value])=>[name,redactCredentialValueMask(value)]),
-      baseRequestBytes,maxRequestBytes:bounded?limit:0,unboundedCompleteNeutral:!bounded,
     });
     if (!approved.ok) return approved;
 
@@ -117,8 +106,6 @@
     return {ok:true,materialize() {
       const headers=Object.assign(Object.create(null),existing);
       for (const [k,v] of result.pairs) headers[k]=v;
-      const init={...canonical.init,headers};
-      if (!checkRequestByteBudget({wireReq,url,init},route)) return {ok:false,...mapBrokerCredError(10)};
-      return {ok:true,init};
+      return {...canonical.init,headers};
     }};
   }

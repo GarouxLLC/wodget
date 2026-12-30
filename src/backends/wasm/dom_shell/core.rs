@@ -9,11 +9,18 @@ pub(super) fn top_level_core(network: bool) -> &'static str {
     static FULL: OnceLock<String> = OnceLock::new();
     let source = if network { &FULL } else { &LOCAL };
     source.get_or_init(|| {
-        let methods = |js: &'static str| if network { js } else { "" };
         let codec = format!(
             include_str!("assets/core/binary.mjs"),
-            request_writers = methods(include_str!("assets/core/request_writers.mjs")),
-            response_readers = methods(include_str!("assets/core/response_readers.mjs")),
+            request_writers = if network {
+                include_str!("assets/core/request_writers.mjs")
+            } else {
+                ""
+            },
+            response_readers = if network {
+                include_str!("assets/core/response_readers.mjs")
+            } else {
+                include_str!("assets/core/local_observation.mjs")
+            },
         );
         [
             include_str!("assets/core/top_level_core.mjs"),

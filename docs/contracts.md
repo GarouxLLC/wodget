@@ -361,7 +361,8 @@ admission, including denying `print_page`):
   Staged shells without a network driver omit the binary request and
   variable-length response methods used only by network calls and the
   immediate interpreter. They retain event and grant writers and the
-  broker observation reader. The immediate profiles keep the full codec.
+  local observation reader for tags and the actor entry slot. Network
+  and immediate profiles keep the full codec.
   The staged loader takes its common and isolated broker functions from
   the Rust packaging tables. The staged loader checks each required
   relay export once per validation and always checks the isolated actor
@@ -526,6 +527,18 @@ admission, including denying `print_page`):
   existing Rust credential checker admits the public declaration once
   before acquisition and checks the supplied names and masked values
   before Issue. Preserve duplicate names until the checker decides.
+  For a credentialed request, set bit 7 of the transport tag on
+  `broker_check_request_budget` and supply a u32 route limit. Only
+  the candidate accepts this form. A successful reply carries tag 1,
+  the little-endian u32 base charge and a boolean for unbounded
+  complete neutral requests. A denial returns 0 alone. Retain the
+  one-byte reply for ordinary calls. The browser measures the UTF-8
+  header pairs and payload sizes, checks u32 widths and passes the
+  receipt to the masked injection check. Rust charges the body plus
+  the larger of the field values and absolute URL with headers.
+  Wire admission separately bounds the relative URL plus the body.
+  Reject unrepresentable charges before the callback. The browser
+  materializes only the checked pairs after Issue.
   Each direct, WASM or JS driver
   creates a separate browser request for each attempted fetch. One
   `finally` block closes its deadline and parent abort listener, including

@@ -103,7 +103,7 @@
       }
       const policy=prepareCredentials(route,canonical);
       if (policy && !policy.ok) rejectTrustedRequest(call,'credentials',policy.code,policy.message,!!policy.blocked);
-      if (!checkRequestByteBudget(canonical,route)) rejectTrustedRequest(call,'request','budget',
+      if (!checkRequestByteBudget(canonical,route,policy)) rejectTrustedRequest(call,'request','budget',
         'REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes');
       if (!live()) throw Error('EFFECT_CANCELLED');
       const credentials=await resolveCredentials(ef,route,canonical,request.signal,live,policy);
@@ -113,11 +113,10 @@
       if (concurrent) throw Error(concurrent.message);
       if (!brokerIssue(opened,canonical.wireReq).ok) rejectTrustedRequest(call,'denied','denied',
         `WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`);
-      const ready=Object.hasOwn(credentials,'materialize')?credentials.materialize():credentials;
-      if (!ready.ok) rejectTrustedRequest(call,'credentials',ready.code,ready.message);
+      const outbound=Object.hasOwn(credentials,'materialize')?credentials.materialize():credentials.init;
       const attempt=request.dispatch(canonical);
       if (call.neutral) call.receipt=null;
-      const resp=await baseFetch(canonical.url,ready.init);
+      const resp=await baseFetch(canonical.url,outbound);
       if (!live()) throw Error('EFFECT_CANCELLED');
       return await readTrustedResponse(call,resp,attempt);
     } finally {

@@ -470,6 +470,18 @@ fn cdp_staged_transport() {
         ("wasm-cred-ok", None),
         ("cap-cred-ok", None),
         ("direct-cred-origin", Some("denied")),
+        ("direct-cred-exact-ok", None),
+        ("direct-cred-short", Some("budget")),
+        ("direct-cred-base", Some("budget")),
+        ("direct-cred-overflow", Some("budget")),
+        ("wasm-cred-exact-ok", None),
+        ("wasm-cred-short", Some("budget")),
+        ("wasm-cred-base", Some("budget")),
+        ("wasm-cred-overflow", Some("budget")),
+        ("cap-cred-exact-ok", None),
+        ("cap-cred-short", Some("budget")),
+        ("cap-cred-base", Some("budget")),
+        ("cap-cred-overflow", Some("budget")),
         ("direct-cred-digest", Some("denied")),
         ("cap-cred-override", Some("denied")),
         ("wasm-cred-missing", Some("auth_required")),
@@ -556,9 +568,10 @@ fn cdp_staged_transport() {
                 | "direct-cred-declaration"
                 | "direct-cred-width"
         );
+        let budget_denied = mode.ends_with("-cred-base") || mode.ends_with("-cred-overflow");
         assert_eq!(
             v["acquired"],
-            usize::from(credentials && !before_acquisition),
+            usize::from(credentials && !before_acquisition && !budget_denied),
             "{v}"
         );
         let approved = credentials && mode.ends_with("-ok");

@@ -49,6 +49,7 @@ pub(super) const IMMEDIATE_COMPLETE: &str = include_str!("assets/caps/immediate_
 pub(super) const IMMEDIATE_HTTP: &str = include_str!("assets/caps/immediate_http.mjs");
 pub(super) const MOUNT_RESPONSE: &str = concat!(
     include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/caps/immediate_request_budget.mjs"),
     include_str!("assets/caps/immediate_credential_tokens.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
     include_str!("assets/caps/immediate_declarations.mjs"),
@@ -60,6 +61,7 @@ pub(super) const MOUNT_RESPONSE: &str = concat!(
 );
 pub(super) const STAGED_RESPONSE: &str = concat!(
     include_str!("assets/caps/mount_response.mjs"),
+    include_str!("assets/staged/request_budget.mjs"),
     include_str!("assets/caps/credential_origin.mjs"),
     include_str!("assets/caps/credential_wire.mjs"),
     include_str!("assets/staged/credentials.mjs"),

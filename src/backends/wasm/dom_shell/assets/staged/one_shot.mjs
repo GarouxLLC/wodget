@@ -36,7 +36,7 @@
     const {ef,route,live}=call;
     const policy=prepareCredentials(route,canonical);
     if (policy && !policy.ok) return stopRequest(call,policy.code,policy.message,policy.blocked);
-    if (!checkRequestByteBudget(canonical,route)) {
+    if (!checkRequestByteBudget(canonical,route,policy)) {
       const source=ef.driver===1?'WASM capability request':'request';
       return stopRequest(call,'budget','REQUEST_BUDGET_EXCEEDED: '+source+' exceeds route request_bytes',true);
     }
@@ -51,10 +51,9 @@
     if (!brokerIssue(opened,canonical.wireReq).ok) {
       return stopRequest(call,'denied',ef.driver===1?'broker denied WASM capability request':'broker Issue denied',true);
     }
-    const ready=Object.hasOwn(prepared,'materialize')?prepared.materialize():prepared;
-    if (!ready.ok) return stopRequest(call,ready.code,ready.message,true);
+    const init=Object.hasOwn(prepared,'materialize')?prepared.materialize():prepared.init;
     request.dispatch(canonical);
-    return baseFetch(canonical.url,ready.init);
+    return baseFetch(canonical.url,init);
   }
 
   function failHttp(call,resp,code,message) {

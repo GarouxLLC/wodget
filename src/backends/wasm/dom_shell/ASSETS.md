@@ -51,10 +51,21 @@ lists work that remains open or requires a specific host assumption.
 with whole [request methods](assets/core/request_writers.mjs) and
 [response methods](assets/core/response_readers.mjs) for network-capable
 or immediate profiles. A staged profile without either network driver
-still writes grants and native events and reads broker observations.
+still writes grants and native events. Its [local reader](assets/core/local_observation.mjs)
+consumes the tag for ambient denial and disposal, plus a slot for Enter.
 The [WASM resource helpers](assets/core/wasm_resources.mjs) follow the
 classes on both paths. Review the formatted module in the shell audit.
 The reference build must remain byte-identical.
+
+## Following a credentialed request
+
+Start with [the declaration and acquisition steps](assets/staged/credentials.mjs).
+[The budget adapter](assets/staged/request_budget.mjs) reports lengths
+and the canonical URL to [Rust](../../../../crates/fetch-broker-wasm/src/transport.rs)
+before acquisition. The browser stores the returned base charge and
+unbounded flag on this request's private policy record. The masked
+injection check consumes that record. The [immediate budget check](assets/caps/immediate_request_budget.mjs)
+belongs to the reference profile.
 
 ## Following one Wire mutation
 

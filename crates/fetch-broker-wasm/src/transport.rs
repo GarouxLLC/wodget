@@ -646,6 +646,22 @@ fn approved_origin_str(meta: &RouteMeta) -> &str {
 }
 
 /// Checks route request byte budget using checked arithmetic (zero overflow).
+// Credential injection charges the larger representation once, including
+// the body in either case. Both the ordinary check and the later masked
+// injection check must use the same canonical byte accounting.
+fn request_base_bytes(input: &RequestBudgetInput) -> Option<usize> {
+    let http = input.url.len().checked_add(input.header_bytes)?;
+    http.max(input.field_value_bytes)
+        .checked_add(input.body_bytes)
+}
+
+fn unbounded_request(input: &RequestBudgetInput) -> bool {
+    input.transport == TRANSPORT_NEUTRAL
+        && !input.local_only
+        && !input.has_stream_limits
+        && input.request_bytes == 0
+}
+
 pub fn check_request_byte_budget(input: &RequestBudgetInput) -> bool {
     if !input.has_request_bytes {
         return true;
@@ -670,30 +686,11 @@ pub fn check_request_byte_budget(input: &RequestBudgetInput) -> bool {
             .is_some_and(|total| total <= input.request_bytes);
     }
 
-    let url_bytes = input.url.len();
-    if input.transport == TRANSPORT_NEUTRAL && url_bytes > NEUTRAL_MAX_TRANSPORT_URL_BYTES {
+    if input.transport == TRANSPORT_NEUTRAL && input.url.len() > NEUTRAL_MAX_TRANSPORT_URL_BYTES {
         return false;
     }
-    if input.transport == TRANSPORT_NEUTRAL
-        && !input.local_only
-        && !input.has_stream_limits
-        && input.request_bytes == 0
-    {
-        return true;
-    }
-    let Some(http_total) = url_bytes
-        .checked_add(input.header_bytes)
-        .and_then(|v| v.checked_add(input.body_bytes))
-    else {
-        return false;
-    };
-    if http_total > input.request_bytes {
-        return false;
-    }
-    let Some(field_total) = input.field_value_bytes.checked_add(input.body_bytes) else {
-        return false;
-    };
-    field_total <= input.request_bytes
+    unbounded_request(input)
+        || request_base_bytes(input).is_some_and(|bytes| bytes <= input.request_bytes)
 }
 
 fn parse_absolute_http_base_with_search(raw: &str) -> Result<(String, String), LowerError> {
@@ -2310,14 +2307,22 @@ pub fn dispatch_check_request_budget(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
         return ERR_LIMIT_EXCEEDED;
     }
     let mut dec = TransportDecoder::new(bytes);
+    // The 6C credential path requests an additional base charge and
+    // unbounded flag. Keep the 6B single-byte result for ordinary inputs.
+    let mut charge = false;
     let parsed: Result<RequestBudgetInput, i32> = (|| {
-        let transport = dec.read_u8()?;
+        let tag = dec.read_u8()?;
+        charge = cfg!(feature = "candidate-host") && tag & 0x80 != 0;
+        let transport = if charge { tag & 0x7f } else { tag };
         if transport > TRANSPORT_NEUTRAL {
             return Err(ERR_INVALID_TAG);
         }
         let local_only = dec.read_bool()?;
         let has_stream_limits = dec.read_bool()?;
         let has_request_bytes = dec.read_bool()?;
+        if charge && !has_request_bytes {
+            return Err(ERR_INVALID_TAG);
+        }
         let request_bytes = dec.read_usize()?;
         let url = dec.read_bytes_bounded(MAX_TRANSPORT_INPUT_BYTES)?;
         let header_bytes = dec.read_usize()?;
@@ -2340,9 +2345,20 @@ pub fn dispatch_check_request_budget(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
         Ok(v) => v,
         Err(code) => return code,
     };
-    let ok = check_request_byte_budget(&input);
-    out.push(u8::from(ok));
-    i32::from(ok)
+    if !check_request_byte_budget(&input) {
+        out.push(0);
+        return 0;
+    }
+    out.push(1);
+    if charge {
+        let Some(base) = request_base_bytes(&input).and_then(|n| u32::try_from(n).ok()) else {
+            out[0] = 0;
+            return 0;
+        };
+        out.extend_from_slice(&base.to_le_bytes());
+        out.push(u8::from(unbounded_request(&input)));
+    }
+    1
 }
 
 type RawHeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;

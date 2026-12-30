@@ -1186,6 +1186,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/assets/caps/immediate_request_budget.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/caps/immediate_request_budget.mjs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/assets/caps/immediate_response.mjs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1511,6 +1519,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/core/lazy_globals.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/core/local_observation.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/core/local_observation.mjs"
         )),
     ),
     (
@@ -3103,6 +3119,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/assets/staged/relays.mjs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/assets/staged/request_budget.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/assets/staged/request_budget.mjs"
         )),
     ),
     (

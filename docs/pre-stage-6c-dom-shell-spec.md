@@ -511,6 +511,18 @@ preflight and increments it three times. Keep JS responsible for URL
 parsing, the host object boundary, byte measurements and the final
 materialization. Authorization at the remote service is independent.
 
+For a declared credential request, check base admission after declaration
+validation and before calling the provider. Use the candidate form of
+`broker_check_request_budget` with bit 7 of the transport byte set.
+Pass the original route limit and the measured canonical URL, header,
+field and body sizes. Reject missing or out-of-range limits. Require a
+six-byte success receipt containing tag 1, the u32 base charge and
+the unbounded flag. Keep these values private to this attempt through
+the callback. Reject a failed or malformed receipt before acquisition.
+The same Rust calculation must cover both HTTP and field encodings.
+Apply the existing masked injection check before Issue. Construct the
+outbound header object once from the checked names and values.
+
 ### Direct and confined results
 
 For a single dispatch, use the shared browser driver in
