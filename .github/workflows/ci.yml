@@ -70,6 +70,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/doc-capabilities/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Non-browser SSR tests attach the immediate WASI runtime pair.
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --lib --tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test pre_stage6_dom_freeze

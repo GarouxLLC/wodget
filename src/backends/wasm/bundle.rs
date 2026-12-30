@@ -7787,10 +7787,7 @@ app "NoValidateFailClosed" {
 
     #[test]
     fn finding3_concurrent_readers_never_observe_mixed_generations() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        };
+        use std::sync::{Arc, mpsc};
 
         let two_actor_src = r#"
 app "ConcurrentTwoActor" {
@@ -7871,16 +7868,20 @@ app "ConcurrentOneActor" {
         let live_dir = Arc::new(root.join("live"));
         iso2.write_to(&live_dir).unwrap();
 
-        let done = Arc::new(AtomicBool::new(false));
-        let verified_reads = Arc::new(AtomicUsize::new(0));
-
+        // Each publication races one read per reader. A rendezvous starts the
+        // read without waiting for it to finish. Continuously reacquiring the
+        // shared lock can starve both writers on reader-preferring systems.
+        const WRITERS: usize = 2;
+        const ATTEMPTS: usize = 12;
+        let mut start_reads = Vec::new();
         let mut reader_handles = Vec::new();
         for _ in 0..4 {
             let live_dir = Arc::clone(&live_dir);
-            let done = Arc::clone(&done);
-            let verified_reads = Arc::clone(&verified_reads);
+            let (start, requests) = mpsc::sync_channel(0);
+            start_reads.push(start);
             reader_handles.push(std::thread::spawn(move || {
-                while !done.load(Ordering::Relaxed) {
+                let mut verified = 0;
+                for () in requests {
                     let _lock = acquire_bundle_read_lock(&live_dir)
                         .expect("reader must acquire shared bundle lock");
                     let raw = fs::read_to_string(live_dir.join("manifest.json"))
@@ -7923,21 +7924,26 @@ app "ConcurrentOneActor" {
                         }
                         _ => {}
                     }
-                    verified_reads.fetch_add(1, Ordering::Relaxed);
+                    verified += 1;
                 }
+                verified
             }));
         }
 
         // Publish alternating generations (shared <-> iso2 <-> iso1) plus injected
         // pre-commit failures across two concurrent writer threads.
         let mut writer_handles = Vec::new();
-        for writer_idx in 0..2 {
+        for writer_idx in 0..WRITERS {
+            let start_reads = start_reads.clone();
             let live_dir = Arc::clone(&live_dir);
             let iso2 = Arc::clone(&iso2);
             let iso1 = Arc::clone(&iso1);
             let shared = Arc::clone(&shared);
             writer_handles.push(std::thread::spawn(move || {
-                for iter in 0..12 {
+                for iter in 0..ATTEMPTS {
+                    for start in &start_reads {
+                        start.send(()).expect("reader must still be active");
+                    }
                     match (iter + writer_idx) % 4 {
                         0 => {
                             let outcome = shared.write_to_with_outcome(&live_dir).unwrap();
@@ -7965,14 +7971,13 @@ app "ConcurrentOneActor" {
         for h in writer_handles {
             h.join().expect("writer thread panicked");
         }
-        done.store(true, Ordering::Relaxed);
+        drop(start_reads);
         for h in reader_handles {
-            h.join().expect("reader thread observed mixed generation");
+            assert_eq!(
+                h.join().expect("reader thread observed mixed generation"),
+                WRITERS * ATTEMPTS
+            );
         }
-        assert!(
-            verified_reads.load(Ordering::Relaxed) > 0,
-            "readers should have verified live snapshots"
-        );
         // Verify destination directory is NEVER polluted with lock dotfiles
         // (only the bounded `.wodget-generations` snapshot directory is permitted).
         for entry in fs::read_dir(&*live_dir).unwrap() {

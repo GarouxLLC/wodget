@@ -13413,15 +13413,18 @@ app "SsrConcTwo" {
         let _ = fs::remove_dir_all(&dir);
         iso2.write_to(&dir).unwrap();
 
-        let done = Arc::new(AtomicBool::new(false));
-        let reads = Arc::new(AtomicUsize::new(0));
+        // Start a fresh load on each reader per publication, without letting
+        // a tight loop of shared locks starve the publisher.
+        const PUBLICATIONS: usize = 18;
+        let mut start_reads = Vec::new();
         let mut readers = Vec::new();
         for idx in 0..4 {
             let dir = dir.clone();
-            let done = Arc::clone(&done);
-            let reads = Arc::clone(&reads);
+            let (start, requests) = std::sync::mpsc::sync_channel(0);
+            start_reads.push(start);
             readers.push(thread::spawn(move || {
-                while !done.load(Ordering::Relaxed) || reads.load(Ordering::Relaxed) < 12 {
+                let mut reads = 0;
+                for () in requests {
                     let loaded = if idx % 2 == 0 {
                         SsrBundle::load_from_dir(&dir)
                             .expect("SsrBundle::load_from_dir must never observe mixed generation")
@@ -13458,12 +13461,16 @@ app "SsrConcTwo" {
                         }
                         other => panic!("unexpected actor_isolation: {other:?}"),
                     }
-                    reads.fetch_add(1, Ordering::Relaxed);
+                    reads += 1;
                 }
+                reads
             }));
         }
 
-        for i in 0..18 {
+        for i in 0..PUBLICATIONS {
+            for start in &start_reads {
+                start.send(()).expect("SSR reader must still be active");
+            }
             let b = match i % 3 {
                 0 => &shared2,
                 1 => &iso1,
@@ -13472,11 +13479,10 @@ app "SsrConcTwo" {
             let out = b.write_to_with_outcome(&dir).unwrap();
             assert!(out.cleanup_warnings.is_empty());
         }
-        done.store(true, Ordering::Relaxed);
+        drop(start_reads);
         for h in readers {
-            h.join().expect("SSR reader panicked");
+            assert_eq!(h.join().expect("SSR reader panicked"), PUBLICATIONS);
         }
-        assert!(reads.load(Ordering::Relaxed) >= 12);
         let _ = fs::remove_dir_all(&dir);
     }
 }
