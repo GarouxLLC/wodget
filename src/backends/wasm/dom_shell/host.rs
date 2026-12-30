@@ -42,6 +42,7 @@ pub(super) fn codec() -> String {
         RETIRE = RETIRE,
         CLEANUP = CLEANUP,
         OBSERVE = OBSERVE,
+        NESTED_INPUT = NESTED_INPUT,
         OBSERVE_TIMER = OBSERVE_TIMER,
         EFFECT_COUNTS = EFFECT_COUNTS,
         STALE = STALE,

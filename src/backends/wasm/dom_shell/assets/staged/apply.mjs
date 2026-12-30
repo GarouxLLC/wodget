@@ -285,6 +285,7 @@
     const previous=activePendingDomSync, sync=frameSync, activations=[];
     let applied=0,fault=null;
     activePendingDomSync=sync;
+    activeTicket=ticket;
     try{
       for(;applied<ops.length;applied++){
         guard(!stats.disposed && !slot.faulted && !interrupted);
@@ -294,6 +295,7 @@
     }catch(err){
       fault=err instanceof Error?err:new Error(String(err));
     }finally{
+      activeTicket=null;
       if(sync.size)sync.clear();
       activePendingDomSync=previous;
     }

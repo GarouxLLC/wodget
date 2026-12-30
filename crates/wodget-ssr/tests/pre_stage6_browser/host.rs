@@ -709,54 +709,36 @@ fn cdp_staged_reentrant_write() {
             json!({"enabled":true}),
         )
         .unwrap();
-    let rows=browser.cdp.eval_promise(r#"(async()=>{
-        const {mount}=await import('/dom-shell.mjs');
-        const root=document.querySelector('main'),rows=[];
-        const native=Object.getOwnPropertyDescriptor(Node.prototype,'nodeValue');
-        let previous=null;
-        for(const mode of ['focus','nested','dispose','remount']){
-          const commits=[];
-          const app=await mount(root,{config:'/manifest.json',onFrameCommit:e=>commits.push(e.frameApplyCount)});
-          const button=root.querySelector('button'),input=root.querySelector('input');
-          const text=button.firstChild;
-          let during=null,seen=null,focus=0;
-          input.addEventListener('focus',()=>focus++);
-          Object.defineProperty(text,'nodeValue',{configurable:true,get:native.get,set(value){
-            delete this.nodeValue;
-            native.set.call(this,value);
-            during=app.getStats().frameApplyCount;
-            input.focus();
-            seen=root.querySelector('.seen').textContent;
-            if(mode==='nested')button.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
-            if(mode==='dispose')app.unmount();
-          }});
-          previous?.click();
-          button.click();
-          const stats=app.getStats();
-          const row={mode,during,seen,focus,events:stats.eventCount,after:root.querySelector('.seen')?.textContent,
-            faults:stats.isolatedActorFaults,frames:stats.frameApplyCount,
-            terminal:stats.terminalEffectMappings,commits};
-          app.unmount();
-          previous=button;
-          rows.push({...row,children:root.childNodes.length});
-        }
-        return rows;
-    })()"#).unwrap();
+    let rows = browser
+        .cdp
+        .eval_promise(include_str!("reentrant_write.mjs"))
+        .unwrap();
     println!("reentrant writes {rows}");
     for row in rows.as_array().unwrap() {
         assert_eq!(row["during"], 1, "{row}");
-        assert_eq!(row["focus"], 1, "{row}");
+        assert_eq!(row["afterInput"], 1, "{row}");
+        let count = match row["mode"].as_str().unwrap() {
+            "limit" => 256,
+            "overflow" => 257,
+            "cancelable" | "captureError" | "recursiveCapture" => 2,
+            _ => 1,
+        };
+        assert_eq!(row["focus"], count, "{row}");
         assert_eq!(row["seen"], "0", "{row}");
         assert_eq!(row["terminal"], 0, "{row}");
         assert_eq!(row["children"], 0, "{row}");
-        if row["mode"] == "focus" || row["mode"] == "remount" {
-            assert_eq!(row["after"], "1", "{row}");
-            assert_eq!(row["commits"], json!([1, 2, 3]), "{row}");
+        if matches!(row["mode"].as_str(), Some("focus" | "remount" | "limit")) {
+            assert_eq!(row["after"], count.to_string(), "{row}");
+            assert_eq!(
+                row["commits"],
+                json!((1..=count + 2).collect::<Vec<_>>()),
+                "{row}"
+            );
             assert_eq!(row["faults"], 0, "{row}");
         } else {
             assert_eq!(row["commits"], json!([1]), "{row}");
             assert_eq!(row["frames"], 1, "{row}");
-            if row["mode"] == "nested" {
+            if row["mode"] != "dispose" {
                 assert_eq!(row["faults"], 1, "{row}");
             }
         }
@@ -1270,49 +1252,7 @@ fn cdp_staged_boundary_cost() {
 // adds overhead, so the component timings are diagnostic only.
 fn profile_fresh_clicks() {
     let (_server, mut browser, _) = paired_counters();
-    let script = r#"(async()=>{
-      const root=document.querySelector('main');
-      const modules=await Promise.all([import('/reference.mjs'),import('/dom-shell.mjs')]);
-      const instantiate=WebAssembly.instantiate;
-      const rows=[[],[]];
-      let sample=null;
-      WebAssembly.instantiate=async(...args)=>{
-        const instance=await instantiate(...args);
-        const exports=Object.assign(Object.create(null),instance.exports);
-        for(const name of ['actor_dispatch_event','broker_validate_frame','broker_host_step']){
-          const target=exports[name];
-          if(!target)continue;
-          exports[name]=(...params)=>{
-            if(!sample)return target(...params);
-            const key=name==='actor_dispatch_event'?'actor':sample.count++===0?'validate':'finish';
-            const t=performance.now();
-            const result=target(...params);
-            sample[key]+=(performance.now()-t)*1000;
-            return result;
-          };
-        }
-        return {exports};
-      };
-      try {
-        for(let i=0;i<100;i++)for(const k of [i%2,1-i%2]){
-          const app=await modules[k].mount(root,{config:k?'/manifest.json':'/reference.json'});
-          const button=root.querySelector('button');
-          for(let j=0;j<10;j++){
-            const row={actor:0,validate:0,finish:0,count:0};
-            sample=row;
-            const t=performance.now();
-            button.click();
-            row.total=(performance.now()-t)*1000;
-            sample=null;
-            if(row.count!==1+k || button.textContent!==String(j+1))throw Error('unexpected turn');
-            row.other=row.total-row.actor-row.validate-row.finish;
-            rows[k].push(row);
-          }
-          app.unmount();
-        }
-        return rows;
-      }finally{WebAssembly.instantiate=instantiate;}
-    })()"#;
+    let script = include_str!("fresh_clicks.mjs");
     let data = browser.cdp.eval_promise(script).unwrap();
     for k in 0..2 {
         let events = data[k].as_array().unwrap();
@@ -1323,7 +1263,19 @@ fn profile_fresh_clicks() {
                 .enumerate()
                 .filter_map(|(i, e)| ((i % 10 == 0) == first).then_some(e))
                 .collect();
-            for label in ["actor", "validate", "finish", "other", "total"] {
+            for label in [
+                "before",
+                "actor",
+                "handoff",
+                "prepareIO",
+                "validate",
+                "apply",
+                "finishIO",
+                "finish",
+                "publish",
+                "other",
+                "total",
+            ] {
                 let mut samples: Vec<_> =
                     group.iter().map(|e| e[label].as_f64().unwrap()).collect();
                 samples.sort_by(f64::total_cmp);

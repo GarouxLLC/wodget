@@ -7,18 +7,34 @@
   const frameSync=new Map();
   let interrupted=false, drainingObservations=false;
 
-  // Synchronous focus changes can occur during a DOM removal. Snapshot
-  // only noncancelable focus observations, never the live event.
+  let activeTicket=null, capturing=false;
+  // DOM writes can transfer focus between actors. Ask the pending
+  // session before retaining a snapshot. Never keep the native Event.
   function deferObservation(actor,key,lid,within,event,name,flags){
     if(!frameActive)return false;
-    const slot=actorSlots[actor];
-    if(observations.length===256 || !lid ||
-        (within===null && (event.cancelable || !['focus','blur','focusin','focusout'].includes(name)))){
+    if(capturing || interrupted || !activeTicket){
       interrupted=true;
       return true;
     }
-    const bytes=within===null?encodeDomEvent(lid,name,flags,event):null;
-    observations.push({slot,key,lid,within,bytes,owner:slot.binding,listener:slot.listeners.get(key)});
+    capturing=true;
+    try{
+      const slot=actorSlots[actor],owner=slot.binding,listener=slot.listeners.get(key);
+      const type=within===null?name:'focuswithin';
+      if(!hostStep.nested(activeTicket,owner,lid,observations.length,event?.cancelable,type)){
+        interrupted=true;
+        return true;
+      }
+      const bytes=within===null?encodeDomEvent(lid,name,flags,event):null;
+      observations.push({slot,key,lid,within,bytes,owner,listener});
+    }catch{
+      // A listener exception does not propagate through dispatchEvent.
+      interrupted=true;
+    }finally{
+      capturing=false;
+      // The setter can still call getStats before it returns. Detach the
+      // interrupted channel now, before the outer write unwinds.
+      if(interrupted)disposeFrameSession();
+    }
     return true;
   }
 

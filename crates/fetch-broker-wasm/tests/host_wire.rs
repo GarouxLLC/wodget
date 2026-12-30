@@ -497,6 +497,89 @@ fn published_counters_are_actor_local_and_reset_without_losing_the_sibling() {
 }
 
 #[test]
+fn nested_input_binds_both_the_writer_ticket_and_the_focus_target() {
+    let (mut b, writer) = relay_session();
+    let target = b.output()[16..36].to_vec();
+    let mut body = writer;
+    body.extend(1u64.to_le_bytes());
+    body.extend([0; 2]);
+    let mut frame = b"MRFW".to_vec();
+    frame.extend([0; 36]);
+    body.extend(counted(&frame));
+    assert_eq!(b.host_step_bytes(&envelope(2, &body)), 1);
+    assert_eq!(b.output()[6], 102);
+    let mut finish = b.output()[12..48].to_vec();
+    let mut input = vec![22];
+    input.extend(&finish);
+    input.extend(&target);
+    input.extend(5u32.to_le_bytes());
+    input.extend(255u32.to_le_bytes());
+    input.push(0);
+    finish.extend([0; 5]);
+    for i in 1..input.len() {
+        assert!(b.host_step_bytes(&envelope(4, &input[..i])) < 0);
+        assert!(b.output().is_empty());
+    }
+    for offset in [1, 9, 13, 21, 29, 37, 45, 49] {
+        let mut stale = input.clone();
+        stale[offset] ^= 1;
+        if offset == 45 {
+            stale[offset] = 2;
+        }
+        stale.extend(b"focus");
+        assert_eq!(b.host_step_bytes(&envelope(4, &stale)), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+    }
+    for name in ["focus", "blur", "focusin", "focusout", "focuswithin"] {
+        let mut request = input.clone();
+        request.extend(name.as_bytes());
+        assert_eq!(b.host_step_bytes(&envelope(4, &request)), 1);
+        assert_eq!(b.output(), envelope(104, &[]));
+    }
+    assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+    assert_eq!(b.output()[6], 104);
+    input.extend(b"click");
+    assert_eq!(b.host_step_bytes(&envelope(4, &input)), 1);
+    assert_eq!(b.output(), envelope(106, &[]));
+    assert!(b.dom_state().is_some());
+}
+
+#[test]
+fn interrupted_writes_cannot_publish_even_if_the_rejection_is_ignored() {
+    for (listener, queued, cancelable, name) in [
+        (0u32, 0u32, 0, "focus"),
+        (42, 256, 0, "blur"),
+        (42, 0, 1, "focus"),
+        (42, 0, 0, "click"),
+        (42, 0, 0, "focusin-extra"),
+    ] {
+        let mut b = Broker::new();
+        let mut request = bind();
+        request[20] = 2;
+        assert_eq!(b.host_step_bytes(&request), 1);
+        assert_eq!(
+            b.host_step_bytes(&prepare(&[3, 42, 0, 0, 0, 10, 0, 0, 0])),
+            1
+        );
+        assert_eq!(b.output()[6], 102);
+        let mut finish = b.output()[12..48].to_vec();
+        let mut input = vec![22];
+        input.extend(&finish);
+        input.extend(&finish[..20]);
+        input.extend(listener.to_le_bytes());
+        input.extend(queued.to_le_bytes());
+        input.push(cancelable);
+        input.extend(name.as_bytes());
+        assert_eq!(b.host_step_bytes(&envelope(4, &input)), 1);
+        assert_eq!(b.output(), envelope(107, &[]));
+        finish.extend([1, 0, 0, 0, 0]);
+        assert_eq!(b.host_step_bytes(&envelope(3, &finish)), 1);
+        assert_eq!(b.output(), envelope(106, &[]));
+        assert!(b.dom_state().is_none());
+    }
+}
+
+#[test]
 fn live_csr_empty_frame_and_rejected_rebind() {
     let mut request = bind();
     request[20] = 2;

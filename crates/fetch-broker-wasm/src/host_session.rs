@@ -372,6 +372,10 @@ impl HostSession {
         self.effects.len()
     }
 
+    pub(crate) fn applying(&self, ticket: Ticket) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.ticket == ticket)
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.pending.is_some()
             || self

@@ -16,6 +16,18 @@ pub const MAX_REQUEST_BYTES: usize = MAX_WFRM_BYTES + 64;
 pub const ERR_PROTOCOL: i32 = -101;
 pub const ERR_ACK: i32 = -102;
 
+// The browser retains listener identity and snapshots. Its array includes
+// the consumed prefix until the outermost drain returns.
+fn deferrable(listener: u32, queued: u32, cancelable: bool, name: &[u8]) -> bool {
+    listener != 0
+        && queued < 256
+        && !cancelable
+        && matches!(
+            name,
+            b"focus" | b"blur" | b"focusin" | b"focusout" | b"focuswithin"
+        )
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -250,16 +262,20 @@ impl Channel {
                     out.push(1);
                     binding(out, owner);
                 } else {
-                    self.issued = None;
-                    self.session = None;
-                    self.drain = None;
-                    self.disposed = true;
+                    self.dispose();
                     out.push(0);
                 }
                 Ok(CLEANUP)
             }
             _ => Err(ERR_INVALID_TAG),
         }
+    }
+
+    fn dispose(&mut self) {
+        self.issued = None;
+        self.session = None;
+        self.drain = None;
+        self.disposed = true;
     }
 
     // Keep registration and observation decoding off the per-frame WASM
@@ -345,6 +361,29 @@ impl Channel {
     ) -> Result<u16, i32> {
         let session = self.session.as_mut().ok_or(ERR_PROTOCOL)?;
         match r.0.first().copied() {
+            Some(NESTED_INPUT) if !self.fixture && !session.holding() => {
+                r.byte()?;
+                let ticket = r.ticket()?;
+                let target = r.binding()?;
+                let listener = r.u32()?;
+                let queued = r.u32()?;
+                let cancelable = match r.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ERR_INVALID_TAG),
+                };
+                // A DOM write can transfer focus to a different live actor.
+                if !session.applying(ticket) || session.binding(target.actor) != Some(target) {
+                    return Ok(STALE);
+                }
+                if deferrable(listener, queued, cancelable, r.0) {
+                    return Ok(WORK);
+                }
+                // No subsequent FINISH may publish the interrupted frame,
+                // even if the browser drops the rejection.
+                self.dispose();
+                Ok(REJECT)
+            }
             Some(RELEASE_HELD) => {
                 r.byte()?;
                 let owner = r.binding()?;

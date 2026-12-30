@@ -191,6 +191,20 @@ class HostChannel {
       v.setUint32(p+1,bytes.length,true);a.set(bytes,p+5);
     });
   }
+  nested(ticket,target,lid,queued,cancelable,name){
+    const bytes=new TextEncoder().encode(name);
+    const [tag,r]=this.#call(OBSERVE,66+bytes.length,(v,a,p)=>{
+      a[p]=NESTED_INPUT;
+      a.set(ticket,p+1);
+      a.set(target,p+37);
+      v.setUint32(p+57,lid,true);
+      v.setUint32(p+61,queued,true);
+      a[p+65]=cancelable?1:0;
+      a.set(bytes,p+66);
+    });
+    r.end();
+    return tag===WORK;
+  }
   counts(){
     return this.#call(OBSERVE,1,(v,a,p)=>{a[p]=EFFECT_COUNTS;});
   }

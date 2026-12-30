@@ -1832,6 +1832,216 @@ The controls suggest measuring that work and the surrounding browser
 path separately before changing the number of crossings. They do not
 explain differences in application load or compilation time.
 
+### Direct actor dispatch experiment after `6fc0159`
+
+The trial replaced dynamic actor export selection with direct calls,
+copied the reply before returning to a listener and only sampled the
+broker steps used by the probe. These changes added a separate staged
+call helper. The following independent pairs use the same immediate
+reference, first in each cell. Timing is in µs except mount in ms.
+
+| Pair | Mount p95 | Fresh click p95 / p99 | Sustained p95 / p99 |
+| --- | ---: | ---: | ---: |
+| 1 | 29.26 → 29.72 | 90 / 165 → 105 / 185 | 20 / 45 → 20 / 40 |
+| 2 | 26.42 → 29.18 | 90 / 160 → 105 / 165 | 15 / 35 → 15 / 40 |
+| 3 | 30.60 → 30.32 | 85 / 125 → 95 / 145 | 20 / 50 → 20 / 55 |
+
+All three fresh p95 comparisons missed. Pair 2 also missed mount p95
+and sustained p99. Fresh p99 missed in pairs 1 and 3. In the separate
+diagnostic for pair 3 the 900 later clicks averaged 39.60 → 48.83 µs.
+Actor dispatch averaged 23.27 → 24.66 µs, validation or preparation
+2.43 → 3.23 µs, finish 0 → 2.64 µs and the remainder 13.89 → 18.31 µs.
+There was no repeatable reason to keep a second dispatch implementation.
+The trial was removed before changing nested observation admission.
+
+## Nested input admission after `6fc0159`
+
+The first measurements in this section precede the follow-up
+[stats read inside the setter](#stats-read-inside-the-setter).
+
+The [nested input protocol](pre-stage-6c-dom-shell-spec.md#nested-input-during-a-required-write)
+moves focus admission and the overflow decision into the session.
+Rust can discard an interrupted turn before the browser attempts to
+acknowledge it. The browser still owns the event sample, the number
+of captured entries and the identity of the listener. A capture
+exception now stops publication even if the browser consumes that
+exception inside event dispatch. The immediate default is unchanged.
+
+The native candidate suite passed 114 checks with one ignored. The
+wire cases cover truncation, stale writer and target fields, a live
+sibling focus target, all five eligible names, listener zero, the
+queue boundary, cancelability, an unknown name and a late successful
+acknowledgement attempt after rejection. Chromium passed all 17 selected
+compatibility cases and all nine selected adapter and target cases.
+The live setter fixture checked the sequence of 258 frame publications
+after 256 focus observations. With 257, a cancelable focus, a sampling
+exception or a nested click, only the initial mount published. The
+fixture also checked disposal and remount.
+
+The compiler passed 45 focused tests and both artifact checks, including
+all 8,192 isolated masks. All 12 immediate reference digests matched.
+The handwritten union is 5,912 lines. The extra 29 lines include the
+conditional observation exchange and failure handling. Keeping the
+decision in one Rust implementation takes precedence over line count.
+
+| Local artifact | Bytes | Gzip | SHA-256 |
+| --- | ---: | ---: | --- |
+| Candidate WASI broker | 349594 | 127062 | `21a5da6e0ed713e785a9aa362060d1e6ad8b8cb096aad4ca5d3547ab8c9622c9` |
+| Candidate import-free broker | 330825 | — | `92a535205c32b41fe3c45026af77d825741c5f0c0640772d88fe6cac9ec92dd8` |
+| Minified 1000 | 89544 | 30528 | `d2a8c3d66fa94fa285ad7730ac359abf3962eb53191c8a048388148dc0263b5e` |
+| Minified 1800 | 129049 | 41557 | `9ffd402895b827e32825bca833901088f5870e47cf2c90d4e119aa35c2791e32` |
+| Minified 17e0 | 170780 | 53172 | `46051586a0067272e52a7b7ab688ffdddb08ee094950fdbdf99099560b2767ab` |
+| Minified 1fe0 | 210340 | 64739 | `b7d76b30570f9c25ad0fee4f68ccd13ee398a12eea415fcb05530a8630e4fce7` |
+
+### Fresh-click intervals
+
+The [dedicated diagnostic](../crates/wodget-ssr/tests/pre_stage6_browser/fresh_clicks.mjs)
+uses an independent pair after the gate samples. It checks the
+sequence and number of actor dispatches, broker input allocations,
+steps and output length reads. A normal click still makes one actor
+dispatch. The immediate profile calls the broker once and the staged
+profile twice. Each profile has 100 first and 900 later clicks.
+The clock readings and wrapper calls add overhead. The numbers are
+means, sensitive to outliers and rounded to 0.01 µs.
+
+| Interval, mean µs | First immediate | First staged | Later immediate | Later staged | Later change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before dispatch | 29.70 | 23.80 | 5.12 | 6.04 | 0.92 |
+| Actor dispatch | 75.25 | 58.80 | 25.69 | 28.32 | 2.63 |
+| Actor reply to broker input | 3.05 | 3.15 | 1.68 | 2.55 | 0.87 |
+| First request and result metadata | 3.25 | 3.10 | 3.63 | 2.07 | -1.56 |
+| Validate or prepare | 4.65 | 4.75 | 2.67 | 3.61 | 0.94 |
+| Finish request and result metadata | 0.00 | 1.45 | 0.00 | 1.60 | 1.60 |
+| Finish | 0.00 | 4.75 | 0.00 | 2.97 | 2.97 |
+| Copy replies, apply, publish and return | 18.15 | 23.85 | 7.94 | 9.95 | 2.01 |
+| Whole click | 134.05 | 123.65 | 46.74 | 57.11 | 10.37 |
+
+The two broker steps together add 3.91 µs on later clicks in this
+sample. The two request intervals together differ by 0.04 µs. They
+include the calls that reserve input space and return output pointers
+and lengths, plus writing the input. The immediate first request had
+a median of zero and p95 of 5 µs at the available clock resolution.
+Its 3.63 µs mean makes the 0.04 µs difference particularly sensitive
+to rare slow samples. This gives no stable estimate of a crossing toll.
+
+Both profiles call the same actor program. The change in actor time
+alone illustrates why one run cannot identify a cause for every
+difference. The staged path spent 5.72 µs between reading the first
+reply length and starting the acknowledgement, then 4.23 µs after
+reading the second reply length. The immediate path performs DOM
+writes and publication together, so the table compares their sum.
+On the separate uninstrumented page fresh click p95 was 100 → 105 µs
+and p99 was 160 → 165 µs. Those passed in this run. The sustained
+p99 change from 35 to 45 µs missed.
+
+### Application corpus with nested admission
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 519782 | 36.7 → 37.6 | 61.2 → 69.1 | **+12.91%** | 5696 → 5760 |
+| crm-board | 415480 → 435553 | 22.7 → 26.1 | 44.3 → 40.6 | -8.35% | 576 → 576 |
+| interactive-map | 416870 → 436944 | 22.2 → 22.0 | 41.4 → 40.5 | -2.17% | 768 → 768 |
+| plan-review | 418481 → 436257 | 19.7 → 19.7 | 35.0 → 38.0 | +8.57% | 768 → 768 |
+| ui-controls | 391873 → 409845 | 17.1 → 18.0 | 33.4 → 36.6 | +9.58% | 448 → 448 |
+| canvas-board | 403050 → 423147 | 20.7 → 20.7 | 41.0 → 39.3 | -4.15% | 576 → 576 |
+| viz-force-graph | 422019 → 442094 | 21.3 → 21.8 | 39.0 → 41.0 | +5.13% | 1024 → 1024 |
+
+All seven compressed transfers and peak memory checks passed. Canvas
+Board had only 55 whole bytes of headroom. CRM missed mount p95.
+The UI Controls page needed a second attempt to open its local
+wrapper before the first sample.
+
+The compiler median and p95 checks passed for CSR and SSR. Startup p95
+was 36.5 → 35.5 ms for CSR and 36.4 → 35.6 ms for strict SSR. Site
+navigation to observed host readiness was 100.4 → 110.2 ms at p95.
+That passed at +9.76%. Four of the six enforced cases passed.
+
+### Stats read inside the setter
+
+An additional assertion in `cdp_staged_reentrant_write` reproduced a
+failure when a DOM setter called `getStats()` immediately after a
+rejected nested click. Rust had already discarded the pending session.
+The still-attached channel received `STALE` when requesting effect
+counts. The setter threw before recording the frame count. Detach
+the interrupted channel at the end of capture so the setter can
+observe the last published frame. Keep the outer quarantine path
+responsible for clearing the DOM after the setter unwinds.
+
+With the fix the setter recorded frame 1 immediately before and
+after nested input in all eight modes. The outer frame and drain
+then completed or stopped as expected. All 17 selected compatibility
+cases passed. The broker bytes are unchanged. All 12 reference
+digests matched and the staged handwritten union is 5,915 lines.
+
+| Mask | Raw bytes | Minified bytes | Gzip | Handwritten lines | Minified SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1000 | 170959 | 89552 | 30532 | 3994 | `4a375af5fdc3166a55350b8a6d4073b1539f2bca8f67b4e7ea4d3ebdbd8824a6` |
+| 1800 | 250487 | 129058 | 41563 | 5910 | `76e0d94b4797a292a96bfca6d18e593a033c03cfa76f636e5c1b59f9cfe3a992` |
+| 17e0 | 344286 | 170789 | 53181 | 8124 | `ee20b42b5d8ffac3ec74aa769f17c68f47fc4fbd7f1acd7f772407a60546c156` |
+| 1fe0 | 423834 | 210349 | 64745 | 10040 | `a7c2d29fcd80ab4fa642704351e013f75c4500a4fbaa4f746f23968660f4a489` |
+
+A ninth [setter case](../crates/wodget-ssr/tests/pre_stage6_browser/reentrant_write.mjs)
+raised a nested click while the listener sampled cancelability. It
+also passed with only the initial publication visible. The amended
+shell passed all nine adapter and target checks, 45 focused compiler
+cases, both artifact checks including all masks, formatting, strict
+Clippy and the C1 registry check.
+
+### Performance after detaching the interrupted channel
+
+The same six enforced cases ran on the amended release pair. The seven
+applications matched their trace checks and passed compressed transfer,
+peak memory and mount p95. Canvas Board now has 48 whole bytes of
+headroom. The prior CRM mount miss and this run's site navigation miss
+are both relevant to the rollout decision.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 519782 | 37.7 → 39.0 | 56.0 → 59.2 | +5.71% | 5696 → 5760 |
+| crm-board | 415480 → 435560 | 18.6 → 20.0 | 41.6 → 37.4 | -10.10% | 576 → 576 |
+| interactive-map | 416870 → 436950 | 20.3 → 20.1 | 40.7 → 37.4 | -8.11% | 768 → 768 |
+| plan-review | 418481 → 436265 | 20.0 → 18.8 | 37.3 → 33.5 | -10.19% | 768 → 768 |
+| ui-controls | 391873 → 409852 | 17.1 → 16.5 | 34.6 → 30.7 | -11.27% | 448 → 448 |
+| canvas-board | 403050 → 423154 | 20.0 → 19.9 | 40.7 → 40.3 | -0.98% | 576 → 576 |
+| viz-force-graph | 422019 → 442099 | 21.5 → 20.7 | 39.7 → 40.0 | +0.76% | 1024 → 1024 |
+
+| Other measures | Immediate | Staged | Result |
+| --- | ---: | ---: | --- |
+| CSR compile and attach median / p95, µs | 18260 / 20168 | 18313 / 19957 | Pass |
+| SSR compile and attach median / p95, µs | 18354 / 20504 | 18442 / 20989 | Pass |
+| CSR cold gzip bytes / startup p95 ms | 390794 / 36.9 | 408771 / 37.6 | Pass |
+| SSR cold gzip bytes / startup p95 ms | 427232 / 37.5 | 442245 / 33.1 | Pass |
+| Site cold gzip bytes / navigation p95 ms | 651589 / 102.9 | 666326 / 114.5 | Navigation **+11.27%** |
+| Two actors mount p95 ms | 31.515 | 30.500 | Pass |
+| Fresh click p95 / p99, µs | 105 / 210 | 115 / 210 | p95 **+9.52%** |
+| Sustained click p95 / p99, µs | 15 / 35 | 15 / 40 | p99 **+14.29%** |
+
+The separate diagnostic used the same export boundaries as before.
+
+| Interval, mean µs | First immediate | First staged | Later immediate | Later staged | Later change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before dispatch | 23.60 | 23.70 | 4.51 | 5.29 | 0.78 |
+| Actor dispatch | 66.65 | 53.10 | 25.42 | 25.51 | 0.09 |
+| Actor reply to broker input | 3.00 | 3.35 | 1.69 | 2.01 | 0.32 |
+| First request and result metadata | 2.45 | 2.85 | 1.63 | 1.71 | 0.08 |
+| Validate or prepare | 5.20 | 4.75 | 2.46 | 3.12 | 0.66 |
+| Finish request and result metadata | 0.00 | 1.40 | 0.00 | 1.41 | 1.41 |
+| Finish | 0.00 | 3.45 | 0.00 | 2.64 | 2.64 |
+| Copy replies, apply, publish and return | 16.50 | 23.85 | 10.03 | 9.39 | -0.64 |
+| Whole click | 117.40 | 116.45 | 45.74 | 51.08 | 5.34 |
+
+On the 900 later clicks per profile, the changes in broker steps
+and request handling add up to 4.79 µs, compared with 3.95 µs before
+the setter fix. Most of that interval is the additional acknowledgement
+and its request. The acknowledgement alone executes for 2.64 and
+2.97 µs respectively, including dispatch through the broker, checking
+the ticket, committing the delta and writing the reply. This work is
+distinct from the hot [constant export control](#click-cost-and-the-wasm-boundary).
+The change in whole click means varies from 5.34 to 10.37 µs. The
+measurements cannot assign a fraction of the p95 or p99 to any one
+step or explain navigation time. Three of six enforced cases failed.
+Keep the immediate default.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |
@@ -1839,7 +2049,7 @@ explain differences in application load or compilation time.
 | 6C.0 | Pinned local 6B artifacts. Preserve the distinction between the local broker and the published catalog. Matched immediate and staged comparisons above. |
 | 6C.1 | Native frame validation, staging, failure and handoff cases passed. |
 | 6C.2 | Selected bounded ranges for long text. One acknowledgement per batch. Keep measuring the two broker calls on small events. |
-| 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions and Rust counter publication. Nested cancelable input interrupts the mount and needs compatibility review. The click gate remains open. |
+| 6C.3 | Integrated isolated CSR, generated native event writers, named startup and DOM functions, Rust counter publication and ticket-bound nested input. A nested event requiring a new synchronous turn still stops the mount. Retain that compatibility decision for rollout review. The click gate remains open. |
 | 6C.4 | Rust owns live handles, observation ordering, relay drain, stream credits, attempts and actor reply admission. The broker now owns neutral rule matching and consumption. Review the remaining browser format and error paths before freezing the interface. |
 | 6C.5 | Staged replay, adoption, rejection and recovery cases passed. Review activation order and recovery with early streaming and host adapters. |
 | 6C.6 | **Do not promote.** Retain the immediate default and its caches, pins and rollback path. The 40,000-byte CSR and 4,000-line targets have been retired. The performance gates and decision review still apply. |

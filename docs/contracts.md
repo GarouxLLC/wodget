@@ -418,8 +418,16 @@ admission, including denying `print_page`):
   validates the selected runtime files. Browser and native event writers expand the
   same ordered field declarations in `wodget-dom-vocab`. The independent
   actor decoder preserves the existing tag, length and little-endian
-  field conventions. A frame can hold up to 256 nested noncancelable
-  focus observations, including observations added while draining.
+  field conventions. For nested input the staged broker checks the
+  pending writer ticket and the live target generation independently.
+  It permits noncancelable focus observations with a listener ID and
+  fewer than 256 entries already captured, including the consumed prefix
+  during a drain. An ineligible observation with current identities
+  disposes the session before an acknowledgement can publish. The
+  shell stops the mount on stale identities or capture failure. It
+  detaches an interrupted channel before a setter can read stats again.
+  Event sampling, queue length and listener identity remain browser
+  premises.
   Drain rechecks generation and listener identity. Actor-only cleanup
   requires active roots, no enclosing actor or foreign descendants and
   containment of connected handles. A displaced handle, a lost retirement

@@ -360,6 +360,36 @@ JavaScript can reenter through focus, dialog behavior, host hooks and custom cal
 
 While a batch is applying, prevent recursive entry into the same actor or broker transition. Capture only deferrable observations in a bounded queue. Revalidate generation and listener binding on drain. For a nested event needing synchronous cancellation, use an already-admitted static handler policy where applicable. If the answer requires a new actor turn, move the triggering activation to a safe boundary or hold back that path from rollout. Never queue a live Event and assume a later callback can prevent default or recreate a user gesture. Exercise clipboard, navigation, form invalidity, focus and composition in a real browser.
 
+### Nested input during a required write
+
+The experimental pair uses `OBSERVE/NESTED_INPUT` (22) between
+`APPLY` and `FINISH`. The body after the subtag is the 36-byte
+writer ticket, 20-byte target binding, u32 listener ID, u32 number
+already captured, one cancelable byte (0 or 1) and the listener
+name occupying the rest of the message. A synthetic focus-within
+transition reports `focuswithin` and 0. An activation that needs a
+new actor decision reports listener ID zero. No ordinary click or
+post-acknowledgement activation sends this message.
+
+The broker requires the exact pending ticket and a live target,
+which can belong to a sibling actor. It returns empty `STALE` on
+either mismatch without consuming the pending turn. For current
+identities, a nonzero listener, fewer than 256 entries and a
+noncancelable `focus`, `blur`, `focusin`, `focusout` or `focuswithin`
+are required together. Empty `WORK` permits one snapshot. Otherwise
+Rust discards the session and returns empty `REJECT`. A delayed
+`FINISH` cannot publish or release an intent after that rejection.
+
+The host supplies the actual listener ID, name, cancelability and
+array length, counting consumed entries through the outermost drain.
+It checks listener object identity and target generation again before
+dispatch. A capture exception, a recursive capture inside a sample,
+or any reply other than empty `WORK` interrupts the write and stops
+the mount. Detach the interrupted channel before the setter resumes.
+An immediate stats read must still see the last published frame.
+No live event survives capture. This adds a conditional
+broker call for reentry only and retains the browser premises above.
+
 ## 6. Effects and transport
 
 The current `allocShellEffectId`, `brokerOpenCall`, `brokerIssue`, capability drivers and response evaluation collectively decide lifetimes. Keep the existing broker step and admission functions authoritative. Add a Rust table connecting those decisions to host work. A row holds actor generation, local effect ID, invocation identity, route/grant reference, expected next observation, dispatch status, credits and terminal disposition. JS holds the corresponding real reader, controller, timer or capability instance by opaque handle.
