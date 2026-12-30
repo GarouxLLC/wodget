@@ -375,7 +375,7 @@ pub extern "C" fn broker_init_replay_ops(len: u32) -> i32 {
 /// Validates surface slot table bijection and non-nesting via
 /// `actor_broker_checked::surfaces::validate_slot_table`.
 /// Returns `1` (valid), `0` (invalid), or `< 0` on wire error.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_validate_slot_table(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return wire::ERR_BAD_INPUT_LEN;
@@ -619,7 +619,7 @@ pub extern "C" fn broker_hydration_is_live() -> i32 {
 
 /// Returns the current `HydrationGate` state code (`0=Uninitialized, 1=Hydrating,
 /// 2=AwaitingConfirm, 3=Live, 4=Failed`).
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "candidate-host"), unsafe(no_mangle))]
 pub extern "C" fn broker_hydration_state() -> u32 {
     with_broker(hydration::HYDRATION_STATE_FAILED, |broker| {
         broker.hydration_state()

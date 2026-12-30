@@ -34,39 +34,3 @@
     return res;
   }
 
-  function brokerHydrationState() {
-    if (!brokerEx || typeof brokerEx.broker_hydration_state !== 'function') return 4;
-    return brokerEx.broker_hydration_state() >>> 0;
-  }
-
-  function brokerHydrationIsLive() {
-    if (!brokerEx || typeof brokerEx.broker_hydration_is_live !== 'function') return false;
-    return brokerEx.broker_hydration_is_live() === 1;
-  }
-
-  function isHydrationGateBlocked() {
-    if (strictHydrationHold || hydrationGateHold) return true;
-    if (hydrationGateActive && !brokerHydrationIsLive()) return true;
-    return false;
-  }
-
-  const SYNTH_ADOPT_ID_MIN = 0x80000000;
-  const SYNTH_ADOPT_ID_MAX = 0xffffffff;
-  const ERR_DOM_HYDRATION_MISMATCH = -21;
-  const adoptSynthIdCounters = new Map();
-
-  function resetAdoptSynthIdCounter(actorIdx) {
-    const ns = actorIdx >>> 0;
-    if (ns === SHARED_MULTI_ACTOR_SENTINEL) {
-      adoptSynthIdCounters.clear();
-    } else {
-      adoptSynthIdCounters.delete(ns);
-    }
-  }
-
-  function brokerResetActorDom(actorIdx) {
-    resetAdoptSynthIdCounter(actorIdx);
-    if (!domSlotsInitialized || !brokerEx || typeof brokerEx.broker_reset_actor_dom !== 'function') return;
-    try { brokerEx.broker_reset_actor_dom(actorIdx >>> 0); } catch {}
-  }
-

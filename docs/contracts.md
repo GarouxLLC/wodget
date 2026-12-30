@@ -356,8 +356,18 @@ admission, including denying `print_page`):
   premises. This C1 check cannot authenticate a substituted manifest.
   The staged loader takes its common and isolated broker functions from
   the Rust packaging tables. The immediate replay buffer and admission
-  exports are absent from the staged WASM. During staged SSR, the broker
-  records the ordered replay plan per actor.
+  exports are absent from the staged WASM. Early streaming registration
+  and final binding each submit a named slot table. Both use
+  `DomBrokerState::new`, including `surfaces::validate_slot_table`.
+  The staged pair omits the separate unnamed table call and unused
+  hydration-state reader. A common browser traversal reports the actual
+  subtree for early swaps, held swaps and final adoption.
+  During strict staged SSR, every actor's replay plan must arrive in slot
+  order before the broker accepts an initial replay frame. The broker
+  rejects non-contiguous numbered batches, reuse across source lists and
+  disagreement about transaction ID presence or value within a batch.
+  Plans are bounded by 1,024 observations per bound actor. Non-strict
+  hydration retains per-actor planning and recovery.
   A zero width requires a pending effect match on binding, turn, operation,
   body and optional local ID. Rust resolves host class or registered
   query grants, admits the observed payload and returns actor delivery

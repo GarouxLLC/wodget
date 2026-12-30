@@ -89,11 +89,15 @@ pub(super) const LOCAL_ONLY: &str = include_str!("assets/core/local_only.mjs");
 
 pub(super) const MOUNT_BROKER_HELPERS: &str = concat!(
     include_str!("assets/core/mount_broker_helpers.mjs"),
+    include_str!("assets/core/immediate_gate_state.mjs"),
+    include_str!("assets/core/gate_live.mjs"),
+    include_str!("assets/core/immediate_reset.mjs"),
     include_str!("assets/registration/immediate_policy.mjs"),
     include_str!("assets/core/admit_host.mjs"),
 );
 pub(super) const STAGED_BROKER_HELPERS: &str = concat!(
     include_str!("assets/core/mount_broker_helpers.mjs"),
+    include_str!("assets/core/gate_live.mjs"),
     include_str!("assets/core/admit_host.mjs"),
 );
 
@@ -106,7 +110,17 @@ pub(super) const IMMEDIATE_DELIVERY: &str = include_str!("assets/core/immediate_
 
 pub(super) const MOUNT_JSON_EVENTS: &str = include_str!("assets/core/mount_json_events.mjs");
 
-pub(super) const MOUNT_DOM_HELPERS: &str = include_str!("assets/core/mount_dom_helpers.mjs");
+pub(super) const MOUNT_DOM_HELPERS: &str = concat!(
+    include_str!("assets/core/mount_dom_helpers.mjs"),
+    include_str!("assets/core/immediate_slots.mjs"),
+    include_str!("assets/core/declared_surfaces.mjs"),
+);
+pub(super) const STAGED_DOM_HELPERS: &str = concat!(
+    include_str!("assets/core/mount_dom_helpers.mjs"),
+    include_str!("assets/staged/slots.mjs"),
+    include_str!("assets/core/declared_surfaces.mjs"),
+);
+pub(super) const NAMED_SLOTS: &str = include_str!("assets/staged/named_slots.mjs");
 
 pub(super) const LAZY_GLOBALS: &str = include_str!("assets/core/lazy_globals.mjs");
 

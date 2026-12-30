@@ -69,7 +69,7 @@
         seen.add(root.el);roots.push(root);handles.set(root.id,root);
       }
     }
-    const w=new BW(256),alloc=makeTransientSynthIdAllocator();
+    const w=new BW(256),alloc=makeTransientSynthIdAllocator(stats);
     w.u32(roots.length);
     for(const root of roots)w.bytes(serializeAdoptSubtree(root.key,root.id,root.el,positions,alloc));
     for(const op of ops)if(op[0]===15)checkObservedChild(handles.get(op[1]).el,op);

@@ -658,6 +658,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
     } else {
         out.push_str(include_str!("dom_shell/assets/loader/immediate_abi.mjs"));
     }
+    if staged {
+        out.push_str(core::NAMED_SLOTS);
+    }
     if features.has_hydration {
         out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
         out.push_str(if staged {
@@ -783,7 +786,11 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         out.push_str(history::ALLOW_NAV_STUB);
     }
 
-    out.push_str(core::MOUNT_DOM_HELPERS);
+    out.push_str(if staged {
+        core::STAGED_DOM_HELPERS
+    } else {
+        core::MOUNT_DOM_HELPERS
+    });
 
     if features.has_clipboard_print {
         out.push_str(services::MOUNT_CLIPBOARD_PRINT_HELPERS);
@@ -1130,6 +1137,8 @@ mod tests {
             history::MOUNT_HISTORY_HELPERS,
             history::ALLOW_NAV_STUB,
             core::MOUNT_DOM_HELPERS,
+            core::STAGED_DOM_HELPERS,
+            core::NAMED_SLOTS,
             services::MOUNT_CLIPBOARD_PRINT_HELPERS,
             core::LAZY_GLOBALS,
             core::MOUNT_LAZY,

@@ -560,8 +560,11 @@ impl Channel {
                 }
             }
             PLAN_REPLAY if session.holding() => {
-                session.plan_replay(owner, turn, bytes, out)?;
-                Ok(WORK)
+                Ok(if session.plan_replay(owner, turn, bytes, out)? {
+                    WORK
+                } else {
+                    REJECT
+                })
             }
             PREPARE_INSPECT if session.holding() => {
                 Self::batch(session.inspect(owner, turn, bytes), owner, INSPECT, out)

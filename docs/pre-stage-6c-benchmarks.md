@@ -1682,6 +1682,156 @@ one 65,536-byte page on CRM and stayed equal elsewhere.
 The earlier interaction and site timing failures remain open. This
 comparison measures startup and loaded resources.
 
+## Strict transaction preflight and shared slot admission after `f4c1734`
+
+The staged broker now [checks complete replay plans](pre-stage-6c-dom-shell-spec.md#81-staged-replay-observations)
+in slot order before accepting the first strict actor frame. Its
+contiguity check covers both lists, intervening effects, unnumbered
+updates, repeated batches and changes in transaction ID or presence.
+Non-strict recovery still groups adjacent rows locally to each list.
+The existing browser JSON reader checks that optional numbers are
+representable before writing them. JavaScript no longer maintains
+a parallel transaction cursor or set of closed batches.
+
+The [named slot table](pre-stage-6c-dom-shell-spec.md#442-slot-registration)
+reaches the same Rust surface admission from early loading and final
+binding. One browser serializer now handles early, held and final
+subtrees. Early loading declines malformed surface declarations. The
+staged pair dropped two unused broker exports and the redundant
+unnamed slot transfer. The intermediate WASI build after adding strict
+plans was 349,978 bytes, 127,097 gzip. After the registration changes it
+was 348,615 bytes, 126,696 gzip, five gzip bytes below the prior pair.
+
+| Mask | Raw JS bytes | Minified | Gzip | Handwritten nonblank lines |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 | 169,942 | 89,236 | 30,365 | 3,962 |
+| 1800 | 249,470 | 128,744 | 41,398 | 5,878 |
+| 17e0 | 343,269 | 170,472 | 53,024 | 8,092 |
+| 1fe0 | 422,817 | 210,033 | 64,587 | 10,008 |
+
+The minimal union has 5,883 handwritten lines, down 171. Generated
+writers and the codec contribute another 73 lines. All twelve immediate
+and legacy reference digests matched.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Staged 1000 | `fdd6eb9b98f2f5f9d368b590a9173f8288f4c386c26fc1272d8b464e88fedde3` |
+| Staged 1800 | `95264acc2ce7d18bc99b53ac8126bf8196d9193d90461a2d5b8ef9f1f3b41639` |
+| Staged 17e0 | `b59d8a829cbd489df3af9362f08a99acad2b61b8218c74359427f1050cd6f29b` |
+| Staged 1fe0 | `ab79342850653c35c0a35520e69f80ffa96d6c4762363ff080f23afa629e1376` |
+| Staged WASI | `7046e51eeaeede299f43734f873010b6d754eb0367bd3675113d1222fa22e0e6` |
+| Staged import-free, 329,846 bytes | `bbf43bed06ae6d5b6bf7740db4094d7d31fe544bf165c4c2c52858717008111b` |
+
+Both broker release targets used the relocation compression flags above.
+The native broker passed 112 tests with one benchmark ignored. The
+new cases include the exact shared 1,024-record limit, one over,
+all proper prefixes of a two-row plan, invalid final actors, inspection
+before prepare and duplicate prepare. The real browser store fixture
+checks that transaction mismatches and batch splits on the second actor
+produce zero frame callbacks and zero confirmations. Duplicate store
+rows are separately rejected at delivery. All 17 targeted Chromium
+cases passed in 81.68 s, including the streaming handshake, recovery,
+typing during preload, long input, nested events and transport.
+
+The compiler passed 45 focused tests and the inventory covers 461
+sources. The 8,192-mask comparison passed. The first size diagnostic
+still expected the immediate DOM helper and failed. The corrected
+attribution covers the staged helper and slot writer separately.
+Windows refused to relink the running mask test executable. Once it
+exited the focused tests and corrected size diagnostic passed.
+
+The enforced comparison selected `paired_applications`, `paired_startup`,
+`paired_site`, `paired_compilation`, `cdp_staged_measure_mounted` and
+`cdp_staged_sustained`. Wodget builds finished before sampling. Unrelated
+compilation was observed on this machine during setup. The timings
+cannot isolate a cause. All misses remain recorded against the original
+thresholds. Figures run from the immediate profile to the staged profile.
+
+| Application | Cold gzip, bytes | Mount median, ms | Mount p95, ms | p95 change | Peak WASM, KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| crm | 499848 → 519298 | 46.6 → 47.6 | 71.1 → 76.2 | +7.17% | 5696 → 5760 |
+| crm-board | 415480 → 435053 | 21.1 → 22.9 | 32.0 → 41.4 | **+29.37%** | 576 → 576 |
+| interactive-map | 416870 → 436442 | 24.2 → 24.6 | 38.7 → 43.2 | **+11.63%** | 768 → 768 |
+| plan-review | 418481 → 435769 | 21.0 → 21.3 | 40.7 → 40.1 | -1.47% | 768 → 768 |
+| ui-controls | 391873 → 409337 | 18.6 → 18.6 | 39.7 → 40.4 | +1.76% | 448 → 448 |
+| canvas-board | 403050 → 422627 | 21.6 → 20.5 | 39.3 → 33.3 | -15.27% | 576 → 576 |
+| viz-force-graph | 422019 → 441592 | 21.8 → 21.4 | 37.5 → 39.2 | +4.53% | 1024 → 1024 |
+
+The seven applications matched on DOM counts, text length, request
+attempts, frames, patch counts and adapter loads across 100 alternating
+pairs each. No actor faults, stale terminal mappings or mounted children
+remained. Cold transfer and peak memory passed across the corpus.
+CRM Board and interactive map exceeded the mount p95 allowance.
+
+| Paired measurement | Immediate | Staged | Gate |
+| --- | ---: | ---: | --- |
+| CSR compile and attach median / p95, µs | 23,916 / 27,990 | 24,038 / 28,622 | Pass |
+| SSR compile and attach median / p95, µs | 29,319 / 33,772 | 29,183 / 33,269 | Pass |
+| CSR cold gzip, bytes | 390,794 | 408,257 | Pass |
+| CSR mount p95, ms | 34.7 | 36.5 | Pass |
+| Strict SSR cold gzip, bytes | 427,232 | 441,742 | Pass |
+| Strict SSR mount p95, ms | 32.6 | 33.3 | Pass |
+| Two-actor mount p95, ms | 29.26 | 27.88 | Pass |
+| Two-actor clicks p95 / p99, µs | 105 / 175 | 115 / 180 | **Miss p95** |
+| Sustained clicks p95 / p99, µs | 25 / 70 | 30 / 95 | **Miss both** |
+
+Across 100,000 sustained clicks each profile published 100,002 frames,
+finished at 100,000, retained zero live mappings and peaked at 655,360
+WASM bytes. Both startup cases also peaked at 655,360 bytes. The two
+actor sample recorded first-click p95 of 150 → 170 µs and subsequent
+click p95 of 75 → 80 µs.
+
+The prerendered site passed. Navigation to observed host readiness p95
+went from 117.7 to 124.6 ms (+5.86%), cold gzip from 651,589 to 665,824
+bytes (+2.18%) and peak WASM memory stayed at 2,031,616 bytes. Both
+profiles hydrated without fallback. The six enforced tests finished
+in 155.22 s with three passes and three failures. Promotion stays
+blocked on the failed workloads and remaining review items.
+
+### Click cost and the WASM boundary
+
+On the same pair, `WODGET_PROFILE_FRESH=1` ran a second, independent
+two-actor comparison before the diagnostic wrappers. Its mount p95 was
+36.68 → 32.63 ms, click p95 was 115 → 130 µs (**miss**, +13.04%) and
+click p99 was 245 → 265 µs (+8.16%). The measured click path still
+needs work. The follow-up diagnostic wraps actor dispatch and each
+broker frame call in a separate page. These are component **means in
+µs**, not a decomposition of the p95 or p99.
+
+| Click sample | Actor | Validate or prepare | Finish | Remaining work | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First, immediate | 74.00 | 4.25 | 0 | 52.05 | 130.30 |
+| First, staged | 56.80 | 4.95 | 4.35 | 54.85 | 120.95 |
+| Later, immediate | 25.49 | 2.73 | 0 | 14.53 | 42.76 |
+| Later, staged | 26.62 | 3.49 | 3.01 | 19.08 | 52.20 |
+
+Each profile contributed 100 first clicks and 900 later clicks. The
+later mean difference of 9.44 µs includes 3.77 µs in the two broker
+calls relative to the single immediate call. The 4.55 µs difference
+in remaining work includes browser dispatch, other exports, copying,
+decoding, DOM work and instrumentation. These samples do not separate
+those costs. Actor dispatch differed by 1.13 µs. Rounding accounts for
+the 0.01 µs difference. First-click means are sensitive to warm-up
+and outliers. The browser clock quantizes individual readings.
+
+The separate `cdp_staged_boundary_cost` case runs on a mounted local
+counter. It rotates three operations over five warm-up batches and
+31 timed batches of 50,000 operations each. It checks results, then
+checks the next counter click. Times include loop and checksum costs.
+
+| Operation | Median ns per operation | p95 of batch averages, ns |
+| --- | ---: | ---: |
+| Constant ABI version export | 5.0 | 8.3 |
+| Read broker output length | 6.5 | 9.6 |
+| WHST effect count including a 13-byte request and checked 16-byte reply | 110.9 | 125.0 |
+
+These controls measure hot repeated calls. They cannot price a cold
+crossing or predict a real frame latency. A full acknowledgement checks
+the pending ticket, commits staged state and produces publication data.
+The controls suggest measuring that work and the surrounding browser
+path separately before changing the number of crossings. They do not
+explain differences in application load or compilation time.
+
 ## Promotion ledger
 
 | Increment | Evidence and remaining decision |

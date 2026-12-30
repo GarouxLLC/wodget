@@ -26,7 +26,7 @@
       stats.blockedAttacks += 1;
       throw new HydrationMismatchError(`SSR_SWAP_REJECTED: unknown swap slot ${slotId}`);
     }
-    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null, makeTransientSynthIdAllocator());
+    const payload = serializeAdoptSubtree(slotId, 0x7fffffff, fragment, null, makeTransientSynthIdAllocator(stats));
     const [reply]=hostStep.observeSubtree(actorSlots[slotActorIdx].binding,CHECK_SWAP,payload);
     if(reply!==WORK){
       stats.blockedAttacks++;

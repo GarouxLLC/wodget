@@ -36,6 +36,10 @@ pub(super) struct Hydrating {
     // At most one actor's replay is active. Each accepted response frame
     // consumes one delivery. Inspection cannot skip a scheduled response.
     replay: Option<ReplayPlan>,
+    // Strict mounts preflight every actor before accepting the first
+    // prepare frame. Each slot contributes at most MAX_REPLAY_STEPS widths.
+    // Move the widths into the active cursor as each actor starts.
+    strict_plans: Vec<Option<Vec<u32>>>,
     // Cumulative per-mount limits include work superseded before release.
     held_rows: usize,
     held_bytes: usize,
@@ -158,6 +162,7 @@ impl HostSession {
                 h.failed = true;
                 h.pending.clear();
                 h.replay = None;
+                h.strict_plans.clear();
                 h.inspection = None;
                 h.held.clear();
                 self.pending = None;
@@ -230,24 +235,34 @@ impl HostSession {
         turn: u64,
         bytes: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), i32> {
+    ) -> Result<bool, i32> {
         self.require_hold(owner, turn).map_err(|_| ERR_PROTOCOL)?;
         let h = self.hydration.as_mut().ok_or(ERR_PROTOCOL)?;
-        if h.replay.is_some() {
+        if h.replay.is_some() || (h.strict && h.strict_plans.len() != owner.actor as usize) {
             return Err(ERR_PROTOCOL);
         }
-        let widths = replay_batches(bytes)?;
+        let widths = match replay_batches(bytes, h.strict) {
+            Ok(widths) => widths,
+            Err(PlanError::Wire(code)) => return Err(code),
+            Err(PlanError::Batch {
+                id,
+                inconsistent_tx,
+            }) => {
+                out.push(u8::from(inconsistent_tx));
+                out.extend(id.to_le_bytes());
+                return Ok(false);
+            }
+        };
         out.extend((widths.len() as u32).to_le_bytes());
         for width in &widths {
             out.extend(width.to_le_bytes());
         }
-        h.replay = Some(ReplayPlan {
-            actor: owner.actor,
-            widths,
-            next: 0,
-            admitted: false,
-        });
-        Ok(())
+        if h.strict {
+            h.strict_plans.push(Some(widths));
+        } else {
+            h.replay = Some(ReplayPlan::new(owner.actor, widths));
+        }
+        Ok(true)
     }
 
     pub(crate) fn replay_frame(
@@ -276,10 +291,24 @@ impl HostSession {
         {
             return Err(Fault::Busy);
         }
+        let initial = if h.strict && h.replay.is_none() {
+            if h.strict_plans.len() != self.actors.len() || h.ready.len() != owner.actor as usize {
+                return Err(Fault::Busy);
+            }
+            Some(
+                h.strict_plans[owner.actor as usize]
+                    .take()
+                    .ok_or(Fault::Busy)?,
+            )
+        } else {
+            None
+        };
         h.ingest(owner.actor, p.intents).map_err(invalid)?;
         if let Some(plan) = &mut h.replay {
             plan.next += 1;
             plan.admitted = false;
+        } else if let Some(widths) = initial {
+            h.replay = Some(ReplayPlan::new(owner.actor, widths));
         }
         Ok(frame.telemetry)
     }
@@ -294,11 +323,10 @@ impl HostSession {
         let h = self.hydration.as_mut().ok_or(Fault::Busy)?;
         if h.replay
             .as_ref()
-            .is_some_and(|p| p.actor != owner.actor || p.next != p.widths.len())
+            .is_none_or(|p| p.actor != owner.actor || p.next != p.widths.len())
         {
             return Err(Fault::Busy);
         }
-        h.replay = None;
         let mut p = Projection {
             inspect: true,
             ..Default::default()
@@ -313,6 +341,7 @@ impl HostSession {
             serial: self.serial,
         };
         let h = self.hydration.as_mut().ok_or(Fault::Busy)?;
+        h.replay = None;
         h.inspection = Some(Inspection {
             ticket,
             bytes: bytes.to_vec(),
@@ -360,17 +389,42 @@ impl HostSession {
     }
 }
 
+impl ReplayPlan {
+    fn new(actor: u32, widths: Vec<u32>) -> Self {
+        Self {
+            actor,
+            widths,
+            next: 0,
+            admitted: false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlanError {
+    Wire(i32),
+    Batch { id: u32, inconsistent_tx: bool },
+}
+
+impl From<i32> for PlanError {
+    fn from(code: i32) -> Self {
+        Self::Wire(code)
+    }
+}
+
 // Zero denotes an effect. Positive widths describe contiguous store updates.
 // A change of source list always ends a batch, even with the same batch ID.
-fn replay_batches(bytes: &[u8]) -> Result<Vec<u32>, i32> {
+fn replay_batches(bytes: &[u8], strict: bool) -> Result<Vec<u32>, PlanError> {
     use wodget_dom_vocab::host::MAX_REPLAY_STEPS;
     let mut d = RawDecoder::new(bytes);
     let mut widths = Vec::new();
     let mut remaining = MAX_REPLAY_STEPS;
+    let mut seen = BTreeSet::new();
     for list in 0..2 {
         let count = d.read_count(remaining)?;
         remaining -= count;
         let mut last = 0;
+        let mut transaction = 0;
         for _ in 0..count {
             match d.read_u8()? {
                 0 if list == 1 => {
@@ -379,14 +433,30 @@ fn replay_batches(bytes: &[u8]) -> Result<Vec<u32>, i32> {
                 }
                 1 => {
                     let id = d.read_u32()?;
+                    // A zero transaction means absent. Explicit IDs are
+                    // positive, so presence must agree as well as value.
+                    let tx = if strict { d.read_u32()? } else { 0 };
                     if id != 0 && last == id {
+                        if tx != transaction {
+                            return Err(PlanError::Batch {
+                                id,
+                                inconsistent_tx: true,
+                            });
+                        }
                         *widths.last_mut().ok_or(ERR_PROTOCOL)? += 1;
                     } else {
+                        if strict && id != 0 && !seen.insert(id) {
+                            return Err(PlanError::Batch {
+                                id,
+                                inconsistent_tx: false,
+                            });
+                        }
                         widths.push(1);
                     }
                     last = id;
+                    transaction = tx;
                 }
-                _ => return Err(ERR_PROTOCOL),
+                _ => return Err(ERR_PROTOCOL.into()),
             }
         }
     }
@@ -411,11 +481,52 @@ mod tests {
                 }
             }
         }
-        assert_eq!(replay_batches(&wire).unwrap(), [2, 2, 1, 1, 0, 1]);
+        assert_eq!(replay_batches(&wire, false).unwrap(), [2, 2, 1, 1, 0, 1]);
         wire.push(0);
-        assert!(replay_batches(&wire).is_err());
-        assert!(replay_batches(&1025u32.to_le_bytes()).is_err());
+        assert!(replay_batches(&wire, false).is_err());
+        assert!(replay_batches(&1025u32.to_le_bytes(), false).is_err());
     }
+    #[test]
+    fn strict_batches_end_at_effects_and_list_boundaries_and_share_a_step_budget() {
+        let row = [1, 5, 0, 0, 0, 2, 0, 0, 0];
+        let split = PlanError::Batch {
+            id: 5,
+            inconsistent_tx: false,
+        };
+        let mut two_lists = 1u32.to_le_bytes().to_vec();
+        two_lists.extend(row);
+        two_lists.extend(1u32.to_le_bytes());
+        two_lists.extend(row);
+        assert_eq!(replay_batches(&two_lists, true), Err(split));
+        let mut separated = vec![0; 4];
+        separated.extend(3u32.to_le_bytes());
+        separated.extend(row);
+        separated.push(0);
+        separated.extend(row);
+        assert_eq!(
+            replay_batches(&separated, true),
+            Err(PlanError::Batch {
+                id: 5,
+                inconsistent_tx: false
+            })
+        );
+
+        let mut limit = 1u32.to_le_bytes().to_vec();
+        limit.extend(row);
+        limit.extend(1023u32.to_le_bytes());
+        limit.extend([0; 1023]);
+        let widths = replay_batches(&limit, true).unwrap();
+        assert_eq!(widths.len(), 1024);
+        assert_eq!(widths[0], 1);
+        assert!(widths[1..].iter().all(|&w| w == 0));
+        limit[13..17].copy_from_slice(&1024u32.to_le_bytes());
+        limit.push(0);
+        assert_eq!(
+            replay_batches(&limit, true),
+            Err(PlanError::Wire(ERR_LIMIT_EXCEEDED))
+        );
+    }
+
     #[test]
     fn held_budget_counts_cancellation_and_rejects_without_partial_charge() {
         let mut h = Hydrating {

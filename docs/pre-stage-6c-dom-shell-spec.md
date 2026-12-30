@@ -247,6 +247,26 @@ the selected adapter are still premises. Exercise these boundaries with
 the native host wire cases and `cdp_staged_host_registration` in readable
 and minified builds.
 
+#### 4.4.2 Slot registration
+
+The staged early stream and final binding each submit a named table in
+the existing DOM slot layout. The browser observes bound elements,
+assembles declared names in order and fills unused default names from
+the actor index up to the surface limit. Early registration declines an
+invalid manifest. Final binding performs the full surface checks. Both
+paths run `DomBrokerState::new`, which checks name validity and uniqueness
+and invokes `surfaces::validate_slot_table` before retaining ownership.
+This removes the second serialization of the same table without names.
+The immediate adapter still requires `broker_validate_slot_table` and
+`broker_hydration_state`. A matching staged pair omits both exports.
+
+The same subtree writer serves early swap validation, held swap validation
+and final adoption. Swap observations have no bound positions and take
+fresh synthetic IDs. Final adoption uses the broker's bound positions,
+skips opaque descendants and retains one transient ID sequence across
+all roots of the actor. The browser remains trusted for node observations,
+live element identity and the association with the selected root.
+
 ## 5. The frame protocol in detail
 
 Start at `DomBrokerState::validate_frame_with_mode`. Split it just above `delta.commit(self)`. The existing immediate path can prepare, discard the browser projection, then commit. The new path stores the owned delta, ordered commands, pending intents and telemetry under a ticket. No borrowed overlay survives the Rust call.
@@ -390,13 +410,34 @@ For non-strict mode, preserve documented recoverable structural mismatches, incl
 
 ### 8.1 Staged replay observations
 
-The experimental WHST v1 pair uses a single live replay plan bound
+The experimental WHST v1 pair uses a single active replay cursor bound
 to the current actor. A nonempty plan records ordered widths. A zero
 denotes an effect, a positive value the number of store updates in
 one actor call. Every observation checks the owner and turn. Require
 an admitted step before its response frame. Advance only after accepting
 that frame. Reject premature inspection and repeat admission.
 
+- `PLAN_REPLAY` carries two counted lists, initial store updates and
+  ordered entries. Together they contain at most 1,024 observations per
+  actor. Tag 0 means an effect and is valid only in the second list.
+  Tag 1 means a store update followed by a little-endian u32 batch ID
+  and, for strict mounts, a u32 transaction ID. Zero means absent.
+  The browser checks optional JSON numbers before conversion. A batch
+  ends at an effect, unnumbered update, different ID or end of list.
+  In strict mode a numbered batch can open only once across both lists.
+  Every member must report the same transaction ID including absence.
+  On a semantic rejection the broker returns `REJECT`, a boolean for
+  transaction disagreement (false for a split batch), and the batch ID.
+  No rejected plan is installed.
+- Strict mounts submit all plans in slot order before loading programs.
+  The broker requires one plan per bound slot before accepting an initial
+  prepare frame. It takes each plan once in slot order and activates
+  its cursor after the patchless initial frame. A mount can hold at
+  most 4,096 × 1,024 u32 widths, bounded separately from held effects.
+  Non-strict mounts submit one plan after each actor's initial frame.
+  They group adjacent numbered updates within a list and retain the
+  existing recovery behavior. Both modes require a completed plan before
+  inspection. The browser must execute the reported calls faithfully.
 - `MATCH_REPLAY` carries the requested local ID (zero permits ordered
   matching), operation, body, outcome name, variant or error code and
   payload or message. The broker selects the pending intent and resolves

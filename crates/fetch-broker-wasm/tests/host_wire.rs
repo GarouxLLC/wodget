@@ -630,6 +630,85 @@ fn begin_hydrate(strict: bool) -> (Broker, Vec<u8>) {
     (b, owner)
 }
 
+fn replay_plan(owner: &[u8], records: &[u8]) -> Vec<u8> {
+    envelope(
+        2,
+        &[owner, &1u64.to_le_bytes(), &[3, 0], &counted(records)].concat(),
+    )
+}
+
+#[test]
+fn strict_preflight_requires_all_slots_in_order_before_any_actor_prepare() {
+    use fetch_broker_wasm::dom_broker::{DomSlotDecl, InitDomSlotsInput, encode_init_dom_slots};
+    let slots = encode_init_dom_slots(&InitDomSlotsInput {
+        actor_count: 2,
+        slots: (0..2)
+            .map(|actor_idx| DomSlotDecl {
+                actor_idx,
+                slot_id: actor_idx + 1,
+                parent_slot: None,
+                slot_name: format!("a{actor_idx}"),
+            })
+            .collect(),
+        nested_pairs: vec![],
+    });
+    let mut body = 1u64.to_le_bytes().to_vec();
+    body.push(130);
+    body.extend(counted(&slots));
+    let mut b = Broker::new();
+    assert_eq!(b.host_step_bytes(&envelope(1, &body)), 1);
+    let first = b.output()[16..36].to_vec();
+    let last = b.output()[36..56].to_vec();
+    assert_eq!(b.hydration_begin(2), 1);
+    let start = hydration_frame(&first, 2, false, &[]);
+    let inspect = hydration_frame(&first, 1, true, &[]);
+    let empty = replay_plan(&first, &[0; 8]);
+    assert_eq!(
+        b.host_step_bytes(&replay_plan(&last, &[0; 8])),
+        ERR_PROTOCOL
+    );
+    assert_eq!(b.host_step_bytes(&empty), 1);
+    assert_eq!(b.host_step_bytes(&empty), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&start), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&inspect), ERR_PROTOCOL);
+    for (ids, inconsistent) in [
+        (vec![(5u32, 1u32), (5, 2)], true),
+        (vec![(5, 1), (5, 0)], true),
+        (vec![(5, 0), (5, 1)], true),
+        (vec![(5, 1), (6, 1), (5, 1)], false),
+        (vec![(5, 1), (0, 0), (5, 1)], false),
+    ] {
+        let mut records = (ids.len() as u32).to_le_bytes().to_vec();
+        for (id, tx) in ids {
+            records.push(1);
+            records.extend(id.to_le_bytes());
+            records.extend(tx.to_le_bytes());
+        }
+        records.extend([0; 4]);
+        assert_eq!(b.host_step_bytes(&replay_plan(&last, &records)), 1);
+        assert_eq!(
+            b.output(),
+            envelope(107, &[u8::from(inconsistent), 5, 0, 0, 0])
+        );
+        assert_eq!(b.host_step_bytes(&start), ERR_PROTOCOL);
+    }
+    let valid = [
+        2, 0, 0, 0, 1, 5, 0, 0, 0, 7, 0, 0, 0, 1, 5, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    for n in 0..valid.len() {
+        assert!(b.host_step_bytes(&replay_plan(&last, &valid[..n])) < 0);
+    }
+    assert_eq!(b.host_step_bytes(&replay_plan(&last, &valid)), 1);
+    assert_eq!(b.output(), envelope(104, &[1, 0, 0, 0, 2, 0, 0, 0]));
+    assert_eq!(
+        b.host_step_bytes(&hydration_frame(&last, 2, false, &[])),
+        ERR_PROTOCOL
+    );
+    assert_eq!(b.host_step_bytes(&start), 1);
+    assert_eq!(b.host_step_bytes(&start), ERR_PROTOCOL);
+    assert_eq!(b.host_step_bytes(&inspect), 1);
+}
+
 fn hydration_frame(owner: &[u8], mode: u8, patch: bool, effect: &[u8]) -> Vec<u8> {
     let mut frame = b"MRFW".to_vec();
     frame.extend(u32::from(patch).to_le_bytes());
@@ -649,6 +728,7 @@ fn hydration_frame(owner: &[u8], mode: u8, patch: bool, effect: &[u8]) -> Vec<u8
 fn inspection_and_adoption_publish_only_on_ack_and_grant_work_only_after_confirmation() {
     for approve in [false, true] {
         let (mut b, owner) = begin_hydrate(true);
+        assert_eq!(b.host_step_bytes(&replay_plan(&owner, &[0; 8])), 1);
         let held = envelope(4, &[&[13][..], &owner].concat());
         assert_eq!(
             b.host_step_bytes(&hydration_frame(
@@ -853,6 +933,10 @@ fn replay_identity_and_replacement_are_scoped_to_one_generation() {
         let owner = b.output()[16..36].to_vec();
         assert_eq!(b.hydration_begin(1), 1);
         let mut effect = vec![1, 7, 0, 0, 0, 0, 0, 0, 0, 0];
+        let plan = replay_plan(&owner, &[0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        if strict {
+            assert_eq!(b.host_step_bytes(&plan), 1);
+        }
         effect.extend(counted(b"load"));
         effect.extend(counted(b"{}"));
         assert_eq!(
@@ -871,20 +955,11 @@ fn replay_identity_and_replacement_are_scoped_to_one_generation() {
                 &[&[12][..], &owner, &1u64.to_le_bytes(), &counted(&payload)].concat(),
             )
         };
-        let rejected = envelope(107, &[]);
-        assert_eq!(b.host_step_bytes(&lookup(7, b"{}")), 1);
-        assert_eq!(b.output(), rejected);
-        let plan = envelope(
-            2,
-            &[
-                &owner[..],
-                &1u64.to_le_bytes(),
-                &[3, 0],
-                &counted(&[0, 0, 0, 0, 1, 0, 0, 0, 0]),
-            ]
-            .concat(),
-        );
-        assert_eq!(b.host_step_bytes(&plan), 1);
+        if !strict {
+            assert_eq!(b.host_step_bytes(&lookup(7, b"{}")), 1);
+            assert_eq!(b.output(), envelope(107, &[]));
+            assert_eq!(b.host_step_bytes(&plan), 1);
+        }
         let result = hydration_frame(&owner, 2, false, &[]);
         assert_eq!(b.host_step_bytes(&result), ERR_PROTOCOL);
         assert!(b.output().is_empty());
@@ -970,23 +1045,14 @@ fn staged_query_replay_uses_registered_actor_grants_and_exact_delivery_bytes() {
         let owner = b.output()[16..36].to_vec();
         assert_eq!(b.hydration_begin(1), 1);
         let mut effect = vec![1, 9, 0, 0, 0, 0, 0, 0, 0, 0];
+        let plan = replay_plan(&owner, &[0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(b.host_step_bytes(&plan), 1);
         effect.extend(counted(b"read"));
         effect.extend(counted(b"{}"));
         assert_eq!(
             b.host_step_bytes(&hydration_frame(&owner, 2, false, &effect)),
             1
         );
-        let plan = envelope(
-            2,
-            &[
-                &owner[..],
-                &1u64.to_le_bytes(),
-                &[3, 0],
-                &counted(&[0, 0, 0, 0, 1, 0, 0, 0, 0]),
-            ]
-            .concat(),
-        );
-        assert_eq!(b.host_step_bytes(&plan), 1);
         let mut entry = 9u32.to_le_bytes().to_vec();
         for part in [
             b"read".as_slice(),

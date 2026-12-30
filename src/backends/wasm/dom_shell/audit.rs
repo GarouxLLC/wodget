@@ -58,10 +58,17 @@ fn staged_module_globals() {
             "hostOpGrantSlotMap",
             "classifyReplayHostAdapter",
             "broker_init_host_grants",
+            "broker_validate_slot_table",
+            "broker_hydration_state",
+            "checkContiguousBatch",
+            "seenBatches",
+            "adoptSynthIdCounters",
         ] {
             assert!(!source.contains(removed), "{removed} in staged shell");
         }
         if mask & 0x800 != 0 {
+            assert_eq!(source.matches("function serializeAdoptSubtree(").count(), 1);
+            assert!(source.contains("planReplay(slot,block,true)"));
             assert!(source.contains("hostStep.match("));
             assert!(!source.contains("brokerAdmitReplayEffect"));
             assert!(!source.contains("deliverReplayEntryForActor"));
@@ -241,7 +248,8 @@ pub(super) fn attribution(raw: &str, min: &str) {
         ("loader", loader::VALIDATE_PINNED),
         ("runtime helpers", core::staged_validation()),
         ("runtime helpers", core::SLICE_VALIDATION),
-        ("browser DOM", core::MOUNT_DOM_HELPERS),
+        ("browser DOM", core::STAGED_DOM_HELPERS),
+        ("browser DOM", core::NAMED_SLOTS),
         ("browser DOM", core::MOUNT_POPOVERS),
         ("adapters", core::MOUNT_HOST_VIEW_OPEN),
         ("adapters", core::NO_LAZY),

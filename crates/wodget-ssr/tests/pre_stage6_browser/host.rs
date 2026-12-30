@@ -206,6 +206,24 @@ fn cdp_staged_hydration_store_replay() {
     assert_eq!(outcomes[0]["hydrated"], true, "{outcomes}");
     assert_eq!(outcomes[0]["confirmations"], 1);
     assert_eq!(outcomes[0]["text"], "light 0");
+    assert_eq!(outcomes.as_array().unwrap().len(), 6);
+    for (index, reason) in [
+        "inconsistent tx_id within relay_batch 5",
+        "inconsistent tx_id within relay_batch 5",
+        "non-contiguous relay_batch 5",
+        "non-contiguous relay_batch 5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bad = &outcomes[index + 2];
+        assert_eq!(bad["confirmations"], 0, "{bad}");
+        assert_eq!(bad["frames"], 0, "{bad}");
+        assert!(
+            bad["error"].as_str().is_some_and(|e| e.contains(reason)),
+            "{bad}"
+        );
+    }
     assert_eq!(outcomes[1]["confirmations"], 0);
     assert!(
         outcomes[1]["error"]
@@ -1222,6 +1240,30 @@ fn cdp_staged_measure_mounted() {
         }
     }
     gates.finish();
+}
+
+#[test]
+#[ignore = "diagnostic only, requires both runtime pairs and real Chromium"]
+fn cdp_staged_boundary_cost() {
+    let (_server, mut browser, _) = paired_counters();
+    let results = browser
+        .cdp
+        .eval_promise(include_str!("boundary_cost.mjs"))
+        .unwrap();
+    for name in ["version", "outputLength", "effectCounts"] {
+        let mut times: Vec<f64> = results[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(times.len(), 31);
+        times.sort_by(f64::total_cmp);
+        println!(
+            "broker control {name}, ns per operation median={:.2} p95={:.2}",
+            times[15], times[29]
+        );
+    }
 }
 
 // Run after the acceptance samples in an independent page. Wrapping calls

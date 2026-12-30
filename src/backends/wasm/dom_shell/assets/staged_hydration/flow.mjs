@@ -53,7 +53,7 @@
     if(consumed)for(const item of items)consumed.push(Object.freeze({...item,kind:'store_update',actor}));
   }
 
-  function replayBlock(slot,block,consumed){
+  function planReplay(slot,block,strict){
     const {storeUpdates,entries}=block;
     if(storeUpdates.length+entries.length>MAX_REPLAY_STEPS)throw Error('SSR_REPLAY_DENIED: step limit');
     const w=new BW(128);
@@ -61,16 +61,32 @@
       w.u32(list.length);
       for(const e of list){
         if(list===entries && e.kind!=='store_update')w.u8(0);
-        else {w.u8(1);w.u32(e.relay_batch??0);}
+        else {
+          w.u8(1);
+          w.u32(e.relay_batch??0);
+          if(strict)w.u32(e.tx_id??0);
+        }
       }
     }
     const [tag,r]=hostStep.prepare(slot.binding,slot.turn,w.out(),PLAN_REPLAY);
+    if(tag===REJECT){
+      const reason=r.b()?'inconsistent tx_id within relay_batch':'non-contiguous relay_batch';
+      const id=r.u();
+      r.end();
+      throw new HydrationMismatchError(reason+' '+id+' in per-actor replay for a'+slot.idx);
+    }
     guard(tag===WORK);
-    const count=r.u(),items=storeUpdates.concat(entries);
-    guard(count<=items.length);
+    const count=r.u();
+    guard(count<=storeUpdates.length+entries.length);
     // Consume the entire reply before any nested actor delivery.
     const widths=Array.from({length:count},()=>r.u());
     r.end();
+    return widths;
+  }
+
+  function replayBlock(slot,block,consumed){
+    const widths=block.widths??planReplay(slot,block,false);
+    const items=block.storeUpdates.concat(block.entries);
     let at=0;
     for(const width of widths){
       guard(at<items.length && width<=items.length-at);
@@ -84,7 +100,7 @@
     slot.hydrating=true;
     try{
       setActorSlotDomPrefix(slot,prefix || resolveDomPrefix(null));
-      if(typeof slot.ex.actor_hydrate_prepare==='function')ingestReplay(slot,callWasm(slot.ex,'actor','actor_hydrate_prepare',null));
+      ingestReplay(slot,callWasm(slot.ex,'actor','actor_hydrate_prepare',null));
       replayBlock(slot,block,consumed);
       const res=callWasm(slot.ex,'actor','actor_hydrate',null);
       if(res.rc!==0)mismatch('actor_hydrate '+slot.name);
@@ -200,7 +216,11 @@
       const prefix=rootEl.dataset.wodgetDomPrefix||'';
       const replay=indexReplayScripts(prefix,true,actorSlots.length);
       const blocks=actorSlots.map(slot=>{
-        try{return collectActorReplayBlock(slot.idx,prefix,replay.perActorScripts.get(slot.idx)||[]);}
+        try{
+          const block=collectActorReplayBlock(slot.idx,replay.perActorScripts.get(slot.idx)||[],strict);
+          if(strict)block.widths=planReplay(slot,block,true);
+          return block;
+        }
         catch(err){if(strict || !(err instanceof HydrationMismatchError))throw err;return {error:err};}
       });
       for(const slot of actorSlots)loadActorSlotProgram(slot);
