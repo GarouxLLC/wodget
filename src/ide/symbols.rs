@@ -4508,7 +4508,7 @@ fn walk_expr_refs(
                 _ => None,
             };
             let (t1, t2) = if name.as_str() == "map_indexed" {
-                (Some(ResolvedType::Primitive), first_elem)
+                (first_elem, Some(ResolvedType::Primitive))
             } else {
                 (first_elem, second_elem)
             };

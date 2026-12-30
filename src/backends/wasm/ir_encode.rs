@@ -446,38 +446,45 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
             // Specialize overridden limits and table-refined split results.
             // The same checked IR feeds aggregate, isolated and SSR WIR.
             let limits = &ctx.ir.runtime_limits;
-            if name == "split"
-                && ctx.program.native_profile
-                && let ast::Type::Record(ty) = &args[0].ty
-                && matches!(ty.as_str(), "Zone" | "CurrencyCode")
-            {
-                let max = limits
-                    .get("list_items")
-                    .copied()
-                    .unwrap_or(crate::limits::DEFAULT.list_items);
-                let op = if ty == "Zone" {
-                    w.uses_zone_tables = true;
-                    "split_zone"
+            if matches!(
+                name.as_str(),
+                "substring" | "split" | "item_at" | "take" | "drop" | "chunk"
+            ) {
+                let defaults = &crate::limits::DEFAULT;
+                let bound = |key: &str, default| limits.get(key).copied().unwrap_or(default);
+                let op = if name == "split"
+                    && ctx.program.native_profile
+                    && let ast::Type::Record(ty) = &args[0].ty
+                    && matches!(ty.as_str(), "Zone" | "CurrencyCode")
+                {
+                    if ty == "Zone" {
+                        w.uses_zone_tables = true;
+                        "split_zone"
+                    } else {
+                        "split_currency"
+                    }
                 } else {
-                    "split_currency"
+                    name.as_str()
                 };
-                w.str(&format!("$bounds:{op}:{max}"))?;
-            } else if matches!(name.as_str(), "split" | "take" | "drop" | "chunk")
-                && let Some(max) = limits.get("list_items")
-            {
-                w.str(&format!("$bounds:{name}:{max}"))?;
-            } else if name == "substring"
-                && (limits.contains_key("named_text_bytes") || limits.contains_key("text_bytes"))
-            {
-                let start = limits
-                    .get("named_text_bytes")
-                    .copied()
-                    .unwrap_or(crate::limits::DEFAULT.named_text_bytes);
-                let count = limits
-                    .get("text_bytes")
-                    .copied()
-                    .unwrap_or(crate::limits::DEFAULT.text_bytes);
-                w.str(&format!("$bounds:substring:{start}:{count}"))?;
+                let call = match op {
+                    "item_at" => op.to_owned(),
+                    "substring" => format!(
+                        "$bounds:substring:{}:{}",
+                        bound("named_text_bytes", defaults.named_text_bytes),
+                        bound("text_bytes", defaults.text_bytes)
+                    ),
+                    _ => format!("$bounds:{op}:{}", bound("list_items", defaults.list_items)),
+                };
+                // Share the existing WIR type table. Present options consume an
+                // extra node and union tags are metadata, not payload strings.
+                let ty = w.intern_type_spec(&expr.ty, ctx)?;
+                w.str(&format!(
+                    "$result:{}:{}:{}:{}:{ty}:{call}",
+                    bound("value_nodes", defaults.value_nodes),
+                    bound("value_bytes", defaults.value_bytes),
+                    bound("value_depth", defaults.value_depth),
+                    bound("complete_value_depth", defaults.complete_value_depth)
+                ))?;
             } else if name == "$decode_json" {
                 let inner_ty = match &expr.ty {
                     ast::Type::Option(inner) => inner.as_ref(),

@@ -249,7 +249,7 @@ fn read_wasm_module(path: &Path, label: &str, hint: &str) -> Result<Vec<u8>, Str
 }
 
 const RUNTIME_BUILD_HINT: &str = "  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
-  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml";
+  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate";
 
 /// Load the shared WebAssembly runtime modules from `--runtime-dir` or
 /// auto-discover them under `crates/*/target/wasm32-wasip1/release/`.
@@ -261,7 +261,8 @@ fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes
         ),
         None => {
             let actor_rel = root.join("crates/actor-wasm-runtime/target/wasm32-wasip1/release");
-            let broker_rel = root.join("crates/fetch-broker-wasm/target/wasm32-wasip1/release");
+            let broker_rel =
+                root.join("crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release");
             (
                 actor_rel.join("actor_wasm_runtime.wasm"),
                 broker_rel.join("fetch_broker_wasm.wasm"),

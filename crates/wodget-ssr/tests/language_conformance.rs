@@ -101,9 +101,15 @@ enum Settings {
     Default,
     Raised,
     Complete,
+    Reduced,
 }
 
-const SETTINGS: [Settings; 3] = [Settings::Default, Settings::Raised, Settings::Complete];
+const SETTINGS: [Settings; 4] = [
+    Settings::Default,
+    Settings::Raised,
+    Settings::Complete,
+    Settings::Reduced,
+];
 
 impl Settings {
     fn limits(self) -> wodget::limits::CompilerLimits {
@@ -112,18 +118,29 @@ impl Settings {
             limits.set("list_items", 1001).unwrap();
             limits.set("text_bytes", 4097).unwrap();
             limits.set("named_text_bytes", 400001).unwrap();
+        } else if self == Self::Reduced {
+            limits.set("value_nodes", 32).unwrap();
+            limits.set("value_depth", 1).unwrap();
+            limits.set("value_bytes", 128).unwrap();
         }
         limits
     }
 }
 
 fn cases(settings: Settings) -> Vec<Case> {
+    if settings == Settings::Reduced {
+        return serde_json::from_str(include_str!(
+            "../../../fixtures/language/bounds/reduced.json"
+        ))
+        .unwrap();
+    }
     let mut cases: Vec<Case> = serde_json::from_str(CASES).unwrap();
     for case in &mut cases {
         let expected = match settings {
             Settings::Default => None,
             Settings::Raised => case.raised.take(),
             Settings::Complete => case.complete.take(),
+            Settings::Reduced => unreachable!(),
         };
         if let Some(outcome) = expected {
             case.expect = outcome;
@@ -190,7 +207,7 @@ fn acceptance_modes_separate_repairs_from_baseline_drift() {
 
 // Keep failures independent. Native probes evaluate one typed derive at a time.
 // A real app runs each expression only when its own button is pressed.
-fn bounds_app(cases: &[Case], native: bool) -> String {
+fn bounds_app(cases: &[Case], native: bool, settings: Settings) -> String {
     let mut declarations = String::new();
     let mut buttons = String::new();
     for case in cases {
@@ -214,7 +231,20 @@ fn bounds_app(cases: &[Case], native: bool) -> String {
             ));
         }
     }
-    TEMPLATE
+    let template = if settings == Settings::Reduced {
+        // Keep every initial state within the small budget. Only the
+        // expression under test should be able to trigger a rejection.
+        TEMPLATE
+            .lines()
+            .filter(|line| {
+                !line.contains('@') || line.contains("@DECLARATIONS@") || line.contains("@BUTTONS@")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        TEMPLATE.to_owned()
+    };
+    template
         .replace("@SOURCE@", &"a".repeat(1001))
         .replace("@LARGE@", &"a".repeat(8193))
         .replace("@WIDE@", &"😀".repeat(1025))
@@ -304,7 +334,7 @@ fn typed_collection_bounds() {
     for settings in SETTINGS {
         let cases = cases(settings);
         let exceptions = Gate::selected().exceptions(&cases, DIFFERENCES).unwrap();
-        let app = bounds_app(&cases, true);
+        let app = bounds_app(&cases, true, settings);
         for mode in MODES {
             let bundle = wasm(&app, POLICY, mode, false, settings);
             let bytes = bundle
@@ -354,7 +384,7 @@ fn acceptance_programs_compile() {
     for (source, policy) in [
         (WORKFLOW, SALES_POLICY),
         (
-            bounds_app(&cases(Settings::Default), false).as_str(),
+            bounds_app(&cases(Settings::Default), false, Settings::Default).as_str(),
             POLICY,
         ),
     ] {

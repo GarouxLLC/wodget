@@ -135,7 +135,7 @@ cargo run --locked -- --runtime-dir=dist-runtime --flow-contract=examples/hello-
 cargo run --locked -- --runtime-dir=dist-runtime --enable-ssr compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-ssr
 
 # Explicit legacy shared-VM opt-out (single app.wir instead of per-actor slices)
-cargo run --locked -- --runtime-dir=dist-runtime --shared-actor-runtime compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-shared
+cargo run --locked -- --runtime-dir=dist-immediate --shared-actor-runtime compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-shared
 
 # Embeddable WebAssembly module bundle (omits index.html)
 cargo run --locked -- --runtime-dir=dist-runtime compile-wasm-embed examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-embed

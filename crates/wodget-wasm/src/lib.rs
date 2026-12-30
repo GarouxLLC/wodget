@@ -346,6 +346,7 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             let options = WasmEmitOptions {
                 base,
                 per_actor_isolation: per_actor_isolation.unwrap_or(true),
+                staged_isolation: true,
                 ..WasmEmitOptions::default()
             };
             let bundle =

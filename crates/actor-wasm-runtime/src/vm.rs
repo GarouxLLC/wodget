@@ -2414,14 +2414,10 @@ impl Vm {
             _ if matches!(
                 name,
                 "substring" | "split" | "take" | "drop" | "chunk" | "item_at"
-            ) || name.starts_with("$bounds:") =>
+            ) || name.starts_with("$bounds:")
+                || name.starts_with("$result:") =>
             {
-                collection_call(
-                    name,
-                    &vals,
-                    self.program.value_profile,
-                    &self.program.zone_tables,
-                )
+                checked_collection_call(name, &vals, &self.program)
             }
             "join" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
@@ -5994,6 +5990,114 @@ fn set_nested_field(target: &mut Value, path: &[String], val: Value) {
     {
         set_nested_field(next, &path[1..], val);
     }
+}
+
+// Check transient results even when the caller only reads their length.
+// Ordinary value traversal and JSON wire conversion have independent limits.
+struct ResultBudget {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+impl ResultBudget {
+    fn visit<'a>(
+        &mut self,
+        value: &Value,
+        mut ty: &'a TypeSpec,
+        table: &'a [TypeSpec],
+        depth: usize,
+    ) -> Result<(), &'static str> {
+        const REJECT: &str = "VALUE_REJECTED";
+        if depth > self.depth {
+            return Err(REJECT);
+        }
+        self.nodes = self.nodes.checked_sub(1).ok_or(REJECT)?;
+        if let TypeSpec::Ref(index) = ty {
+            ty = table.get(*index as usize).ok_or(REJECT)?;
+            if matches!(ty, TypeSpec::Ref(_)) {
+                return Err(REJECT);
+            }
+        }
+        match (value, ty) {
+            (Value::Null, _) => (),
+            (_, TypeSpec::Option(inner)) => self.visit(value, inner, table, depth + 1)?,
+            (Value::Text(text), _) => {
+                self.bytes = self.bytes.checked_sub(text.len()).ok_or(REJECT)?;
+            }
+            (Value::List(items), _) => {
+                let inner = match ty {
+                    TypeSpec::List(inner) => inner.as_ref(),
+                    _ => &TypeSpec::Any,
+                };
+                for item in items.iter() {
+                    self.visit(item, inner, table, depth + 1)?;
+                }
+            }
+            (Value::Record(_), TypeSpec::Union(variants)) => {
+                let tag = value
+                    .get_field("tag")
+                    .and_then(Value::as_str)
+                    .ok_or(REJECT)?;
+                let (_, inner) = variants.iter().find(|(k, _)| k == tag).ok_or(REJECT)?;
+                self.visit(
+                    value.get_field("value").ok_or(REJECT)?,
+                    inner,
+                    table,
+                    depth + 1,
+                )?;
+            }
+            (Value::Record(fields), _) => {
+                for (field, item) in fields.iter() {
+                    let inner = match ty {
+                        TypeSpec::Record(types) | TypeSpec::Patch(types) => types
+                            .iter()
+                            .find(|(name, _)| name == field)
+                            .map(|(_, t)| t)
+                            .unwrap_or(&TypeSpec::Any),
+                        _ => &TypeSpec::Any,
+                    };
+                    self.visit(item, inner, table, depth + 1)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+fn checked_collection_call(name: &str, args: &[Value], program: &Program) -> Result<Value, String> {
+    const REJECT: &str = "VALUE_REJECTED";
+    let profile = program.value_profile;
+    let Some(rest) = name.strip_prefix("$result:") else {
+        return collection_call(name, args, profile, &program.zone_tables);
+    };
+    let mut fields = rest.splitn(6, ':');
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|n| n as usize)
+            .ok_or(REJECT)
+    };
+    let nodes = number()?;
+    let bytes = number()?;
+    let depth = number()?;
+    let complete_depth = number()?;
+    let ty = program.type_table.get(number()?).ok_or(REJECT)?;
+    let op = fields.next().ok_or(REJECT)?;
+    let result = collection_call(op, args, profile, &program.zone_tables)?;
+    let mut budget = ResultBudget {
+        nodes: profile.limit(nodes),
+        bytes: profile.limit(bytes),
+        depth: if profile == ValueProfile::Complete {
+            complete_depth
+        } else {
+            depth
+        },
+    };
+    budget.visit(&result, ty, &program.type_table, 0)?;
+    Ok(result)
 }
 
 // Unqualified WIR calls use the public program defaults. Overrides belong to

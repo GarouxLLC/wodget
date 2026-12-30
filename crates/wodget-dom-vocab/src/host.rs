@@ -37,10 +37,10 @@ pub const ADOPT: u16 = 6;
 pub const EARLY_SLOTS: u16 = 7;
 pub const EARLY_SWAP: u16 = 8;
 pub const NETWORK_PLAN: u16 = 9;
-pub const FETCH_TABLES:u16=11;
-pub const CAPABILITY_PLAN:u16=12;
-pub const ORDERED:u16=13;
-pub const DESCRIPTOR:u16=0x200;
+pub const FETCH_TABLES: u16 = 11;
+pub const CAPABILITY_PLAN: u16 = 12;
+pub const ORDERED: u16 = 13;
+pub const DESCRIPTOR: u16 = 0x200;
 
 pub const BOUND: u16 = 101;
 pub const APPLY: u16 = 102;

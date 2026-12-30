@@ -146,7 +146,14 @@ width or index must be a finite integer. The bounds are inclusive.
 | `item_at(items, index)` | 0 through 999, independent of list overrides. A valid index beyond the last element returns `None`. |
 | `substring(text, start, count)` | 0 through `named_text_bytes` for start (default 400,000) and 0 through `text_bytes` for count (default 4,096). Positions count scalars. Stop at the end. Zero count or a start beyond the end yields empty text. |
 
-These operation bounds also apply to complete values. Bounded values have
+These operation bounds also apply to complete values. In bounded mode the
+result is subject to `value_nodes`, `value_bytes` and `value_depth` before
+the next operation runs. For example, `length(split(source, ""))` needs a
+node for the list plus one for each scalar. Complete values retain
+`complete_value_depth` and omit the aggregate node and byte checks.
+The [reduced cases](../fixtures/language/bounds/reduced.json) exercise
+the boundaries at 32 nodes, 128 UTF-8 bytes and one level of nesting.
+Bounded values have
 additional result checks. For example, 1,025 four-byte scalars fit the
 substring count bound but exceed the default plain text byte budget.
 `Json::encode` and `decode_json` retain their independent conversion limits
@@ -171,7 +178,7 @@ public defaults. Regenerate Web/SES bundles to pick up the codec checks.
 
 ### Evidence and exclusions
 
-The release run uses UIX1 and [the same app](../fixtures/language/bounds/app.wodget.in)
+The original L4 release run used UIX1 and [the same app](../fixtures/language/bounds/app.wodget.in)
 on Windows in Chrome. Each column runs 61 cases with bounded defaults, raised
 limits (`list_items=1001`, `text_bytes=4097`, `named_text_bytes=400001`)
 and complete values with default operation bounds. Optional `raised` and

@@ -898,7 +898,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn check_actor_main(&mut self, span: Span, actor: &str, branch: &str) {
+    fn check_main(&mut self, span: Span, actor: &str, branch: &str, has_main: &mut bool) {
         if self.generated_main {
             self.emit(
                 "A11Y_PAGE_METADATA",
@@ -909,7 +909,18 @@ impl<'a> Collector<'a> {
                 actor,
                 branch,
             );
+        } else if *has_main {
+            self.emit(
+                "A11Y_PAGE_METADATA",
+                &["2.4.1"],
+                "custom layout contains multiple main landmarks",
+                "Keep one main landmark and use a div or section for other regions.",
+                span,
+                actor,
+                branch,
+            );
         }
+        *has_main = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -994,7 +1005,7 @@ impl<'a> Collector<'a> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         if tag == "main" || attrs.get("role").copied() == Some("main") {
-            *has_main = true;
+            self.check_main(span, "layout", "layout", has_main);
         }
         self.check_aria_and_tabindex_static(tag, &attrs, span, "layout", "layout");
         if let Some(level) = wodget_dom_vocab::heading_level(tag) {
@@ -1253,8 +1264,7 @@ impl<'a> Collector<'a> {
                         .map(|(k, v)| (k.as_str(), v.as_str()))
                         .collect();
                     if tag == "main" || attrs.get("role").copied() == Some("main") {
-                        self.check_actor_main(*span, actor, branch);
-                        *has_main = true;
+                        self.check_main(*span, actor, branch, has_main);
                     }
 
                     // Rule 8: A11Y_POSITIVE_TABINDEX (static + constant dynamic)
@@ -2187,8 +2197,7 @@ impl<'a> Collector<'a> {
                     }
 
                     if tag == "main" || attrs.get("role").copied() == Some("main") {
-                        self.check_actor_main(*span, actor, branch);
-                        *has_main = true;
+                        self.check_main(*span, actor, branch, has_main);
                     }
 
                     self.check_aria_and_tabindex_static(tag, &attrs, *span, actor, branch);

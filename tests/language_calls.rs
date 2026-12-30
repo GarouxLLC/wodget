@@ -149,6 +149,37 @@ fn advertised_reservations_match_module_and_standalone_declarations() {
 }
 
 #[test]
+fn indexed_callback_resolves_record_fields_on_the_first_binding() {
+    let src = r#"app "Rows" { layout workspace;
+        record Row { amount:number; }
+        actor demo {
+            state rows:list<Row>=[];
+            derive sums:list<number>=map_indexed(rows, (row, index) => row.amount + index);
+            view {<p>{length(sums)}</p>}
+        }
+    }"#;
+    let mut ide = engine(src, Profile::Uix1);
+    let line = src.lines().nth(4).unwrap();
+    let col = |name: &str| line.rfind(name).unwrap() + 1;
+    let row = ide.hover("app.wodget", 5, col("row")).unwrap();
+    assert_eq!(row.ty.as_deref(), Some("Row"), "{row:?}");
+    let index = ide.hover("app.wodget", 5, col("index")).unwrap();
+    assert_ne!(index.ty.as_deref(), Some("Row"));
+    let fields = ide.goto_definition("app.wodget", 5, col("amount"));
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].span.start_line, 2);
+    let refs = ide.find_references(&wodget::ide::SymbolQuery::Position {
+        file: "app.wodget".into(),
+        line: 2,
+        column: fields[0].span.start_col,
+    });
+    assert!(
+        refs.iter()
+            .any(|r| r.span.start_line == 5 && r.span.start_col == col("amount"))
+    );
+}
+
+#[test]
 fn every_inline_callback_parses_links_checks_formats_and_emits() {
     let mut derives = String::new();
     let mut view = String::new();

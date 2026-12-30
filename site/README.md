@@ -240,7 +240,7 @@ cp crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.was
 RUSTFLAGS="$REMAP -C link-arg=-zstack-size=131072" \
   cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
 RUSTFLAGS="$REMAP -C link-arg=-zstack-size=65536" \
-  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
 cargo build --locked
 cargo run --locked --manifest-path site/Cargo.toml -- build . target/site --compiler=target/debug/wodget --wasm=crates/wodget-wasm/target/wasm32-wasip1/release/wodget-wasm.wasm
 ```

@@ -614,6 +614,10 @@ app "GoodMeta" {
   actor main { view in content { <h1>Welcome</h1> } }
 }
 "#;
+    let duplicate = good.replace("<h1>Welcome</h1>", "<main>Welcome</main>");
+    let err = check_strict_wcag(&duplicate, &["main"]).unwrap_err();
+    assert_eq!(err.code, "A11Y_PAGE_METADATA");
+    assert!(err.message.contains("multiple main"));
     assert!(
         check_strict_wcag(good, &["main"])
             .unwrap()

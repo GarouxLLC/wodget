@@ -4559,11 +4559,17 @@ pub(crate) fn format_shell_chunk(
         .unwrap();
     }
 
+    let root_tag = if manifest.layout_tree.is_empty() {
+        "main"
+    } else {
+        "div"
+    };
     write!(
         out,
         include_str!("shell/main.html"),
         escape_attr(&manifest.layout),
-        escape_attr(&req.dom_prefix)
+        escape_attr(&req.dom_prefix),
+        root_tag = root_tag
     )
     .unwrap();
 
@@ -4600,7 +4606,12 @@ pub(crate) fn format_shell_chunk(
             write_actor_root(&mut out, manifest, chunk);
         }
     }
-    out.push_str(include_str!("shell/end_main.html"));
+    write!(
+        out,
+        include_str!("shell/end_main.html"),
+        root_tag = root_tag
+    )
+    .unwrap();
     Ok(out)
 }
 

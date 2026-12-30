@@ -179,6 +179,7 @@
         "fixtures/language/bounds/app.wodget.in",
         "fixtures/language/bounds/policy.json",
         "fixtures/language/bounds/cases.json",
+        "fixtures/language/bounds/reduced.json",
         "fixtures/language/bounds/known-vm-differences.json",
         "fixtures/language/bounds/render-rollback.wodget",
         "fixtures/language/bounds/rollback-policy.json",

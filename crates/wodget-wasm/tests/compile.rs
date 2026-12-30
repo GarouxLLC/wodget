@@ -104,6 +104,7 @@ fn assert_common_wasm_files(response: &Value) -> Value {
 
 fn assert_hello_world_wasm_per_actor(response: &Value) {
     let manifest = assert_common_wasm_files(response);
+    assert_eq!(manifest["host_abi_version"], 1);
 
     assert_eq!(manifest["actor_isolation"], "per_actor");
     assert_eq!(
@@ -238,6 +239,7 @@ fn assert_matches_cli_bundle(
     let policy = Policy::from_json(policy_json).unwrap();
     let options = WasmEmitOptions {
         per_actor_isolation,
+        staged_isolation: true,
         ..WasmEmitOptions::default()
     };
     let cli_bundle =

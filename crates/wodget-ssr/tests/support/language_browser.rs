@@ -198,7 +198,7 @@ fn check_workflow(target: &str, result: Value) {
     }
 }
 
-fn matrix(probes: Option<&[Case]>, settings: Settings) {
+fn matrix(probes: Option<&[Case]>, settings: Settings, workflow: &str) {
     let ids = probes.map(|rows| rows.iter().map(|c| c.id.as_str()).collect::<Vec<_>>());
     let exceptions = probes
         .map(|rows| Gate::selected().exceptions(rows, DIFFERENCES).unwrap())
@@ -206,8 +206,8 @@ fn matrix(probes: Option<&[Case]>, settings: Settings) {
     let mut failures = Vec::new();
     let no_exceptions = BTreeMap::new();
     let (source, policy) = match probes {
-        Some(rows) => (bounds_app(rows, false), POLICY),
-        None => (WORKFLOW.to_owned(), SALES_POLICY),
+        Some(rows) => (bounds_app(rows, false, settings), POLICY),
+        None => (workflow.to_owned(), SALES_POLICY),
     };
     let mut browser = BrowserSession::launch();
     let modes = MODES
@@ -277,14 +277,22 @@ fn collection_actions() {
             .position(|case| case.id == "valid_start")
             .unwrap();
         rows.rotate_left(seed);
-        matrix(Some(&rows), settings);
+        matrix(Some(&rows), settings, WORKFLOW);
     }
 }
 
 #[test]
 #[ignore = "requires Chromium and both release runtime pairs"]
 fn sales_workflows() {
-    matrix(None, Settings::Default);
+    matrix(None, Settings::Default, WORKFLOW);
+    let custom = WORKFLOW
+        .replace(
+            "layout workspace;",
+            r#"layout workspace { <main><actor-slot name="sales" /></main> }"#,
+        )
+        .replace("view {", "view in sales {");
+    assert!(custom.contains("view in sales"));
+    matrix(None, Settings::Default, &custom);
 }
 
 #[test]

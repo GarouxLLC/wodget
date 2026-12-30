@@ -32,8 +32,13 @@ pub(super) fn emit_at(
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src {connect}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>{title}</title>{fonts}<link rel="stylesheet" href="{base}app.css"></head>
 <body>{before}
-<main id="app" class="{layout}"></main><p data-session-status hidden role="status"></p>{after}
+<{root_tag} id="app" class="{layout}"></{root_tag}><p data-session-status hidden role="status"></p>{after}
 <script src="{base}ses.js"></script><script src="{base}app.js"></script></body></html>"#,
+        root_tag = if checked.program.layout_nodes.is_empty() {
+            "main"
+        } else {
+            "div"
+        },
         base = base.as_str(),
         connect = if checked
             .deployment

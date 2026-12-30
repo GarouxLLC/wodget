@@ -1041,10 +1041,12 @@ fn locate_or_build_wasm(
             return p;
         }
     }
-    let built = repo_root
-        .join(crate_dir)
-        .join("target/wasm32-wasip1/release")
-        .join(wasm_name);
+    let staged = env_var == "WODGET_STAGED_BROKER_WASM";
+    let mut target = repo_root.join(crate_dir).join("target");
+    if staged {
+        target.push("candidate");
+    }
+    let built = target.join("wasm32-wasip1/release").join(wasm_name);
     if built.is_file() {
         return built;
     }
@@ -1054,9 +1056,13 @@ fn locate_or_build_wasm(
         "missing {wasm_name}: set {env_var} or ensure {} exists",
         manifest.display()
     );
-    let status = ProcessCommand::new("cargo")
+    let mut command = ProcessCommand::new("cargo");
+    command.arg("build").arg("--target-dir").arg(&target);
+    if staged {
+        command.args(["--features", "candidate-host"]);
+    }
+    let status = command
         .args([
-            "build",
             "--locked",
             "--release",
             "--target",
@@ -1447,7 +1453,7 @@ fn chromium_plan_review_wasm_parity() {
     .unwrap();
     let broker_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
-        "WODGET_BROKER_WASM",
+        "WODGET_STAGED_BROKER_WASM",
         "crates/fetch-broker-wasm",
         "fetch_broker_wasm.wasm",
     ))
@@ -1568,7 +1574,7 @@ fn chromium_uix_presentation_bundled_assets_wasm_parity() {
     .unwrap();
     let broker_wasm = fs::read(locate_or_build_wasm(
         &repo_root,
-        "WODGET_BROKER_WASM",
+        "WODGET_STAGED_BROKER_WASM",
         "crates/fetch-broker-wasm",
         "fetch_broker_wasm.wasm",
     ))

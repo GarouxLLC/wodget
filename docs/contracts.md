@@ -152,8 +152,12 @@ noninterference claim.
   absence. A split checks each piece before retaining it, including when
   consumed immediately. Application profiles retain these operation bounds.
   A bounded substring must also fit the ordinary text byte budget.
-  Aggregate and sliced WIR use the existing call tag. Plain calls select
-  public defaults. The compiler encodes changed limits as
+  Aggregate and sliced WIR use the existing call tag. The compiler prefixes
+  the six operations with `$result:<nodes>:<bytes>:<depth>:<complete_depth>:<type_index>:`.
+  The actor checks transient results before their consumers can run, including
+  present option wrappers, union payloads and UTF-8 string bytes. Complete
+  values enforce their own depth limit. Older plain calls retain public
+  operation defaults. The compiler encodes operand limits as
   `$bounds:<operation>:<list_items>` or
   `$bounds:substring:<named_text_bytes>:<text_bytes>`. The specialized
   `split_zone` and `split_currency` operations preserve formatting types.
@@ -585,8 +589,8 @@ admission, including denying `print_page`):
   the host ABI. Local files must match their pins and the required
   export signatures. An external catalog is a pin declaration. The
   browser must check the loaded bytes and exports. A mismatched shell
-  and manifest fail before mount on either protocol. The CLI, editor and
-  MCP select the staged catalog for isolated WASM. The shared VM, actor-free
+  and manifest fail before mount on either protocol. The CLI, browser compiler,
+  editor and MCP select the staged catalog for isolated WASM. The shared VM, actor-free
   programs and explicit isolated rollback use the immediate catalog.
   Rust callers select staged isolation with `WasmEmitOptions::staged_isolation`.
   The staged broker image
@@ -2235,7 +2239,8 @@ claim):
     - `A11Y_PAGE_METADATA` reports an authored main landmark inside the
       default generated main. The AST checker also recognizes a static
       `role="main"`. Existing DOM admission rules still apply. Custom
-      layouts continue to require an explicit main landmark.
+      layouts require one authored main landmark. Web, WASM and SSR use a
+      neutral `div#app` in that case so the layout supplies the landmark.
     - `A11Y_TOKEN_CONTRAST` (`src/analysis/a11y_contrast.rs`, UTF-8-safe
       `var(...)` parsing in `src/backends/web/styles/tokens.rs`) parses real
       emitted selectors (including `scoped::rewrite_selector` output), evaluates

@@ -82,19 +82,24 @@ Cargo's `--` separates Cargo options from compiler arguments. For example,
 
 ## 4. Build the local WebAssembly runtimes and open Hello World
 
-Build the zero-dependency WebAssembly actor VM (core profile) and the
-Verus-verified WebAssembly fetch broker once into a local `dist-runtime`
-directory (rebuild them only if you modify the runtime crates):
+Build the actor and the staged 6C broker for the default isolated CLI target.
+Keep the immediate broker in a separate directory because both builds use
+the same filename and export different functions.
 
 ```text
-cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml --no-default-features
-cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
 ```
 
 Copy the built binaries into `dist-runtime/`:
 
-- `crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm` -> `dist-runtime/actor_wasm_runtime_core.wasm` (for apps using the in-WASM document engine, build `crates/actor-wasm-runtime` without `--no-default-features` and copy it as `dist-runtime/actor_wasm_runtime.wasm`).
-- `crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm` -> `dist-runtime/fetch_broker_wasm.wasm`.
+- `crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm` -> `dist-runtime/actor_wasm_runtime.wasm`
+- `crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release/fetch_broker_wasm.wasm` -> `dist-runtime/fetch_broker_wasm.wasm`
+
+For `--immediate-shell` or `--shared-actor-runtime`, build the same broker
+without `--features candidate-host` or `--target-dir`. Copy its output from
+`crates/fetch-broker-wasm/target/wasm32-wasip1/release/` and the same actor
+into `dist-immediate/`. Pass `--runtime-dir=dist-immediate` for those builds.
 
 Now compile Hello World to WebAssembly and serve it locally:
 

@@ -4680,6 +4680,11 @@ fn emit_index_html_with_origins(
         .unwrap_or_default();
     format!(
         include_str!("dom_shell/assets/page/index.html"),
+        root_tag = if checked.program.layout_nodes.is_empty() {
+            "main"
+        } else {
+            "div"
+        },
         base = base_str,
         connect_src = connect_src,
         img_src = img_src,
