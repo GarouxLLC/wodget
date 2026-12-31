@@ -350,7 +350,8 @@ unchanged. A transfer app requires all applicable gates together.
 Follow [the release checklist](language-stability-plan.md#t-file-and-binary-transfer).
 T1.1a checks the minimal upload draft and rejects emission. T1.2 must report
 the complete effect graph before T1.3 can lower a reviewed binding to pure
-resource and execution decisions. T1.4 tests runtime pairing, rollback, SSR and inert legacy bundles.
+resource and execution decisions. [T1.4](t1-runtime-handshake.md) tests
+runtime pairing, rollback, SSR omission and unchanged legacy bundles.
 T2–T7 require the [conformance suite](file-binary-transfer-spec.md#acceptance-suite).
 D1–D4 supply separate R2 evidence. Keep the existing backend hold.
 

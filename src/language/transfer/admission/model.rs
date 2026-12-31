@@ -77,11 +77,24 @@ pub(super) fn lower(r: Requirements) -> Result<Binding, Diagnostic> {
                 ..
             } => {
                 let output = &r.policy.ports[picker].output;
+                let Kind::Select { file, .. } = &r.policy.ports[picker].kind else {
+                    return Err(invalid());
+                };
                 let row = output
                     .strip_prefix("list<")
                     .and_then(|n| n.strip_suffix('>'))
                     .unwrap_or(output);
                 binding.picker = Some(PickerRule {
+                    file_field: file.clone(),
+                    name: r.policy.records[row]
+                        .get("name")
+                        .is_some_and(|s| s == "text"),
+                    size: r.policy.records[row]
+                        .get("size")
+                        .is_some_and(|s| s == "number"),
+                    media: r.policy.records[row]
+                        .get("media_type")
+                        .is_some_and(|s| s == "text"),
                     operation: picker.clone(),
                     multiple: *multiple,
                     media_types: media_types.clone(),

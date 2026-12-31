@@ -21,8 +21,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — bind T1.4 runtime delivery and commit tickets to
-the [T1.3 Rust decisions](t1-transfer-lifecycle.md).
+**Next on integration** — T2 connects accessible native selection and
+checked author continuations to the [T1.4 handshake](t1-runtime-handshake.md).
 Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
 C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
@@ -242,9 +242,11 @@ See the [implementation spec](file-binary-transfer-spec.md) and
   implements both [state machines](t1-transfer-lifecycle.md), private attempt
   authority, accounting, revocation and bounded cleanup. [Decision traces](../crates/transfer-core/tests/lifecycle.rs)
   exercise commit and callback races. No shipping path can invoke the model.
-- [ ] **T1.4 · Runtime handshake.** Bind delivery, identity and segment commit
-  on Web/SES and every VM path. Check mixed versions, SSR omission and
-  disabled-feature overhead before T2.
+- [x] **T1.4 · Runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
+  binds private delivery and segment commit for SES, static Web, shared
+  and isolated immediate VM, and staged 6C. Test mixed versions, ordinary
+  SSR omission and unchanged legacy output. Uses a separate portable view
+  and synthetic host facts. Shipping emission stays disabled.
 - [ ] **T2 · Accessible selection.** Activate a single or multiple picker,
   expose approved metadata, support optional stable row IDs, cancellation,
   replacement, explicit release, keyboard access and hydration safety.

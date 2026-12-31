@@ -1,0 +1,10 @@
+app "Transfer projection" {
+  layout workspace;
+  actor main {
+    state status:text="Idle";
+    action picked() { set status="Selected"; }
+    action parked() { set status="Waiting"; }
+    action recovered() { set status="Recovered"; }
+    view {<p>{status}</p>}
+  }
+}

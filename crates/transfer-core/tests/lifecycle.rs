@@ -73,6 +73,10 @@ fn config(delegated: bool) -> Binding {
             ..mount
         },
         picker: Some(PickerRule {
+            file_field: "file".into(),
+            name: false,
+            size: false,
+            media: false,
             operation: "choose".into(),
             multiple: true,
             media_types: vec!["text/plain".into()],

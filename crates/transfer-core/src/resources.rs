@@ -22,6 +22,10 @@ pub enum PickResult<'a> {
     Failed,
 }
 pub struct Row {
+    pub file_field: String,
+    pub name: Option<String>,
+    pub size: Option<u32>,
+    pub media_type: Option<String>,
     pub file: File,
     pub selection_id: Option<String>,
 }
@@ -142,6 +146,8 @@ impl Broker {
             .as_ref()
             .expect("live picker");
         let ids = rule.row_ids;
+        let (field, name, size, media) =
+            (rule.file_field.clone(), rule.name, rule.size, rule.media);
         if offered.len() > 8 || (!rule.multiple && offered.len() != 1) {
             return Ok(self.end_pick(Selection::Failed(Refusal::Budget)));
         }
@@ -188,6 +194,10 @@ impl Broker {
                 },
             );
             rows.push(Row {
+                file_field: field.clone(),
+                name: name.then(|| f.display_name.to_owned()),
+                size: size.then_some(f.bytes as u32),
+                media_type: media.then(|| f.media_type.to_owned()),
                 file,
                 selection_id: ids.then(|| {
                     format!(

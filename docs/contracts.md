@@ -14,6 +14,13 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T1.4 runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
+  checks pinned image, actor, shell and helper identities before adoption.
+  Provisional local values stay outside portable view frames. Matching,
+  single-use publication gates both candidate retention and segment release.
+  Tests exercise synthetic metadata and local projections. Generic transfer
+  emission, physical IO and provider authorization remain disabled.
+
 - **T1.3 transfer decisions.** The [pure broker](t1-transfer-lifecycle.md#rust-decision-interface)
   accepts typed host facts and immutable reviewed bindings. Picker delivery
   and execution commits are distinct barriers. One-use tickets govern each

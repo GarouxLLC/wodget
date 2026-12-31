@@ -7,3 +7,9 @@ license = "Apache-2.0"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[features]
+binding-codec = ["dep:serde"]
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"], optional = true }

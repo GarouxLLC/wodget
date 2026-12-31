@@ -3,6 +3,11 @@ use super::*;
 /// Configuration facts lowered from one independently approved review.
 /// Zero disables a budget. Every enabled ceiling must fit the mount.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub struct Limits {
     pub files: u32,
     pub bytes: u32,
@@ -48,7 +53,16 @@ impl Limits {
     }
 }
 
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub struct PickerRule {
+    pub file_field: String,
+    pub name: bool,
+    pub size: bool,
+    pub media: bool,
     pub operation: String,
     pub multiple: bool,
     pub media_types: Vec<String>,
@@ -57,6 +71,11 @@ pub struct PickerRule {
     pub row_ids: bool,
 }
 
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub struct TextRule {
     pub operation: String,
     pub file_bytes: u32,
@@ -66,6 +85,11 @@ pub struct TextRule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub enum Kind {
     Direct,
     Prepare,
@@ -99,6 +123,11 @@ impl Kind {
 
 /// The fingerprint covers all approved route, header, disclosure, credential
 /// and response rules. No caller can supply an alternate URL at issue.
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub struct Step {
     pub kind: Kind,
     pub fingerprint: Digest,
@@ -107,6 +136,11 @@ pub struct Step {
     pub timeout: u32,
     pub statuses: Vec<u16>,
 }
+#[cfg_attr(
+    feature = "binding-codec",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(feature = "binding-codec", serde(deny_unknown_fields))]
 pub struct Binding {
     pub actor: String,
     pub purpose: String,
@@ -140,6 +174,7 @@ impl Binding {
             || !(1..=120).contains(&self.attempt_seconds)
             || self.picker.as_ref().is_some_and(|p| {
                 p.operation.is_empty()
+                    || p.file_field.is_empty()
                     || p.media_types.is_empty()
                     || p.media_types.len() > 16
                     || p.file_bytes == 0
