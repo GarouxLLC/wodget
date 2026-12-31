@@ -174,7 +174,9 @@ functions pure and authority explicit.
 
 ## C. CSS, accessibility and author tooling
 
-- [ ] **C1 · Integrate the adjacent work.** Compare the branch with the
+- [x] **C1 · Integrate the adjacent work.** [Integrated review and exclusions](css-wcag-integration.md)
+  on `14d296f` include the authoring round trip and explicit Chromium gates.
+  Compare the branch with the
   [CSS, i18n and accessibility proposal](css-i18n-a11y-spec.md). Review the
   actual CLI flags, tokens, scoped styles, overlays, primitive library and
   static rules. Track gaps separately for locale tables, RTL, missing

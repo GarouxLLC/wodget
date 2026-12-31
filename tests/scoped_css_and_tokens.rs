@@ -20,6 +20,45 @@ fn empty_policy(actors: &[&str]) -> Policy {
 }
 
 #[test]
+fn integrated_authoring_roundtrip_preserves_overlay_authority_and_opt_in_checks() {
+    use wodget::language::formatter::format;
+    let source = r#"
+app "Scoped authoring" {
+  layout workspace {
+    <main><actor-slot name="panel" overlay="true" /></main>
+  }
+  tokens { --gap: 8px; }
+  actor modal isolated_style {
+    scoped style { .box { padding: var(--gap); } }
+    style { .sheet { position: fixed; } }
+    view in panel { <div class="sheet"><button class="box" type="button">Close</button></div> }
+  }
+}
+"#;
+    let policy = empty_policy(&["modal"]);
+    let strict = CheckOptions {
+        strict_css: true,
+        require_wcag_aa: false,
+    };
+    let formatted = format(source).unwrap();
+    assert_eq!(format(&formatted).unwrap(), formatted);
+    for text in [source, &formatted] {
+        let program = parser::parse(text).unwrap();
+        check_profile_with_options(&program, &policy, Profile::Uix1, strict).unwrap();
+        let ordinary =
+            parser::parse(&text.replace("overlay=\"true\"", "overlay=\"false\"")).unwrap();
+        check_profile(&ordinary, &policy, Profile::Uix1).unwrap();
+        assert_eq!(
+            check_profile_with_options(&ordinary, &policy, Profile::Uix1, strict)
+                .err()
+                .expect("fixed positioning requires an overlay")
+                .code,
+            "STRICT_CSS_POSITION_FIXED"
+        );
+    }
+}
+
+#[test]
 fn scoped_style_in_component_and_actor_emits_deterministic_token_and_rewrites_selectors() {
     let source = r#"
 app "Scoped CSS Demo" {
