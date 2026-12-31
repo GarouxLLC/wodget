@@ -381,6 +381,12 @@ impl<'a> Validator<'a> {
     }
 }
 
+pub(super) fn transfer_wire(p: &Program, ty: &Type) -> Result<(), Diagnostic> {
+    let mut validator = Validator::new(p)?;
+    validator.inspect_local = true;
+    validator.wire_root(ty, "portable transfer fields")
+}
+
 /// Standalone type admission; whole-program checking uses one shared context.
 pub fn validate(p: &Program, ty: &Type, path: &[String]) -> Result<(), Diagnostic> {
     let mut validator = Validator::new(p)?;
@@ -484,6 +490,10 @@ pub(super) fn validate_graph(
                 .map_err(|e| e.with_fallback_span(op.span))?;
             if input.local.any() || output.local.any() {
                 trial.port(p, op)?;
+                if !output.local.any() {
+                    v.wire_root(&op.output, "transfer results")
+                        .map_err(|e| e.with_fallback_span(op.span))?;
+                }
                 continue;
             }
         }

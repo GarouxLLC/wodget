@@ -1,0 +1,77 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": [
+        "observe_r1",
+        "observe_r2",
+        "observe_links"
+      ]
+    }
+  },
+  "records": {
+    "Review": {
+      "notes": "text",
+      "parent": "text",
+      "reviewer": "text",
+      "revision": "text"
+    },
+    "Visibility": {
+      "visible": "bool"
+    },
+    "Watch": {
+      "enabled": "bool",
+      "threshold": "number"
+    }
+  },
+  "unions": {},
+  "operations": {
+    "observe_r1": {
+      "kind": "view",
+      "input": {
+        "record": "Watch"
+      },
+      "output": {
+        "record": "Visibility"
+      },
+      "binding": "observe_r1"
+    },
+    "observe_r2": {
+      "kind": "view",
+      "input": {
+        "record": "Watch"
+      },
+      "output": {
+        "record": "Visibility"
+      },
+      "binding": "observe_r2"
+    },
+    "observe_links": {
+      "kind": "view",
+      "input": {
+        "record": "Watch"
+      },
+      "output": {
+        "record": "Visibility"
+      },
+      "binding": "observe_links"
+    }
+  },
+  "providers": {
+    "observe_r1": {
+      "transport": "host",
+      "adapter": "visibility"
+    },
+    "observe_r2": {
+      "transport": "host",
+      "adapter": "visibility"
+    },
+    "observe_links": {
+      "transport": "host",
+      "adapter": "visibility"
+    }
+  }
+}

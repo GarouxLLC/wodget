@@ -346,8 +346,9 @@ deny preview entirely.
 
 ### Split-screen workflow
 
-First prototype the Wodget page against a fixture-backed host view. Record
-any reusable gaps in focus, event delivery, isolation or disposal at R1.
+The [D3 prototype](d3-viewer-prototype.md) runs the Wodget page against
+synthetic revisions and a fixture-only host companion. Review the reusable
+gaps in focus, event delivery, isolation and disposal at R1.
 Implement those narrowly in the shared host mechanism. Keep adapter admission
 closed and separately versioned. No app-specific JavaScript may implement the
 layout, draft, status, selection or save logic. Qualify the real adapter and

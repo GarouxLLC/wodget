@@ -7,6 +7,50 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "TRANSFER-DESIGN-REVIEW",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/t1-transfer-review.md",
+        "docs/t1-upload.wodget.txt",
+        "docs/t1-upload.policy.json",
+        "docs/t1-upload.plan.json",
+        "docs/t1-local.wodget.txt",
+        "docs/t1-local.policy.json",
+        "docs/t1-local.example.json",
+        "docs/t1-direct.steps.json",
+        "docs/t1-delegated.steps.json",
+        "src/language/transfer.rs",
+        "src/language/transfer/admission.rs",
+        "src/language/transfer/ports.rs",
+        "src/language/transfer/selection.rs",
+        "src/language/transfer/transport.rs",
+        "src/language/transfer/flow.rs",
+        "src/main.rs",
+        "tests/transfer_admission.rs"
+      ]
+    },
+    {
+      "id": "DOCUMENT-REVIEW-FIXTURE",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/d3-viewer-prototype.md",
+        "docs/document-reference-application.md",
+        "examples/document-review/main.rs",
+        "examples/document-review/fixture.rs",
+        "examples/document-review/fixture.html",
+        "examples/document-review/fixture.css",
+        "examples/document-review/journey.html",
+        "examples/document-review/fixture.mjs",
+        "examples/document-review/pdf.rs",
+        "examples/document-review/app.wodget",
+        "examples/document-review/policy.json",
+        "tests/document_review.rs",
+        "tests/support/document_review.mjs"
+      ]
+    },
+    {
       "id": "LOCAL-TRANSFER-TYPES",
       "level": "C1",
       "paths": [

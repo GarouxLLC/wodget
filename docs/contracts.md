@@ -14,6 +14,19 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T1.2 transfer review.** The [non-emitting checker](t1-transfer-review.md)
+  matches resolved operation signatures, local paths, picker delivery, actor
+  grants and finite supplier steps. Each reviewed sink carries possible
+  payload and control dependencies. The complete normalized plan and report
+  must match the separately supplied operator approval. The checker cannot
+  create an installed plan, transfer bytes or issue a runtime grant. It is
+  independent of the existing flow contract and its scoped assurance work.
+- **D3 fixture.** The [reference viewer](d3-viewer-prototype.md) runs on
+  loopback with synthetic revisions, local draft and save state, and a
+  fixture-only host companion. Visibility grants describe visibility only.
+  No shipping PDF permission, server authorization or A12 qualification
+  follows from the prototype.
+
 - **T1.1a local file type.** Only `local::file` denotes a transfer
   resource in source. Attempt grants stay private to the proposed broker.
   The bounded schema walk computes transitive

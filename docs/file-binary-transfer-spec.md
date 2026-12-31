@@ -3,8 +3,9 @@
 **Status** — [T1–T7](language-stability-plan.md#t-file-and-binary-transfer)
 define language and runtime work. Provider integrations and the
 [Wodget reference application](document-reference-application.md) supply
-release evidence. Only the non-emitting T1.1a slice exists. All IO, authority,
-runtime version changes and browser acceptance below remain pending.
+release evidence. T1.1a and the [T1.2 design checker](t1-transfer-review.md)
+are non-emitting. Runtime authority, file IO, version changes and browser
+acceptance below remain pending. The local D3 prototype is separate.
 
 ## T1 · Surface and authority
 

@@ -1692,49 +1692,54 @@ fn charge_clone(
             1 + value.dependencies.len() + value.computed_fields.len(),
             span,
         )?;
-        match &value.kind {
-            ExprKind::Let { bindings, body } => {
-                pending.extend(bindings.iter().map(|(_, value)| value));
-                pending.push(body);
-            }
-            ExprKind::PairTransform {
-                items, other, body, ..
-            } => {
-                pending.extend([items.as_ref(), body.as_ref()]);
-                pending.extend(other.iter().map(Box::as_ref));
-            }
-            ExprKind::Fold {
-                items,
-                initial,
-                body,
-                ..
-            } => pending.extend([items.as_ref(), initial.as_ref(), body.as_ref()]),
-            ExprKind::Binary(_, a, b)
-            | ExprKind::Transform {
-                items: a, body: b, ..
-            } => pending.extend([a.as_ref(), b.as_ref()]),
-            ExprKind::If(a, b, c) => pending.extend([a.as_ref(), b.as_ref(), c.as_ref()]),
-            ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => pending.push(a),
-            ExprKind::Record(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
-            ExprKind::List(values)
-            | ExprKind::Call(_, values)
-            | ExprKind::UserCall {
-                arguments: values, ..
-            } => pending.extend(values),
-            ExprKind::Match { value, arms } => {
-                pending.push(value);
-                pending.extend(
-                    arms.iter()
-                        .map(|crate::ir::MatchArm { body: value, .. }| value),
-                );
-            }
-            ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => (),
-            ExprKind::Reference { key, owner, .. } => {
-                pending.extend(owner.iter().chain(key.iter()).map(Box::as_ref))
-            }
-        }
+        push_children(value, &mut pending);
     }
     Ok(())
+}
+
+/// Structural IR traversal shared by the resolver budget and transfer review.
+pub(super) fn push_children<'a>(value: &'a Expr, pending: &mut Vec<&'a Expr>) {
+    match &value.kind {
+        ExprKind::Let { bindings, body } => {
+            pending.extend(bindings.iter().map(|(_, value)| value));
+            pending.push(body);
+        }
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            pending.extend([items.as_ref(), body.as_ref()]);
+            pending.extend(other.iter().map(Box::as_ref));
+        }
+        ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => pending.extend([items.as_ref(), initial.as_ref(), body.as_ref()]),
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Transform {
+            items: a, body: b, ..
+        } => pending.extend([a.as_ref(), b.as_ref()]),
+        ExprKind::If(a, b, c) => pending.extend([a.as_ref(), b.as_ref(), c.as_ref()]),
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => pending.push(a),
+        ExprKind::Record(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
+        ExprKind::List(values)
+        | ExprKind::Call(_, values)
+        | ExprKind::UserCall {
+            arguments: values, ..
+        } => pending.extend(values),
+        ExprKind::Match { value, arms } => {
+            pending.push(value);
+            pending.extend(
+                arms.iter()
+                    .map(|crate::ir::MatchArm { body: value, .. }| value),
+            );
+        }
+        ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => (),
+        ExprKind::Reference { key, owner, .. } => {
+            pending.extend(owner.iter().chain(key.iter()).map(Box::as_ref))
+        }
+    }
 }
 
 /// A per-actor resolver with memoized definitions and optional metadata budgets.

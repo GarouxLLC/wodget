@@ -667,6 +667,20 @@ fn run_with_args(
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;let program=linked.program;
             println!("{}", serde_json::to_string_pretty(&program)?);
         }
+        [command, source, policy, plan, rest @ ..] if
+            (command=="transfer-requirements" && rest.is_empty()) ||
+            (command=="transfer-check" && rest.len()==1) => {
+            if profile!=wodget::web::profile::Profile::Uix1 {return Err("transfer design requires web-uix-1".into())}
+            let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
+            let policy=fs::read_to_string(policy)?;
+            let plan=fs::read_to_string(plan)?;
+            let report=if let [approval]=rest {
+                wodget::language::transfer::check(&linked.program,&policy,&plan,&fs::read_to_string(approval)?)?
+            } else {
+                wodget::language::transfer::requirements(&linked.program,&policy,&plan)?
+            };
+            println!("{}",serde_json::to_string_pretty(&report)?);
+        }
         [command, source] if command == "schema-policy" => {
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
             let schemas=wodget::language::schema_policy::inspect(&linked.program)?;
@@ -817,7 +831,7 @@ fn run_with_args(
                 coverage_summary.flow_paths
             );
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--immediate-shell] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--strict-css] [--require-wcag-aa] [--a11y-report=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | lsp [--workspace DIR] | mcp --workspace DIR [--policy FILE] [--flow-contract FILE] [--readonly] [--enable-browser-preview] | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--per-actor-isolation|--no-per-actor-isolation] [--immediate-shell] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--require-flow-contract] [--strict-css] [--require-wcag-aa] [--a11y-report=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | transfer-requirements SOURCE POLICY PLAN | transfer-check SOURCE POLICY PLAN APPROVAL | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | lsp [--workspace DIR] | mcp --workspace DIR [--policy FILE] [--flow-contract FILE] [--readonly] [--enable-browser-preview] | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }

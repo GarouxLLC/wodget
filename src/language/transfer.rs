@@ -4,6 +4,13 @@ use super::{ast::*, authority::Authority};
 use crate::Diagnostic;
 use std::collections::BTreeMap;
 
+mod admission;
+mod flow;
+mod ports;
+mod selection;
+mod transport;
+pub use admission::{Requirements, check, requirements};
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Locality(bool);
 
@@ -147,8 +154,7 @@ pub(super) fn profile() -> Diagnostic {
     )
 }
 
-/// Exact signatures are supplied only by the non-emitting design fixture.
-/// T1.2 must derive its own bindings from independently admitted ports.
+/// Only the non-emitting pass supplies independently matched signatures.
 #[derive(Default)]
 pub(super) struct Design<'a> {
     pub records: BTreeMap<String, Locality>,
@@ -214,6 +220,21 @@ pub(super) fn classify(p: &mut Program, mut trial: Design<'_>) -> Result<(), Dia
 }
 
 fn inspect(p: &mut Program, policy: &Authority<'_>, trial: Design<'_>) -> Result<(), Diagnostic> {
+    resolve(p, policy, trial).map(drop)
+}
+
+#[derive(Default)]
+struct Resolved {
+    derived: Vec<crate::ir::Derived>,
+    actions: Vec<crate::ir::Action>,
+    views: Vec<crate::ir::Node>,
+}
+
+fn resolve(
+    p: &mut Program,
+    policy: &Authority<'_>,
+    trial: Design<'_>,
+) -> Result<Resolved, Diagnostic> {
     classify(p, trial)?;
     super::outputs::validate_source(p)?;
     for actor in &p.actors {
@@ -235,19 +256,24 @@ fn inspect(p: &mut Program, policy: &Authority<'_>, trial: Design<'_>) -> Result
     let target = &crate::backends::web::native::TARGET;
     super::generics::check_declarations(p, target)?;
     let mut work = super::resolver::WorkBudget::default();
+    let mut resolved = Resolved::default();
     for actor in &p.actors {
         let mut resolver = crate::ir::Resolver::new(p, actor, policy, target)?;
-        resolver.definitions()?;
+        resolved.derived.extend(resolver.definitions()?);
         crate::actions::resources(&mut resolver)?;
         for action in &actor.actions {
-            crate::actions::compile(&mut resolver, action)?;
+            resolved
+                .actions
+                .push(crate::actions::compile(&mut resolver, action)?);
         }
         for view in actor.all_views() {
-            super::views::nodes(&mut resolver, view, false)?;
+            resolved
+                .views
+                .extend(super::views::nodes(&mut resolver, view, false)?);
         }
         work.retain(&resolver)?;
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Both strict and recovering checks use this gate. Even a successful

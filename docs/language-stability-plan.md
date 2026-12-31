@@ -21,8 +21,9 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — specify generic T1.2 capability ports and start
-D3 with synthetic data to identify missing host support before R1. C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
+**Next on integration** — implement T1.3 ownership and dispatch decisions.
+Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
+C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
 for ongoing browser and security review on the same source tree. Exercise changes
 against the staged isolated path, immediate rollback and both older backends.
@@ -229,11 +230,13 @@ See the [implementation spec](file-binary-transfer-spec.md) and
   [Regression cases](../tests/file_transfer_design.rs) cover removed syntax,
   author names, projections, placement, modules and editor support. Emission
   remains disabled. No provider, runtime or file IO is installed.
-- [ ] **T1.2 · Ports and mediation.** Check exact local paths, actor grants,
+- [x] **T1.2 · Ports and mediation.** [Non-emitting review](t1-transfer-review.md)
+  checks exact local paths, actor grants,
   provider plans and independent approval. Enumerate each network step,
   destination, credential policy, disclosure and control dependency, including
   hidden adapter steps. Reject unmodeled paths and automatic effects from
   picker delivery. Derive diagnostics and operator reports from the same plan.
+  Unmodeled compositions fail closed. Installation and dispatch remain pending.
 - [ ] **T1.3 · Ownership and dispatch.** Implement the two
   [Rust state machines](t1-transfer-lifecycle.md), private attempt authority,
   accounting, revocation and bounded cleanup. Test commit and callback races.
@@ -262,19 +265,20 @@ See the [implementation spec](file-binary-transfer-spec.md) and
 ## D. Wodget reference application
 
 [Document review](document-reference-application.md) is a separate delivery
-track with an explicit R2 demonstration. Start the Wodget UI against synthetic
-records in parallel with T1.2. Exercise the real service before qualification.
+track with an explicit R2 demonstration. Exercise the real service before qualification.
 
 - [ ] **D1 · Attachment workflow.** Implement the application and local
   service, publication, status, idempotency, fencing, history and recovery.
   Use T4 as integration evidence. Test lost replies across remounts.
 - [ ] **D2 · Delivery.** Reauthorize exact revisions, support bounded ranges
   and provide separate approved external view and download paths.
-- [ ] **D3 · Split-screen viewer.** Build the layout, review form, actor
-  state, revision selection, validation, save and fallback in Wodget.
-  Use the existing typed host view mechanism for embedded rendering.
-  Document any missing reusable capability at R1. Keep PDF details in the
-  adapter and service. Do not introduce viewer-specific grammar.
+- [x] **D3 prototype · Split-screen viewer.** [Wodget example](../examples/document-review/app.wodget)
+  and [fixture journey](d3-viewer-prototype.md) exercise layout, form, revision
+  selection, validation, in-memory save and fallback with local synthetic PDFs.
+- [ ] **D3 integration.** Review host lifecycle gaps at R1. Replace the
+  fixture companion with a separately admitted host view, connect D1 and D2,
+  enforce revision checks on the server and qualify focus, isolation and
+  teardown. Keep PDF details in the adapter and service. No viewer grammar.
 - [ ] **D4 · Qualification.** Run [A10–A13](document-reference-application.md#d4--document-viewing-qualification).
   **A12 must pass before R2** on a named shipping configuration and each
   configuration claiming embedded support. Demonstrate a real PDF beside

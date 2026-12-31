@@ -91,8 +91,9 @@ operations, never file names, identity values or descriptor material.
 
 ## Operation contracts and policy
 
-T1.2 must check resolved signatures and exact allowed file paths.
-Use actor grants, independent [provider admission](../src/boundary/admission.rs)
+[T1.2 design review](t1-transfer-review.md) checks resolved signatures and
+exact allowed file paths before any runtime exists. For shipping integration,
+use actor grants, independent [provider admission](../src/boundary/admission.rs)
 and [installed plans](../src/providers/neutral/plans.rs). Never infer approval
 from an operation name or a compatible record alone.
 
@@ -329,8 +330,9 @@ a legal flow and a forbidden flow per endpoint pair. No proof claim follows.
 
 ### Version negotiation proposed for R1
 
-These are **provisional allocations**, not constants implemented on this
-branch. Recheck availability when integrating. Keep old default emission
+These are **provisional allocations**. The separate T1.2 checker exercises
+policy 4, plan and approval 3, and transfer profiles 1 in isolation.
+Recheck availability when integrating. Keep old default emission
 unchanged. A transfer app requires all applicable gates together.
 
 | Surface | Current → proposed when required |

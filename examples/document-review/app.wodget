@@ -1,0 +1,186 @@
+app "Field report review" {
+  layout workspace;
+  record Watch { enabled: bool; threshold: number; }
+  record Visibility { visible: bool; }
+  // The loopback fixture decorates these fixed slots. Their only typed
+  // events are intersections, never evidence that the PDF rendered.
+  capability observe_r1 view(Watch) -> Visibility;
+  capability observe_r2 view(Watch) -> Visibility;
+  capability observe_links view(Watch) -> Visibility;
+  record Review {
+    parent: text;
+    revision: text;
+    reviewer: text;
+    notes: text;
+  }
+  fn entry(reviews: list<Review>, parent: text, revision: text) -> Review =
+    fold(reviews, Review { parent: parent, revision: revision, reviewer: "", notes: "" },
+      (found, item) => if item.parent == parent && item.revision == revision then item else found);
+  actor main {
+    uses observe_r1, observe_r2, observe_links;
+    state saved: list<Review> = [];
+    state draft: Review = { parent: "marsh", revision: "R2", reviewer: "", notes: "" };
+    state pending: text = "";
+    state attempted: bool = false;
+    state preview: bool = false;
+    state fallback: bool = false;
+    state in_view: bool = false;
+    ref trigger: element_ref<focusable>;
+    derive original: Review = entry(saved, draft.parent, draft.revision);
+    derive dirty: bool = draft.notes != original.notes || draft.reviewer != original.reviewer;
+    derive valid: bool = trim(draft.reviewer) != "" && trim(draft.notes) != "";
+    derive watch: Watch = Watch { enabled: true, threshold: 0 };
+    derive silent: Watch = Watch { enabled: false, threshold: 0 };
+    action ignore(ev: Visibility) {}
+    action select_revision(next: text, discard: bool) {
+      if (dirty && !discard) {
+        set pending = next;
+      } else {
+        set draft = entry(saved, draft.parent, next);
+        set pending = "";
+        set attempted = false;
+        set preview = false;
+        set fallback = false;
+        set in_view = false;
+      }
+    }
+    action cancel_switch() { set pending = ""; }
+    action toggle_preview() {
+      if (preview || fallback) {
+        set preview = false;
+        set fallback = false;
+        set in_view = false;
+      } else {
+        set preview = draft.revision != "R0";
+        set fallback = draft.revision == "R0";
+      }
+    }
+    action use_links() {
+      set preview = false;
+      set fallback = true;
+      set in_view = false;
+    }
+    action observe(ev: Visibility) { set in_view = ev.visible; }
+    action save(expected: text) {
+      set attempted = true;
+      if (valid && expected == draft.revision && pending == "") {
+        set saved = append(filter(saved, row => row.parent != draft.parent || row.revision != expected), draft);
+        set attempted = false;
+      }
+    }
+    scoped style {
+      .review { min-height: 100vh; background: #edf2f0; color: #193536; font-family: system-ui, sans-serif; }
+      .page { max-width: 1440px; margin: 0 auto; padding: 24px; }
+      .head, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+      .observe_r0, .observe_r1, .observe_r2 { display: flex; gap: 16px; flex-wrap: wrap; }
+      .head { justify-content: space-between; margin-bottom: 20px; }
+      .eyebrow { color: #31665f; font-size: 12px; letter-spacing: 1px; font-weight: 700; }
+      h1, h2, p { margin: 0; }
+      h1 { font-size: 28px; }
+      h2 { font-size: 19px; }
+      p { font-size: 15px; line-height: 1.5; color: #415b5a; }
+      .panes { display: grid; grid-template-columns: minmax(0, 5fr) minmax(300px, 3fr); align-items: start; gap: 20px; }
+      .panel, .warning { background: #ffffff; border: 1px solid #c6d6d2; border-radius: 12px; padding: 20px; display: grid; gap: 16px; min-width: 0; }
+      .warning { background: #fff7dd; margin-bottom: 16px; }
+      .cover { background: #ecf5f0; padding: 24px; display: grid; gap: 12px; border-left: 5px solid #207666; }
+      .viewer { height: 66vh; min-height: 320px; background: #f0f3f3; }
+      button, input, textarea { background: #ffffff; color: #193536; font: inherit; border: 1px solid #6b8581; border-radius: 6px; padding: 9px 13px; }
+      button { cursor: pointer; min-height: 42px; }
+      button:hover { background: #e0efe9; }
+      button[aria-pressed="true"], .primary { background: #126054; border-color: #126054; color: #ffffff; }
+      .primary:hover { background: #17473f; }
+      label { display: grid; gap: 7px; font-weight: 600; }
+      input, textarea { width: 100%; box-sizing: border-box; font-weight: 400; min-width: 0; }
+      textarea { min-height: 180px; }
+      .error { color: #93261b; }
+      @media (max-width: 840px) {
+        .panes { grid-template-columns: minmax(0, 1fr); }
+        .page, .panel { padding: 12px; }
+        .viewer { height: 48vh; }
+      }
+    }
+    view {
+      <div class="review">
+        <div class="page" focus-fallback={trigger}>
+          <div class="head">
+            <div>
+              <p class="eyebrow">FIELD REPORT   /   SYNTHETIC SAMPLE</p>
+              <h1>Salt marsh survey</h1>
+            </div>
+            <div class="actions">
+              <span>Published revisions</span>
+              {#each ["R0", "R1", "R2"] as version key version}
+                {#if version == draft.revision}
+                  <button disabled={true} aria-pressed="true">{version}</button>
+                {:else}
+                  <button aria-pressed="false" on:click={select_revision(version, false)}>{version}</button>
+                {/if}
+              {/each}
+            </div>
+          </div>
+          <div role="alert">
+          {#if pending != ""}
+            <div class="warning">
+              <p>Discard unsaved changes to {draft.revision} and switch to {pending}?</p>
+              <div class="actions">
+                <button class="stay" on:click={cancel_switch()}>Keep editing</button>
+                <button class="discard" on:click={select_revision(pending, true)}>Discard and switch</button>
+              </div>
+            </div>
+          {/if}
+          </div>
+          <div class="panes">
+            <section class="panel">
+              <h2>Source document · {draft.revision}</h2>
+              <div class="actions">
+                <button class="toggle" ref={trigger} on:click={toggle_preview()}>{if preview || fallback then "Close preview" else "Preview PDF"}</button>
+                {#if preview}
+                  <button class="alternate" on:click={use_links()}>PDF blank? Show other options</button>
+                {/if}
+              </div>
+              {#if preview}
+                {#if draft.revision == "R2"}
+                  <host class="viewer" capability="observe_r2" value={watch} on:event={observe(event)} aria-label="Salt marsh survey, revision R2"></host>
+                {:else}
+                  <host class="viewer" capability="observe_r1" value={watch} on:event={observe(event)} aria-label="Salt marsh survey, revision R1"></host>
+                {/if}
+              {:else}
+                {#if !fallback}
+                  <div class="cover">
+                    <p class="eyebrow">WETLANDS   /   TRANSECT 04</p>
+                    <h2>Survey summary and field counts</h2>
+                    <p>Compare the summary on page 1 with the observations on page 2. Record any discrepancies in your review.</p>
+                  </div>
+                {/if}
+              {/if}
+              <div role="status">{#if fallback}<p>Preview unavailable. You can keep editing here.</p>{/if}</div>
+              <div class="actions">
+                {#if draft.revision == "R0"}
+                  <host class="observe_r0" capability="observe_links" value={silent} on:event={ignore(event)}></host>
+                {:else}
+                  {#if draft.revision == "R1"}
+                    <host class="observe_r1" capability="observe_links" value={silent} on:event={ignore(event)}></host>
+                  {:else}
+                    <host class="observe_r2" capability="observe_links" value={silent} on:event={ignore(event)}></host>
+                  {/if}
+                {/if}
+              </div>
+            </section>
+            <form class="panel" on:submit={save(draft.revision)}>
+              <h2>Review · {draft.revision}</h2>
+              <label>Reviewer<input class="reviewer" bind:value={draft.reviewer}></label>
+              <label>Review notes<textarea class="notes" bind:value={draft.notes}></textarea></label>
+              <div role="alert">{#if attempted && !valid}<p class="error">Enter a reviewer and review notes.</p>{/if}</div>
+              <div class="actions">
+                <button class="primary save" type="submit" disabled={pending != ""}>Save review</button>
+                <p class="status" role="status">{if dirty then "Unsaved changes" else if original.notes != "" then "Saved for " + draft.revision else "New review"}</p>
+              </div>
+              {#if preview && !in_view}<p>The preview pane is above the review on small screens.</p>{/if}
+              <p>Reviews stay in this page until you reload it.</p>
+            </form>
+          </div>
+        </div>
+      </div>
+    }
+  }
+}
