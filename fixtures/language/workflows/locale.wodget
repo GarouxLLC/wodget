@@ -1,0 +1,35 @@
+app "Locale conformance" {
+  layout workspace;
+  type Amount = decimal { precision:18; scale:4; };
+  fn won(value:Amount)->text = format_currency(value,CurrencyCode::literal("KRW"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")});
+  component Price {
+    prop amount:Amount;
+    view { <p class="clf">{format_currency(amount,CurrencyCode::literal("CLF"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p> }
+  }
+  actor main {
+    state amount:Amount="1.2345";
+    state code:text="ZZZ";
+    state zone:text="Asia/Tokyo";
+    action change() {
+      set amount=Amount::literal("2.7567");
+      set code="USD";
+      set zone="Europe/London";
+    }
+    view {
+      <div>
+        <h1>Invoice</h1>
+        <p class="kwd">{format_currency(amount,CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
+        <p class="krw">{won(amount)}</p>
+        <p class="eur">{format_currency(amount,CurrencyCode::literal("EUR"),CurrencyFormat{fraction:FractionRule::digits(0),rounding:Rounding::literal("half_up")})}</p>
+        <p class="usd">{format_currency(amount,CurrencyCode::literal("USD"),CurrencyFormat{fraction:FractionRule::digits(2),rounding:Rounding::literal("half_up")})}</p>
+        <p class="jpy">{format_currency(amount,CurrencyCode::literal("JPY"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
+        <Price amount={amount}></Price>
+        <p class="xxx">{format_currency(amount,CurrencyCode::literal("XXX"),CurrencyFormat{fraction:FractionRule::digits(1),rounding:Rounding::literal("half_up")})}</p>
+        <p class="constant">{format_currency(Amount::literal("1.2345"),CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
+        <p class="code">{has_value(CurrencyCode(code))}</p>
+        <p class="zone">{has_value(Zone(zone))}</p>
+        <button class="change" type="button" on:click={change()}>Change</button>
+      </div>
+    }
+  }
+}

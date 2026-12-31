@@ -1,0 +1,168 @@
+# C4 · Locale scope for the stable language
+
+**Recommendation for R1, 2026-12-31.** Keep the existing UIX-13.v1 English
+formatting API and logical CSS. Block the formatting freeze on the two
+conformance issues below. Support one explicitly selected presentation per
+build. Defer general translation catalogs, additional formatting locales and
+live language switching. This analysis proposes a release cut. The decision
+and the implementation gates in [C4](language-stability-plan.md#c-css-accessibility-and-author-tooling)
+are still open.
+
+## What the current implementation guarantees
+
+- [Policy and checker](../src/language/formatting.rs) use
+  `formatting.locale` and `formatting.zones` in `web-uix-1`. Omission defaults
+  to `en-US` and no named zones. UTC and valid explicit offsets have separate
+  rules. The legacy profile rejects this policy. The app's date, instant,
+  exact decimal and integer values remain independent of presentation.
+- [The call catalog](../src/language/calls.rs) covers eleven formatting
+  functions plus the fallback `format_number`. The latter permits an
+  existing user definition. [Plural](../src/values/formatting/mod.rs)
+  selects the first string for the integer 1 and the other string for every
+  other integer, including −1. Preserve that behavior for existing source.
+- [Pinned formatting data](../src/values/formatting/pinned.rs) includes
+  currency minor units, zone data and version information. The Web backend
+  emits a conditional formatting artifact. [WIR](../src/backends/wasm/ir_encode.rs)
+  selectively carries named-zone tables. The actor VM implements formatting
+  separately. A common source signature does not ensure common results.
+- [The L2 invoice](language-conformance.md) uses canonical text and a
+  literal USD label. Its successful save exercises parsing and exact values.
+  It cannot establish localized money formatting or the semantics of
+  translation placeholders.
+
+## Measured findings
+
+On Windows at `91c81a4`, a temporary Rust driver reused the
+[Chromium and SSR harness](../crates/wodget-ssr/tests/support/language_browser.rs)
+with synthetic local inputs and the existing release runtime pairs.
+The actor runtime SHA-256 prefix was `af8ebeb7a3ba`. Shared VM, immediate
+isolation and staged 6C were each observed at fresh mount, SSR first paint
+with bootstrap disabled, hydration and after an update. All three hydrated
+without fallback. Web/SES and static Web agreed on the two probes below.
+The probes recorded DOM text and metadata. They were exploratory, with no
+permanent regression tests added.
+
+The [formatting example](../examples/uix-formatting.wodget) plus a dynamic
+`format_number` call produced identical 12-value arrays across Web/SES and
+all three WASM modes, both initially and after changing the amount and zone.
+The existing `cargo test --locked --test uix_formatting` suite passed all
+11 tests. More selective inputs exposed the following discrepancies.
+
+### C4.1 · Currency display changes with the backend
+
+Use a decimal with precision 18 and scale 4, stored in actor state. Set
+rounding to `half_up`. Change the amount from `1.2345` to `2.7567` through
+an action. In each cell the arrow separates the initial display and update.
+
+| Currency and fraction rule | Web/SES and static Web | Shared, immediate and staged WASM |
+| --- | --- | --- |
+| KWD, currency default | KWD 1.235 → KWD 2.757 | KWD 1.23 → KWD 2.76 |
+| KRW, currency default | KRW 1 → KRW 3 | KRW 1.23 → KRW 2.76 |
+| EUR, explicit zero digits | EUR 1 → EUR 3 | EUR 1.23 → EUR 2.76 |
+| USD, explicit two digits | $1.23 → $2.76 | $1.23 → $2.76 |
+
+The [VM formatter](../crates/actor-wasm-runtime/src/vm.rs#L6970)
+reads `fraction.kind`, while
+[variant values](../crates/actor-wasm-runtime/src/value.rs#L497)
+carry `tag` and `value`. The fallback uses zero digits for JPY and two
+for everything else. This explains both the ignored explicit precision and
+the misleading success of the USD example. The discrepancy changes the
+displayed amount. This probe did not test persistence.
+
+**Repair.** Decode the actual variant, validate digits and reject malformed
+options. Use the [pinned defaults](../src/values/formatting/pinned.rs)
+everywhere. The checker already requires a statically known currency with
+a default whenever an explicit digit count is absent. Resolve that default
+in checked lowering where possible. Keep dynamic options and their
+dependencies intact. Never silently supply two digits. Compare constant
+folding, state, function parameters and component props against
+[golden values](../fixtures/formatting/goldens.json). Include JPY, KWD,
+KRW, CLF, a code without a default, explicit digits and invalid options.
+
+### C4.2 · Dynamic currency and zone constructors disagree
+
+Use [the example policy](../examples/uix-formatting-policy.json), which
+selects New York and London. Read both strings from actor state.
+
+| Expression | Web/SES and static Web | All three WASM modes |
+| --- | --- | --- |
+| `has_value(CurrencyCode(code))` with `ZZZ` | false | true |
+| `has_value(Zone(zone))` with `Asia/Tokyo` | false | true |
+| After changing to `USD` and `Europe/London` | true, true | true, true |
+
+An app can therefore take different branches before it even calls a
+formatter. The [checker](../src/language/formatting.rs#L177) and
+[Web implementation](../src/backends/web/formatting.rs) consult tables.
+The [VM parse path](../crates/actor-wasm-runtime/src/vm.rs#L2295)
+normalizes the underlying scalar, which for these names is bounded text.
+
+**Repair.** Preserve nominal type identity through lowering and add one Rust
+admission path for these types. Reuse the pinned currency set and admitted
+zone names, including when a program only parses values. Audit split, JSON
+decoding, typed inputs and other construction paths against the same rules.
+Include explicit offsets, UTC, unknown names and an empty zone list.
+Keep failed dynamic conversions as absent options. Measure the effect on
+programs with no formatting use. If a new WIR feature is necessary, version
+it and test compatibility before publishing bundles.
+
+**Release gate for both fixes.** Add permanent expected-value cases to the
+[conformance suite](../crates/wodget-ssr/tests/language_conformance.rs).
+Require the reference answer at first paint, after hydration and after
+updates, with separate assertions for adoption and fallback. Include both
+Web emitters. Run the flow cases for input, option and selector dependencies.
+SSR and the client can agree on the same incorrect result.
+
+## Document language and direction
+
+The [Web page](../src/backends/web/html.rs), [WASM page](../src/backends/wasm/dom_shell/assets/page/index.html)
+and [SSR page](../crates/wodget-ssr/src/shell/document.html) currently emit
+`lang="en"` with no root `dir`. The [static page check](../src/analysis/a11y.rs#L2934)
+checks for a nonempty locale string. It cannot establish the language of
+the rendered document. [SSR requests](../crates/wodget-ssr/src/stream.rs#L496)
+have no explicit presentation selector.
+
+The editor admitted `direction: rtl`, logical spacing and start alignment.
+A mixed Arabic/English invoice label retained its text and computed RTL
+direction through Web/SES, WASM and SSR hydration. Root language stayed
+English. Separate editor probes rejected `lang` and `dir` on a section,
+`<bdi>`, `formatting.locale = "ar-SA"` and a `formatting.locales` list.
+This measures CSS and text behavior only. Visual ordering, speech, mixed
+direction isolation and end-to-end Arabic formatting remain open.
+
+**C4.3 · Recommended small addition before freeze.** Give the application
+one explicit document language and direction, independent of its numeric
+formatting locale. Default to the existing English behavior. Agree the
+optional policy shape at R1. Generate identical root metadata in each
+standalone emitter and specify who sets it for embeds. Expose the resolved
+language and direction to the ledger. Test English and Arabic text, keyboard
+order, focus, clipping, accessible names, contextual isolation and hydration
+with a narrow viewport. Keep the formatting locale explicit in both cases.
+If this work is deferred, document the English envelope limit and leave
+RTL qualification open.
+
+## Architecture for a later multilingual release
+
+| Responsibility | Proposed owner |
+| --- | --- |
+| Select an admitted presentation before rendering | Host chooses one immutable build from a manifest. Include the selection in cache identity. No ambient browser locale or hydration-time renegotiation. |
+| Validate catalog completeness, signatures, placeholder names, selector types and limits | Compiler and editor share a catalog loader. Start with one bounded data format, literal keys and source locations. Reject missing translations and unexpected arguments. |
+| Express translation in application code | Generate ordinary typed functions and named records from the catalog where possible. Keep locale data and plural families in versioned resources. Use a qualified namespace if a new intrinsic proves necessary. |
+| Preserve value and control dependencies | Lower interpolation, selectors and formatting options into existing checked expressions before flow analysis. Check restrictive and permitted flows to text, accessible labels and capability arguments. Treat a future mutable locale as an explicit dependency. |
+| Keep server and client consistent | Bind document metadata, catalog and formatting digests to the selected bundle. Validate them before adoption or replay. Test a mismatched bundle and locale-aware recovery. |
+| Render safely in each output context | Keep messages as data. Plain text and ARIA attributes require text results. Mixed-direction view content may need separately isolated nodes. Never interpret catalog strings as HTML. |
+
+The [original proposal](css-i18n-a11y-spec.md#3-part-b--multi-locale-i18n-and-l10n)
+is a design input. Its example `t("key", { ... })` failed to parse in the
+editor, and an existing user-defined `fn t` compiled. Its two-argument
+currency example also differs from today's three-argument call. Avoid
+reserving that name or changing existing arities. A catalog lookup should
+remain pure and synchronous. The current [P3 package mechanism](standard-package-examples.md)
+uses provider bindings and has a narrower target matrix, so it cannot
+currently supply a universal view-level translation API.
+
+**Order of work.** Start C4.1 and C4.2 together. Decide C4.3 at R1. Keep
+human accessibility review in C3a and browser qualification in B3. Defer
+catalog syntax, locale-specific plural families, additional formatting
+tables, automatic direction linting and live switching until a concrete
+multilingual workflow exercises them. These results provide test evidence
+only. They establish neither WCAG conformance nor a formal guarantee.

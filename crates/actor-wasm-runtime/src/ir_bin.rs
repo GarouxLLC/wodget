@@ -20,6 +20,7 @@ pub const WIR_CONV_VERSION: u32 = 9;
 pub const WIR_CAP_TABLE_VERSION: u32 = 10;
 pub const WIR_LAYOUT_VERSION: u32 = 11;
 pub const WIR_STORE_SCHEMA_VERSION: u32 = 12;
+pub const WIR_FORMATTING_VERSION: u32 = 13;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 
@@ -1026,7 +1027,7 @@ impl<'a> Decoder<'a> {
         Ok(out)
     }
 
-    pub fn read_scalar(&mut self) -> Result<ScalarSpec, i32> {
+    pub fn read_scalar(&mut self, version: u32) -> Result<ScalarSpec, i32> {
         match self.read_u8()? {
             0 => Ok(ScalarSpec::Json),
             1 => {
@@ -1064,6 +1065,10 @@ impl<'a> Decoder<'a> {
             6 => Ok(ScalarSpec::Uuid),
             7 => Ok(ScalarSpec::Enum {
                 values: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
+            }),
+            8 if version >= WIR_FORMATTING_VERSION => Ok(ScalarSpec::CurrencyCode),
+            9 if version >= WIR_FORMATTING_VERSION => Ok(ScalarSpec::Zone {
+                names: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
             }),
             _ => Err(ERR_INVALID_TAG),
         }
@@ -1475,7 +1480,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_STORE_SCHEMA_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_FORMATTING_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
     let value_profile = if version == WIR_VERSION_V6
@@ -1499,7 +1504,9 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         d.string_table = Some(table);
     }
 
-    let scalars = d.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_scalar()?)))?;
+    let scalars = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok((d.read_str()?, d.read_scalar(version)?))
+    })?;
     let operations = d.read_vec(MAX_VEC_LEN, |d| {
         let name = d.read_str()?;
         let kind = d.read_u8()?;
@@ -3126,6 +3133,14 @@ pub mod encode {
         pub fn write_scalar(&mut self, s: &ScalarSpec) {
             match s {
                 ScalarSpec::Json => self.write_u8(0),
+                ScalarSpec::CurrencyCode => self.write_u8(8),
+                ScalarSpec::Zone { names } => {
+                    self.write_u8(9);
+                    self.write_u32(names.len() as u32);
+                    for name in names {
+                        self.write_str(name);
+                    }
+                }
                 ScalarSpec::Text {
                     max_utf8_bytes,
                     max_utf16_units,
@@ -3811,7 +3826,11 @@ pub mod encode {
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
-        let needs_v12 = !program.store_field_types.is_empty();
+        let needs_v13 = program
+            .scalars
+            .iter()
+            .any(|(_, spec)| matches!(spec, ScalarSpec::CurrencyCode | ScalarSpec::Zone { .. }));
+        let needs_v12 = needs_v13 || !program.store_field_types.is_empty();
         let needs_v11 = needs_v12
             || program
                 .actors
@@ -3829,7 +3848,11 @@ pub mod encode {
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
         if needs_v12 {
-            out.write_u32(WIR_STORE_SCHEMA_VERSION);
+            out.write_u32(if needs_v13 {
+                WIR_FORMATTING_VERSION
+            } else {
+                WIR_STORE_SCHEMA_VERSION
+            });
             out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
         } else if needs_v11 {
             out.write_u32(WIR_LAYOUT_VERSION);

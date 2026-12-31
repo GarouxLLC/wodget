@@ -666,6 +666,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/wodget-dom-vocab/src/currency.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/src/currency.rs"
+        )),
+    ),
+    (
         "crates/wodget-dom-vocab/src/external.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -872,6 +872,10 @@ fn write_json_str(out: &mut String, s: &str) {
 /// Scalar specifications mirroring `wodget::values::Scalar`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScalarSpec {
+    CurrencyCode,
+    Zone {
+        names: Vec<String>,
+    },
     Json,
     Text {
         max_utf8_bytes: u32,
@@ -900,6 +904,10 @@ impl ScalarSpec {
 
     pub(crate) fn normalize_for(&self, s: &str, profile: ValueProfile) -> Option<String> {
         match self {
+            Self::CurrencyCode => wodget_dom_vocab::currency::minor_units(s).map(|_| s.to_owned()),
+            Self::Zone { names } => (fixed_zone_offset(s).is_some()
+                || names.iter().any(|name| name == s))
+            .then(|| s.to_owned()),
             Self::Json => parse_raw_json_budget(s, true, JsonBudget::scalar_json(profile))
                 .ok()
                 .map(|_| s.to_owned()),

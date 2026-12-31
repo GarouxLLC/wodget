@@ -2292,6 +2292,9 @@ impl Vm {
             )?);
         }
 
+        if let Some(limit) = name.strip_prefix("$currency:") {
+            return format_currency(&vals, limit.parse::<u8>().map_err(|_| "invalid_input")?);
+        }
         if let Some(scalar_name) = name.strip_prefix("$parse:") {
             let Some(raw) = vals.first().and_then(Value::as_str) else {
                 return Ok(Value::Null);
@@ -6245,7 +6248,8 @@ fn collection_call(
                 }
                 // Splitting preserves the input's refined element type. A
                 // proper fragment of an admitted three-letter code is invalid.
-                if op == "split_currency" && part.len() != 3 {
+                if op == "split_currency" && wodget_dom_vocab::currency::minor_units(part).is_none()
+                {
                     return Err(REJECT);
                 }
                 if op == "split_zone"
@@ -6820,6 +6824,101 @@ fn format_decimal_str(
     Ok(out)
 }
 
+fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
+    const INVALID: &str = "invalid_input";
+    let [Value::Text(raw), Value::Text(code), opts] = vals else {
+        return Err(INVALID.into());
+    };
+    let default = wodget_dom_vocab::currency::minor_units(code).ok_or(INVALID)?;
+    let rounding = opts
+        .get_field("rounding")
+        .and_then(Value::as_str)
+        .and_then(RoundingMode::parse)
+        .ok_or(INVALID)?;
+    let fraction = opts.get_field("fraction").ok_or(INVALID)?;
+    let digits = match (
+        fraction.get_field("tag").and_then(Value::as_str),
+        fraction.get_field("value"),
+    ) {
+        (Some("currency_default"), Some(Value::Null)) => default.ok_or(INVALID)?,
+        (Some("digits"), Some(Value::Num(n)))
+            if n.fract() == 0.0 && (0.0..=f64::from(limit)).contains(n) =>
+        {
+            *n as u8
+        }
+        _ => return Err(INVALID.into()),
+    };
+    // Presentation can append digits beyond the source scalar's precision.
+    let scaled =
+        crate::value::dec_rescale(raw, rounding, u16::MAX, digits.into()).ok_or(INVALID)?;
+    let (sign, magnitude) = scaled
+        .strip_prefix('-')
+        .map_or(("", scaled.as_str()), |s| ("-", s));
+    let (whole, frac) = magnitude.split_at(magnitude.find('.').unwrap_or(magnitude.len()));
+    let prefix = if code == "USD" {
+        "$".to_owned()
+    } else {
+        format!("{code} ")
+    };
+    Ok(Value::Text(format!(
+        "{sign}{prefix}{}{frac}",
+        group_digits(whole, "grouped")
+    )))
+}
+
+#[test]
+fn currency_requires_well_formed_options_and_rounds_exact_digits() {
+    let display = |amount: &str, code: &str, fraction, rounding: &str| {
+        format_currency(
+            &[
+                Value::Text(amount.into()),
+                Value::Text(code.into()),
+                Value::record(vec![
+                    ("fraction".into(), fraction),
+                    ("rounding".into(), Value::Text(rounding.into())),
+                ]),
+            ],
+            4,
+        )
+    };
+    let default = Value::variant("currency_default", Value::Null);
+    let digits = |n| Value::variant("digits", Value::Num(n));
+    for bad in [
+        Value::Null,
+        Value::variant("unknown", Value::Null),
+        Value::variant("currency_default", Value::Num(2.0)),
+        Value::variant("digits", Value::Null),
+        digits(-1.0),
+        digits(1.5),
+        digits(f64::NAN),
+        digits(5.0),
+    ] {
+        assert!(display("1", "USD", bad, "down").is_err());
+    }
+    assert!(display("1", "XXX", default.clone(), "down").is_err());
+    assert!(display("1", "ZZZ", digits(2.0), "down").is_err());
+    assert!(display("1", "USD", default.clone(), "other").is_err());
+    assert!(display("1.001", "USD", default.clone(), "exact").is_err());
+    for (amount, rounding, expected) in [
+        ("-999.995", "half_even", "-$1,000.00"),
+        ("-0.005", "half_even", "$0.00"),
+        ("-0.005", "half_up", "-$0.01"),
+        ("1.999", "down", "$1.99"),
+        (
+            "99999999999999999999999999999999999999",
+            "exact",
+            "$99,999,999,999,999,999,999,999,999,999,999,999,999.00",
+        ),
+    ] {
+        assert_eq!(
+            display(amount, "USD", default.clone(), rounding)
+                .unwrap()
+                .as_str(),
+            Some(expected)
+        );
+    }
+}
+
 fn eval_format_builtin(
     name: &str,
     vals: &[Value],
@@ -6967,38 +7066,8 @@ fn eval_format_builtin(
             )?;
             Ok(Value::Text(s))
         }
-        "format_currency" => {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
-            let code = vals.get(1).and_then(Value::as_str).unwrap_or("USD");
-            let opts = vals.get(2).unwrap_or(&Value::Null);
-            let rounding = opts
-                .get_field("rounding")
-                .and_then(Value::as_str)
-                .unwrap_or("half_even");
-            let digits = opts
-                .get_field("fraction")
-                .and_then(|f| {
-                    if f.get_field("kind").and_then(Value::as_str) == Some("digits") {
-                        f.get_field("value")
-                            .and_then(Value::as_num)
-                            .map(|v| v as usize)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(if code == "JPY" { 0 } else { 2 });
-            let num = format_decimal_str(raw, digits, digits, rounding, "grouped", false)?;
-            let (sign, rest) = match num.strip_prefix('-') {
-                Some(r) => ("-", r),
-                None => ("", num.as_str()),
-            };
-            let prefix = if code == "USD" {
-                "$".to_owned()
-            } else {
-                format!("{code} ")
-            };
-            Ok(Value::Text(format!("{sign}{prefix}{rest}")))
-        }
+        // Legacy WIR did not carry a custom fraction bound.
+        "format_currency" => format_currency(vals, 20),
         "format_bytes" => {
             let n = vals
                 .first()

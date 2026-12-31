@@ -3904,7 +3904,7 @@ pub fn build_manifest(
         ActorIsolationMode::Shared
     };
     let wir_version = match actor_isolation {
-        ActorIsolationMode::PerActor => Some(super::ir_encode::WIR_STORE_SCHEMA_VERSION),
+        ActorIsolationMode::PerActor => Some(super::ir_encode::isolation_version(checked)),
         ActorIsolationMode::NotApplicable => None,
         ActorIsolationMode::Shared => super::ir_encode::encode_with_profile(checked, value_profile)
             .ok()
