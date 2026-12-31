@@ -201,10 +201,15 @@ functions pure and authority explicit.
   Check keyboard-only and assistive-technology workflows in the L2 apps,
   including speech during replay and fallback. Record observations and
   remaining gaps in the accessibility ledger.
-- [ ] **C4 · Resolve locale scope.** If localized formatting is selected,
-  test explicit locale selection, typed placeholders, interpolated value
-  flow and matching SSR/client output in LTR and RTL. Record any remaining
-  i18n work independently so CSS integration does not imply it shipped.
+- [x] **C4 · Resolve locale scope.** [Analysis and build contract](c4-locale-scope.md).
+  C4.1 and C4.2 align pinned currency formatting and nominal zone/currency
+  conversions. C4.3 selects one document language and direction per build.
+  The Chromium workflow checks English and Arabic across Web, WASM and SSR
+  with explicit en-US formatting. Keep human review in C3a and browser
+  qualification in B3.
+- [ ] **Later multilingual release.** Evaluate catalog syntax, typed
+  placeholders and interpolation flow, locale-specific plural and number
+  tables, and live switching against a concrete translation workflow.
 
 ## T. File and binary transfer
 

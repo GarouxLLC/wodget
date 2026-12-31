@@ -33,6 +33,7 @@ fn minimal_policy(actors: &[&str]) -> Policy {
     }
     Policy {
         formatting: None,
+        document: None,
         scalars: BTreeMap::new(),
         unions: BTreeMap::new(),
         schema_version: POLICY_SCHEMA_VERSION,

@@ -64,6 +64,7 @@ fn open(profile: usize, dir: &Path) -> (StaticServer, BrowserSession) {
             standard: "WCAG 2.2 AA".into(),
             app_title: "Site timing fixture".into(),
             locale: "en".into(),
+            document: Default::default(),
             require_wcag_aa: false,
             tier1_static: wodget::analysis::a11y::Tier1StaticReport {
                 passed: false,

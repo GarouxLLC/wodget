@@ -1,14 +1,56 @@
 # C4 · Locale scope for the stable language
 
-**Recommendation for R1, 2026-12-31.** Keep the existing UIX-13.v1 English
-formatting API and logical CSS. Block the formatting freeze on the two
-conformance issues below. Support one explicitly selected presentation per
-build. Defer general translation catalogs, additional formatting locales and
-live language switching. This analysis proposes a release cut. The decision
-and the implementation gates in [C4](language-stability-plan.md#c-css-accessibility-and-author-tooling)
-are still open.
+**C4 decision, 2026-12-31.** Keep the UIX-13.v1 English formatting API
+and logical CSS. Support one document language and base direction per build.
+Defer translation catalogs, additional formatting locales and live language
+switching. The [plan](language-stability-plan.md#c-css-accessibility-and-author-tooling)
+tracks browser and human review separately.
 
-## What the current implementation guarantees
+## Build contract
+
+The following members are optional siblings in the schema 3 policy.
+
+```json
+{
+  "document": { "language": "ar", "direction": "rtl" },
+  "formatting": { "locale": "en-US", "zones": ["Europe/London"] }
+}
+```
+
+Both document fields are required when the object is supplied. Use two or
+three ASCII letters for the language, optionally followed by a four-letter
+script and a two-letter or three-digit region, separated by hyphens. Examples
+include `ar`, `en-US`, `es-419` and `zh-Hant-TW`. The compiler checks the
+shape only. Authors choose the appropriate language and `ltr` or `rtl`.
+Formatting remains independently limited to `en-US`. Authors provide
+translated copy and, where needed, directional isolates around mixed runs.
+The fixture uses U+2066 and U+2069 around a Latin currency amount.
+
+Omitting `document` preserves `<html lang="en">` and the default LTR base
+direction. Web/SES, static Web and standalone WASM share the HTML attributes
+with SSR, which reads the validated manifest value before first paint.
+The ledger records the resolved `document` even when omitted. Embedding
+hosts set matching attributes on their own root using the policy or WASM
+manifest. Mount and hydration leave an enclosing host document alone.
+
+## Implementation and compatibility
+
+- The compiler and Rust actor share [one currency table](../crates/wodget-dom-vocab/src/currency.rs).
+  Actor formatting reads the actual fraction variant, applies the compiler's
+  digit limit and uses exact decimal rescaling. This preserves dynamic option
+  dependencies and the distinction between an unknown code and a known code
+  without a default.
+- WIR v13 carries nominal currency and zone scalar tags. The latter includes
+  only configured names. UTC and fixed offsets are intrinsic. A program that
+  only constructs zones omits transitions. JSON value validation and dynamic
+  constructors share scalar normalization. A failed dynamic parse returns
+  an absent option. Legacy user types retain their own schemas.
+- Rebuild the actor and WIR together. The new reader accepts earlier WIR
+  versions. Earlier readers reject v13. A pre-v13 text schema cannot recover
+  a lost nominal constraint. The [regressions](../crates/wodget-ssr/tests/support/locale.rs)
+  exercise both the wire boundary and the [workflow](../fixtures/language/workflows/locale.wodget).
+
+## Baseline at PR #42
 
 - [Policy and checker](../src/language/formatting.rs) use
   `formatting.locale` and `formatting.zones` in `web-uix-1`. Omission defaults
@@ -48,7 +90,7 @@ all three WASM modes, both initially and after changing the amount and zone.
 The existing `cargo test --locked --test uix_formatting` suite passed all
 11 tests. More selective inputs exposed the following discrepancies.
 
-### C4.1 · Currency display changes with the backend
+### C4.1 · Currency display changed with the backend
 
 Use a decimal with precision 18 and scale 4, stored in actor state. Set
 rounding to `half_up`. Change the amount from `1.2345` to `2.7567` through
@@ -79,7 +121,7 @@ folding, state, function parameters and component props against
 [golden values](../fixtures/formatting/goldens.json). Include JPY, KWD,
 KRW, CLF, a code without a default, explicit digits and invalid options.
 
-### C4.2 · Dynamic currency and zone constructors disagree
+### C4.2 · Dynamic currency and zone constructors disagreed
 
 Use [the example policy](../examples/uix-formatting-policy.json), which
 selects New York and London. Read both strings from actor state.
@@ -129,7 +171,7 @@ English. Separate editor probes rejected `lang` and `dir` on a section,
 This measures CSS and text behavior only. Visual ordering, speech, mixed
 direction isolation and end-to-end Arabic formatting remain open.
 
-**C4.3 · Recommended small addition before freeze.** Give the application
+**C4.3 · Original recommendation.** Give the application
 one explicit document language and direction, independent of its numeric
 formatting locale. Default to the existing English behavior. Agree the
 optional policy shape at R1. Generate identical root metadata in each
@@ -160,7 +202,7 @@ remain pure and synchronous. The current [P3 package mechanism](standard-package
 uses provider bindings and has a narrower target matrix, so it cannot
 currently supply a universal view-level translation API.
 
-**Order of work.** Start C4.1 and C4.2 together. Decide C4.3 at R1. Keep
+**Remaining work.** Keep
 human accessibility review in C3a and browser qualification in B3. Defer
 catalog syntax, locale-specific plural families, additional formatting
 tables, automatic direction linting and live switching until a concrete

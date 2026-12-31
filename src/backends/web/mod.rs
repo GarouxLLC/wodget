@@ -23,6 +23,7 @@ mod formatting;
 mod host;
 pub(crate) mod host_adapters;
 pub(crate) mod html;
+pub use html::document_attributes;
 pub(crate) mod interaction_services;
 mod javascript;
 mod lowering;

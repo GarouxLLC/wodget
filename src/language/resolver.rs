@@ -5737,6 +5737,7 @@ mod conversion_tests {
     fn main_policy() -> crate::check::Policy {
         crate::check::Policy {
             formatting: None,
+            document: None,
             scalars: BTreeMap::new(),
             unions: BTreeMap::new(),
             schema_version: crate::check::POLICY_SCHEMA_VERSION,

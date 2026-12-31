@@ -4680,6 +4680,7 @@ fn emit_index_html_with_origins(
         .unwrap_or_default();
     format!(
         include_str!("dom_shell/assets/page/index.html"),
+        document = html::document_attributes(checked.program.document.as_ref()),
         root_tag = if checked.program.layout_nodes.is_empty() {
             "main"
         } else {
@@ -5362,6 +5363,7 @@ mod tests {
         }
         Policy {
             formatting: None,
+            document: None,
             scalars: program.scalars.clone(),
             unions: BTreeMap::new(),
             schema_version: POLICY_SCHEMA_VERSION,

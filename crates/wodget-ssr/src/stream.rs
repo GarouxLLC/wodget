@@ -4343,6 +4343,7 @@ pub(crate) fn format_shell_chunk(
     write!(
         out,
         include_str!("shell/document.html"),
+        wodget::web::document_attributes(manifest.document.as_ref()),
         autostart_str,
         escape_attr(&format!("{asset_base}manifest.json")),
         escape_attr(app_base),

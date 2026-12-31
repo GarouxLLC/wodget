@@ -42,6 +42,7 @@ app "Styles" {
 fn base_policy() -> Policy {
     Policy {
         formatting: None,
+        document: None,
         scalars: BTreeMap::new(),
         unions: BTreeMap::new(),
         schema_version: check::POLICY_SCHEMA_VERSION,
@@ -402,6 +403,7 @@ fn checker_recovering_suppresses_cascading_noise_after_unresolved_identifier() {
     let program = parser::parse(source).unwrap();
     let policy = Policy {
         formatting: None,
+        document: None,
         scalars: BTreeMap::new(),
         unions: BTreeMap::new(),
         schema_version: check::POLICY_SCHEMA_VERSION,

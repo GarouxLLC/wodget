@@ -18,6 +18,7 @@ app "Locale conformance" {
     view {
       <div>
         <h1>Invoice</h1>
+        <p class="context">{"Total: \u2066" + format_currency(amount,CurrencyCode::literal("USD"),CurrencyFormat{fraction:FractionRule::digits(2),rounding:Rounding::literal("half_up")}) + "\u2069."}</p>
         <p class="kwd">{format_currency(amount,CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
         <p class="krw">{won(amount)}</p>
         <p class="eur">{format_currency(amount,CurrencyCode::literal("EUR"),CurrencyFormat{fraction:FractionRule::digits(0),rounding:Rounding::literal("half_up")})}</p>
@@ -29,6 +30,7 @@ app "Locale conformance" {
         <p class="code">{has_value(CurrencyCode(code))}</p>
         <p class="zone">{has_value(Zone(zone))}</p>
         <button class="change" type="button" on:click={change()}>Change</button>
+        <button class="again" type="button" on:click={change()}>Repeat</button>
       </div>
     }
   }

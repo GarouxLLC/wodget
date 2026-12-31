@@ -111,6 +111,7 @@ fn empty_policy(program: &Program) -> Policy {
         .collect();
     Policy {
         formatting: None,
+        document: None,
         scalars: program.scalars.clone(),
         unions,
         schema_version: POLICY_SCHEMA_VERSION,

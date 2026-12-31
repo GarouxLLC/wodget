@@ -2201,6 +2201,13 @@ cover both engines, the local actor grants and the supported targets.
 
 ## STATIC-CSS-AND-WCAG-TOOLING
 
+[C4 document metadata](c4-locale-scope.md) is fixed at build time.
+`document.language` and `document.direction` select the standalone HTML
+root independently of UIX numeric formatting. The checked program, ledger
+and WASM manifest carry the same selection. SSR applies it before bootstrap.
+Hosts own the enclosing language and direction of embedded output. Omitting
+the option preserves the English root and effective LTR direction.
+
 C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
 tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence
 only, carrying no whole-browser, whole-compiler, or formal accessibility proof
