@@ -65,6 +65,12 @@ tracks member fields separately from option presence, returned list shape and
 group membership. An implicitly present record keeps independent field
 paths within the optional payload. These are C1 rules with regression tests.
 
+The legacy CRM `ir.json` baseline records the concrete type of each arm of
+an optional conditional, including `null` on the absent arm. The whole
+conditional retains its option type. This preserves the point where a value
+becomes present for field-level flow analysis. The change to branch type
+metadata leaves the emitted CRM JavaScript unchanged.
+
 ### Deferred collection trials
 
 [Two test-only Rust trials](../tests/functional_language.rs) compare the
