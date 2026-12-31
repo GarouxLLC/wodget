@@ -308,7 +308,15 @@ pub(crate) fn expression(expr: &mut Expr, visit: &mut impl Visitor) {
             expression(initial, visit);
             expression(body, visit);
         }
-        ExprKind::Transform { items, body, .. } => {
+        ExprKind::Transform {
+            items,
+            body,
+            syntax_spans,
+            ..
+        } => {
+            for key in syntax_spans {
+                visit.span(key);
+            }
             expression(items, visit);
             expression(body, visit);
         }

@@ -18,6 +18,7 @@ struct TypeInterner {
     uses_math: bool,
     uses_trunc: bool,
     uses_conversions: bool,
+    uses_functional: bool,
     used_fns: std::collections::BTreeSet<String>,
     fn_lazy_params: BTreeMap<String, Vec<bool>>,
     active_lazy_params: std::collections::BTreeSet<String>,
@@ -312,6 +313,14 @@ thread_local! {
     static ACTOR_TYPES: RefCell<Option<TypeInterner>> = const { RefCell::new(None) };
 }
 
+fn mark_functional_runtime() {
+    ACTOR_TYPES.with(|cell| {
+        if let Some(interner) = cell.borrow_mut().as_mut() {
+            interner.uses_functional = true;
+            interner.uses_conversions = true;
+        }
+    });
+}
 fn mark_conversion_runtime() {
     ACTOR_TYPES.with(|cell| {
         if let Some(interner) = cell.borrow_mut().as_mut() {
@@ -490,6 +499,20 @@ fn expr(e: &Expr) -> String {
             binding,
             body,
         } => {
+            if matches!(
+                name.as_str(),
+                "map_option" | "and_then" | "flat_map" | "filter_map" | "group_by"
+            ) {
+                mark_functional_runtime();
+                return format!(
+                    "api.mapValues({},{},item=>((locals)=>{})({{...locals,[{}]:item}}),{})",
+                    js(name),
+                    expr(items),
+                    expr(body),
+                    js(binding),
+                    type_json(&e.ty)
+                );
+            }
             if ["take_while", "drop_while"].contains(&name.as_str()) {
                 let slice = if name == "take_while" {
                     "0,index"
@@ -663,6 +686,28 @@ fn expr(e: &Expr) -> String {
                     js(name),
                     args.iter().map(expr).collect::<Vec<_>>().join(","),
                     type_json(&e.ty)
+                );
+            }
+            let helper = match name.as_str() {
+                "checked_sub" | "checked_scale" => Some("exactOperation"),
+                "starts_with" | "ends_with" | "trim_start" | "trim_end" | "replace" => {
+                    Some("textOperation")
+                }
+                "add_days" | "add_months" | "diff_days" | "days_in_month" | "start_of_month"
+                | "end_of_month" | "add_seconds" | "diff_seconds" => Some("calendarOperation"),
+                _ => None,
+            };
+            if let Some(helper) = helper {
+                mark_functional_runtime();
+                let ty = if helper == "calendarOperation" {
+                    String::new()
+                } else {
+                    format!("{},", type_json(&args[0].ty))
+                };
+                return format!(
+                    "api.{helper}({},{ty}{})",
+                    js(name),
+                    args.iter().map(expr).collect::<Vec<_>>().join(",")
                 );
             }
             if name == "pi" {
@@ -1318,8 +1363,8 @@ fn actor_code(
     functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
-) -> (String, bool) {
-    let (template, uses_conversions) = actor_code_template(
+) -> (String, bool, bool) {
+    let (template, uses_conversions, uses_functional) = actor_code_template(
         a,
         lowered,
         surfaces,
@@ -1328,7 +1373,11 @@ fn actor_code(
         folds,
         complete_values,
     );
-    (crate::limits::javascript(&template), uses_conversions)
+    (
+        crate::limits::javascript(&template),
+        uses_conversions,
+        uses_functional,
+    )
 }
 fn actor_code_template(
     a: &Actor,
@@ -1338,7 +1387,7 @@ fn actor_code_template(
     functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
-) -> (String, bool) {
+) -> (String, bool, bool) {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1565,10 +1614,12 @@ fn actor_code_template(
         "{expr_helpers}{fns_decl}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
     );
     let uses_conversions = interner.uses_conversions;
+    let uses_functional = interner.uses_functional;
     let (types_decl, body) = interner.finish(body);
     (
         format!("(()=>{{{helpers}{types_decl}{body}}})()"),
         uses_conversions,
+        uses_functional,
     )
 }
 pub(super) fn emit_mode_at(
@@ -1622,6 +1673,7 @@ fn emit_environment_scoped(
         .as_ref()
         .is_some_and(|n| json!(n.value_profile) == json!("complete"));
     let mut has_conversions = false;
+    let mut has_functional = false;
     let mut actors: Vec<_> = checked.ir
         .actors
         .iter()
@@ -1648,7 +1700,7 @@ fn emit_environment_scoped(
             } else {
                 lowered.diagnostic_bindings("", &mut view_bindings);
             }
-            let (code, actor_uses_conversions) = actor_code(
+            let (code, actor_uses_conversions, actor_uses_functional) = actor_code(
                 a,
                 &lowered,
                 surface_lowering.as_ref().map(|(s, _)| s.as_slice()),
@@ -1658,6 +1710,7 @@ fn emit_environment_scoped(
                 complete_values,
             );
             has_conversions |= actor_uses_conversions;
+            has_functional |= actor_uses_functional;
             let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":code,"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
             config["viewBindings"] = json!(view_bindings);
             if a.headless {
@@ -1907,6 +1960,14 @@ fn emit_environment_scoped(
     };
     let runtime = if has_conversions {
         conversion_runtime(runtime)
+    } else {
+        runtime
+    };
+    let runtime = if has_functional {
+        runtime.replacen("const apiFor=a=>harden({",concat!(
+            include_str!("../../values/functional.js"),
+            "\nconst apiFor=a=>harden({mapValues,exactOperation,textOperation,calendarOperation,"
+        ),1)
     } else {
         runtime
     };

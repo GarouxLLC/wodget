@@ -12,10 +12,10 @@ record Company{id:Id;name:SmallText;domain_name:option<SmallText>;employees:opti
  querydef Pages(input:Query)->Page{requires fetch:query(Query)->Page;request fetch(input);}
  querydef Labels(input:Key)->Company{requires fetch:query(Key)->Company;request fetch(input);}
  fn empty_page()->Page=Page{items:[],next_cursor:null,has_more:false};
- fn placed(card:Card,to:Stage)->Card=Card{id:card.id,name:card.name,stage:to,company_id:card.company_id,amount:card.amount,close_date:card.close_date,point_of_contact_id:card.point_of_contact_id,owner_id:card.owner_id,created_by:card.created_by,created_at:card.created_at};
+ fn placed(card: Card, to: Stage) -> Card = card with { stage: to };
  fn status(log:list<Pending>,id:Id)->text=value_or(find(map(log,item=>ReceiptStatus{id:item.card.id,status:item.status}),item=>text(item.id)==text(id)),ReceiptStatus{id:id,status:""}).status;
  record ReceiptStatus{id:Id;status:text;}
- fn mark(log:list<Pending>,id:Id,value:text)->list<Pending>=map(log,item=>if text(item.card.id)==text(id) then Pending{card:item.card,to:item.to,status:value} else item);
+ fn mark(log:list<Pending>,id:Id,value:text)->list<Pending>=map(log,item=>if text(item.card.id)==text(id) then item with { status: value } else item);
  fn sorted(rows:list<Card>)->list<Card>=sort_by(sort_by(rows,row=>text(row.id)),row=>row.name);
  component Status{prop pending:bool;prop error:option<text>;prop complete:bool;view{<p class="muted" role="status">{if pending then "Loading…" else if has_value(error) then "Read failed; refresh to retry." else if complete then "All matching cards loaded" else "Partial · more cards available"}</p>}}
  style {

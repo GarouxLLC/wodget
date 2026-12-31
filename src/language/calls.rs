@@ -3,6 +3,12 @@
 use Binding::*;
 use Callback::*;
 
+/// Only functions and scalar constructors occupy the free-call namespace.
+pub(crate) fn callback_conflict(name: &str, function: bool, scalar: bool) -> Option<String> {
+    (function || scalar)
+        .then(|| format!("{name} resolves to a declaration and cannot take an inline callback"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Callback {
@@ -91,6 +97,11 @@ calls! {
     Reserved distinct_by 2 Single "(items, item => key) -> list<T>";
     Reserved fold 3 Fold "(items, initial, (accumulator, item) => value) -> A";
     Fallback map_indexed 2 Pair "(items, (item, index) => value) -> list<U>";
+    Fallback map_option 2 Single "(option, value => result) -> option<U>";
+    Fallback and_then 2 Single "(option, value => option<U>) -> option<U>";
+    Fallback filter_map 2 Single "(items, item => option<U>) -> list<U>";
+    Fallback flat_map 2 Single "(items, item => list<U>) -> list<U>";
+    Fallback group_by 2 Single "::<Group>(items, item => key) -> list<Group> in first-key order";
     Fallback zip_with 3 Pair "(left, right, (a, b) => value) -> list<U> (equal lengths)";
     Reserved length 1 Ordinary "(text_or_list) -> number";
     Reserved append 2 Ordinary "(items, item) -> list<T>";
@@ -105,6 +116,21 @@ calls! {
     Reserved changes 2 Ordinary "(before, edited) -> patch<T>";
     Reserved patch_empty 1 Ordinary "(patch) -> bool";
     Reserved checked_add 2 Ordinary "(left, right) -> option<T>";
+    Fallback checked_sub 2 Ordinary "(left, right) -> option<T> for like integers or decimals";
+    Fallback checked_scale 2 Ordinary "(amount, integral_quantity) -> option<T>";
+    Fallback add_days 2 Ordinary "(date, days) -> option<Date>";
+    Fallback add_months 2 Ordinary "(date, months) -> option<Date> clamped at month end";
+    Fallback diff_days 2 Ordinary "(date, earlier) -> number";
+    Fallback days_in_month 2 Ordinary "(year, month) -> option<number>";
+    Fallback start_of_month 1 Ordinary "(date) -> Date";
+    Fallback end_of_month 1 Ordinary "(date) -> Date";
+    Fallback add_seconds 2 Ordinary "(instant, whole_seconds) -> option<Instant>";
+    Fallback diff_seconds 2 Ordinary "(instant, earlier) -> number including fractional seconds";
+    Fallback starts_with 2 Ordinary "(text, prefix) -> bool";
+    Fallback ends_with 2 Ordinary "(text, suffix) -> bool";
+    Fallback trim_start 1 Ordinary "(text) -> T";
+    Fallback trim_end 1 Ordinary "(text) -> T";
+    Fallback replace 3 Ordinary "(text, nonempty_literal, replacement) -> T";
     Reserved compare 2 Ordinary "(left, right) -> number";
     Reserved trim 1 Ordinary "(text) -> T";
     Reserved lower_ascii 1 Ordinary "(text) -> T";

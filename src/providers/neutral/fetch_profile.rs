@@ -787,6 +787,7 @@ mod tests {
                 "src/language/check.rs",
                 "src/language/authority.rs",
                 "src/language/stdlib.rs",
+                "src/values/functional.js",
                 "src/source_files.rs",
                 "src/server.rs",
                 "src/main.rs",

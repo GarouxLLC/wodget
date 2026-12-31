@@ -32,6 +32,7 @@ use std::{
     sync::Arc,
 };
 
+mod pure;
 enum FrameBinding<'a> {
     Eager(Value),
     Lazy {
@@ -1793,6 +1794,27 @@ impl Vm {
                     budget,
                     depth + 1,
                 )?;
+                if let Some(spec) = name.strip_prefix("$collect:") {
+                    return pure::collect(spec, &self.program, &list_val, |item| {
+                        let single = [(binding.clone(), FrameBinding::Eager(item.clone()))];
+                        let child = LocalEnv {
+                            parent: Some(env),
+                            base: &[],
+                            bindings: &single,
+                        };
+                        self.eval_expr_in_env(
+                            actor_idx,
+                            body,
+                            &child,
+                            interaction,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            depth + 1,
+                        )
+                    });
+                }
                 let list = list_val
                     .as_list()
                     .ok_or_else(|| "transform expects list".to_owned())?;
@@ -2300,6 +2322,49 @@ impl Vm {
             return Ok(Value::Text(joined));
         }
 
+        if let Some(rest) = name.strip_prefix("$exact:") {
+            let (op, alias) = rest.split_once(':').ok_or("VALUE_REJECTED")?;
+            let scalar = self.lookup_scalar(alias).ok_or("VALUE_REJECTED")?;
+            return Ok(pure::exact(op, scalar, &vals).map_or(Value::Null, Value::Text));
+        }
+        if let Some(rest) = name.strip_prefix("$text:") {
+            let mut parts = rest.splitn(3, ':');
+            let op = parts.next().ok_or("VALUE_REJECTED")?;
+            let limit = parts
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .ok_or("VALUE_REJECTED")?;
+            let alias = parts.next().ok_or("VALUE_REJECTED")?;
+            let spec = if alias.is_empty() {
+                None
+            } else {
+                Some(self.lookup_scalar(alias).ok_or("VALUE_REJECTED")?)
+            };
+            return pure::text(op, &vals, limit as usize, spec, self.program.value_profile);
+        }
+        if matches!(
+            name,
+            "add_days"
+                | "add_months"
+                | "diff_days"
+                | "days_in_month"
+                | "start_of_month"
+                | "end_of_month"
+                | "add_seconds"
+                | "diff_seconds"
+        ) {
+            return Ok(pure::calendar(name, &vals).unwrap_or(Value::Null));
+        }
+        if matches!(name, "starts_with" | "ends_with") {
+            let [Value::Text(a), Value::Text(b)] = vals.as_slice() else {
+                return Err("VALUE_REJECTED".into());
+            };
+            return Ok(Value::Bool(if name == "starts_with" {
+                a.starts_with(b)
+            } else {
+                a.ends_with(b)
+            }));
+        }
         if name.starts_with('$')
             && let Some(res) = self.eval_conversion_builtin(name, &vals)
         {
@@ -5983,6 +6048,8 @@ struct ResultBudget {
     nodes: usize,
     bytes: usize,
     depth: usize,
+    text_bytes: usize,
+    list_items: usize,
 }
 
 impl ResultBudget {
@@ -6008,9 +6075,15 @@ impl ResultBudget {
             (Value::Null, _) => (),
             (_, TypeSpec::Option(inner)) => self.visit(value, inner, table, depth + 1)?,
             (Value::Text(text), _) => {
+                if matches!(ty, TypeSpec::Text) && text.len() > self.text_bytes {
+                    return Err(REJECT);
+                }
                 self.bytes = self.bytes.checked_sub(text.len()).ok_or(REJECT)?;
             }
             (Value::List(items), _) => {
+                if items.len() > self.list_items {
+                    return Err(REJECT);
+                }
                 let inner = match ty {
                     TypeSpec::List(inner) => inner.as_ref(),
                     _ => &TypeSpec::Any,
@@ -6052,11 +6125,22 @@ impl ResultBudget {
 }
 
 fn checked_collection_call(name: &str, args: &[Value], program: &Program) -> Result<Value, String> {
-    const REJECT: &str = "VALUE_REJECTED";
     let profile = program.value_profile;
     let Some(rest) = name.strip_prefix("$result:") else {
         return collection_call(name, args, profile, &program.zone_tables);
     };
+    let (mut budget, ty, op) = result_budget(rest, program)?;
+    let result = collection_call(op, args, profile, &program.zone_tables)?;
+    budget.visit(&result, ty, &program.type_table, 0)?;
+    Ok(result)
+}
+
+fn result_budget<'a, 'p>(
+    rest: &'a str,
+    program: &'p Program,
+) -> Result<(ResultBudget, &'p TypeSpec, &'a str), String> {
+    const REJECT: &str = "VALUE_REJECTED";
+    let profile = program.value_profile;
     let mut fields = rest.splitn(6, ':');
     let mut number = || {
         fields
@@ -6071,18 +6155,20 @@ fn checked_collection_call(name: &str, args: &[Value], program: &Program) -> Res
     let complete_depth = number()?;
     let ty = program.type_table.get(number()?).ok_or(REJECT)?;
     let op = fields.next().ok_or(REJECT)?;
-    let result = collection_call(op, args, profile, &program.zone_tables)?;
-    let mut budget = ResultBudget {
+    let budget = ResultBudget {
         nodes: profile.limit(nodes),
         bytes: profile.limit(bytes),
+        // Legacy $result calls carry only aggregate limits. $collect
+        // additionally supplies the per-value limits for callback results.
+        text_bytes: usize::MAX,
+        list_items: usize::MAX,
         depth: if profile == ValueProfile::Complete {
             complete_depth
         } else {
             depth
         },
     };
-    budget.visit(&result, ty, &program.type_table, 0)?;
-    Ok(result)
+    Ok((budget, ty, op))
 }
 
 // Unqualified WIR calls use the public program defaults. Overrides belong to

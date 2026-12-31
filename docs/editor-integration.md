@@ -11,7 +11,9 @@ the shared editor engine provides syntax-only formatting, `markdown.` completion
 and query hover with the required policy name. A workspace without compiler
 manifest inputs reports `STD_MANIFEST` on the prelude. Editor and MCP hints
 cannot admit packages. Use the embed compiler with the explicit manifest
-for checked builds. F2 trial syntax is confined to tests.
+for checked builds. The formatter and symbol index support
+[local bindings and record copies](functional-language.md#local-expressions).
+The shared call catalog describes the option, collection and pure scalar helpers.
 
 Build or install the `wodget` binary so it is available on your `PATH`:
 

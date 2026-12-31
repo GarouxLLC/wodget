@@ -80,6 +80,7 @@ fn type_scope(parameters: &[TypeParameter], env: &Bindings) -> Result<Bindings, 
         inner.insert(
             parameter.name.clone(),
             super::Symbol {
+                scalar: false,
                 identity: parameter.name.clone(),
                 kind: Kind::Type,
                 origins: Vec::new(),
@@ -116,6 +117,15 @@ fn expression(e: &mut Expr, env: &Bindings) -> Result<(), Diagnostic> {
     }
     expression_kind(&mut e.kind, env).map_err(|error| error.with_fallback_span(span))
 }
+fn callback(name: &str, env: &Bindings) -> Result<(), Diagnostic> {
+    if let Some(s) = env.get(name)
+        && let Some(message) =
+            crate::language::calls::callback_conflict(name, s.kind == Kind::Function, s.scalar)
+    {
+        return Err(error("TYPE", message));
+    }
+    Ok(())
+}
 fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic> {
     use ExprKind::*;
     match kind {
@@ -134,7 +144,9 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             }
         }
         Record(n, fields) | Patch(n, fields) => {
-            name(n, Kind::Type, env)?;
+            if n != "$with" {
+                name(n, Kind::Type, env)?;
+            }
             for (_, v) in fields {
                 expression(v, env)?;
             }
@@ -172,21 +184,17 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             body,
             ..
         } => {
-            if env.contains_key(name.as_str()) {
-                return Err(error(
-                    "TYPE",
-                    format!(
-                        "{name} resolves to a declaration in this module and cannot take an inline callback"
-                    ),
-                ));
-            }
+            callback(name, env)?;
             expression(items, env)?;
             if let Some(other) = other {
                 expression(other, env)?;
             }
             expression(body, env)?;
         }
-        Transform { items, body, .. } => {
+        Transform {
+            name, items, body, ..
+        } => {
+            callback(name, env)?;
             expression(items, env)?;
             expression(body, env)?;
         }

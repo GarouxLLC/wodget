@@ -391,6 +391,10 @@ struct Pass1Meta {
 /// Resolved semantic type used for accurate field/member resolution in Pass 2.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedType {
+    Text,
+    Number,
+    Bool,
+    Scalar(SymbolId),
     Store(SymbolId),
     Record(SymbolId),
     Union(SymbolId),
@@ -2821,6 +2825,9 @@ fn resolve_ast_type_in_file(
     ty: &Type,
 ) -> Option<ResolvedType> {
     match ty {
+        Type::Text => Some(ResolvedType::Text),
+        Type::Number => Some(ResolvedType::Number),
+        Type::Bool => Some(ResolvedType::Bool),
         Type::Record(name) => {
             let id = index
                 .module_bindings
@@ -2829,6 +2836,7 @@ fn resolve_ast_type_in_file(
                 .and_then(|mb| mb.target.clone())?;
             let kind = meta.decl_names.get(&id).map(|(_, k)| k.as_str());
             match kind {
+                Some("scalar") => Some(ResolvedType::Scalar(id)),
                 Some("union") => Some(ResolvedType::Union(id)),
                 Some("record") => Some(ResolvedType::Record(id)),
                 _ => Some(ResolvedType::Primitive),
@@ -4079,6 +4087,40 @@ fn resolve_member_on_type(
     }
 }
 
+// Follow the same visibility and exact key/member criteria as the resolver.
+// Alias spellings may designate the same record. Incomplete or ambiguous
+// expressions must not create speculative rename targets.
+fn inferred_group(
+    ctx: &ScopeCtx<'_>,
+    index: &WorkspaceIndex,
+    items: &ResolvedType,
+    key: &ResolvedType,
+) -> Option<ResolvedType> {
+    let bindings = index.module_bindings.get(&ctx.file.path)?;
+    let mut result = None;
+    for id in bindings
+        .values()
+        .filter_map(|binding| binding.target.as_ref())
+    {
+        let Some(fields) = ctx.meta.record_fields.get(id) else {
+            continue;
+        };
+        if fields.len() != 2 {
+            continue;
+        }
+        let field_type =
+            |name: &str| resolve_ast_type_in_file(index, ctx.meta, &id.file, &fields.get(name)?.2);
+        if field_type("items").as_ref() != Some(items) || field_type("key").as_ref() != Some(key) {
+            continue;
+        }
+        if result.is_some_and(|previous| previous != id) {
+            return None;
+        }
+        result = Some(id);
+    }
+    result.map(|id| ResolvedType::Record(id.clone()))
+}
+
 fn walk_expr_refs(
     ctx: &mut ScopeCtx<'_>,
     expr: &Expr,
@@ -4239,6 +4281,19 @@ fn walk_expr_refs(
             }
             // Builtin return-type propagation for common combinators.
             match callee.as_str() {
+                "checked_add" | "checked_scale" | "checked_sub" | "add_days" | "add_months"
+                | "add_seconds" => arg_tys
+                    .first()
+                    .cloned()
+                    .flatten()
+                    .map(|t| ResolvedType::Option(Box::new(t))),
+                "trim_start" | "trim_end" | "replace" | "start_of_month" | "end_of_month" => {
+                    arg_tys.first().cloned().flatten()
+                }
+                "days_in_month" => Some(ResolvedType::Option(Box::new(ResolvedType::Primitive))),
+                "diff_seconds" | "diff_days" | "starts_with" | "ends_with" => {
+                    Some(ResolvedType::Primitive)
+                }
                 "value_or" => arg_tys.get(1).cloned().flatten().or_else(|| {
                     match arg_tys.first().cloned().flatten() {
                         Some(ResolvedType::Option(inner)) => Some(*inner),
@@ -4259,14 +4314,27 @@ fn walk_expr_refs(
                 _ => None,
             }
         }
-        ExprKind::Binary(_, l, r) => {
-            walk_expr_refs(ctx, l, index);
+        ExprKind::Binary(op, l, r) => {
+            let lhs = walk_expr_refs(ctx, l, index);
             walk_expr_refs(ctx, r, index);
-            Some(ResolvedType::Primitive)
+            use crate::ast::BinaryOp;
+            match op {
+                BinaryOp::Add => lhs,
+                BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
+                    Some(ResolvedType::Number)
+                }
+                _ => Some(ResolvedType::Bool),
+            }
         }
         ExprKind::Unary(_, inner) | ExprKind::Length(inner) => {
             walk_expr_refs(ctx, inner, index);
-            Some(ResolvedType::Primitive)
+            Some(
+                if matches!(expr.kind, ExprKind::Unary(crate::ast::UnaryOp::Not, _)) {
+                    ResolvedType::Bool
+                } else {
+                    ResolvedType::Number
+                },
+            )
         }
         ExprKind::If(c, y, n) => {
             walk_expr_refs(ctx, c, index);
@@ -4460,23 +4528,64 @@ fn walk_expr_refs(
         }
         ExprKind::Transform {
             name,
+            syntax_spans,
             items,
             binding,
             body,
         } => {
             let items_ty = walk_expr_refs(ctx, items, index);
+            if name == "$with" {
+                // Feed the inferred base to normal record-field indexing. The
+                // internal name is never exposed as a declaration or reference.
+                if let Some(ResolvedType::Record(id)) = &items_ty
+                    && let ExprKind::Record(_, fields) = &body.kind
+                {
+                    for (i, (field, value)) in fields.iter().enumerate() {
+                        if let Some(at) = syntax_spans.get(i)
+                            && let Some((target, owner, _)) =
+                                ctx.meta.record_fields.get(id).and_then(|f| f.get(field))
+                        {
+                            index.references.push(SymbolReference {
+                                symbol: field.clone(),
+                                kind: ReferenceKind::Write,
+                                file: ctx.file.path.clone(),
+                                span: IdeSpan::from_ast_span(*at, Some(&ctx.file.source)),
+                                owner: Some(owner.clone()),
+                                target: Some(target.clone()),
+                                via_alias: None,
+                            });
+                        }
+                        walk_expr_refs(ctx, value, index);
+                    }
+                } else {
+                    walk_expr_refs(ctx, body, index);
+                }
+                return items_ty;
+            }
             let elem_ty = match &items_ty {
+                _ if name == "$let" => items_ty.clone(),
+                Some(ResolvedType::Option(inner))
+                    if matches!(name.as_str(), "map_option" | "and_then") =>
+                {
+                    Some((**inner).clone())
+                }
                 Some(ResolvedType::List(inner)) => Some((**inner).clone()),
                 _ => None,
             };
-            let bspan = find_lambda_single_binding_span(
-                &ctx.file.source,
-                &ctx.file.tokens,
-                expr.span,
-                items.span.range.map(|r| r.end),
-                body.span.range.map(|r| r.start),
-                binding,
-            );
+            let bspan = if name == "$let" {
+                syntax_spans
+                    .first()
+                    .map(|at| IdeSpan::from_ast_span(*at, Some(&ctx.file.source)))
+            } else {
+                find_lambda_single_binding_span(
+                    &ctx.file.source,
+                    &ctx.file.tokens,
+                    expr.span,
+                    items.span.range.map(|r| r.end),
+                    body.span.range.map(|r| r.start),
+                    binding,
+                )
+            };
             let erange = expr.span.range.map_or((0, 0), |r| (r.start, r.end));
             ctx.push_frame();
             if let Some(s) = bspan {
@@ -4497,6 +4606,34 @@ fn walk_expr_refs(
             let body_ty = walk_expr_refs(ctx, body, index);
             ctx.pop_frame();
             match name.as_str() {
+                "$let" | "and_then" | "flat_map" => body_ty,
+                "map_option" => body_ty.map(|t| ResolvedType::Option(Box::new(t))),
+                "filter_map" => match body_ty {
+                    Some(ResolvedType::Option(t)) => Some(ResolvedType::List(t)),
+                    _ => None,
+                },
+                "group_by" => {
+                    let group = if let Some(ty) = expr.type_arguments.first() {
+                        let toks =
+                            tokens_for_ast_span(&ctx.file.source, &ctx.file.tokens, expr.span);
+                        if let Some(start) =
+                            toks.iter().position(|t| t.kind == TokKind::Symbol('<'))
+                        {
+                            record_type_refs_tokens(
+                                ctx,
+                                ty,
+                                &toks[start + 1..],
+                                &mut 0,
+                                ctx.owner_name.as_deref(),
+                                index,
+                            );
+                        }
+                        ctx.resolve_ast_type(index, ty)
+                    } else {
+                        inferred_group(ctx, index, items_ty.as_ref()?, body_ty.as_ref()?)
+                    };
+                    group.map(|t| ResolvedType::List(Box::new(t)))
+                }
                 "map" => body_ty.map(|t| ResolvedType::List(Box::new(t))),
                 "find" => elem_ty.map(|t| ResolvedType::Option(Box::new(t))),
                 "filter" | "take_while" | "drop_while" | "sort_by" | "sort_desc_by"
@@ -4617,7 +4754,7 @@ fn walk_expr_refs(
             }
             None
         }
-        ExprKind::Literal(_) => Some(ResolvedType::Primitive),
+        ExprKind::Literal(value) => ctx.resolve_ast_type(index, &value.ty()),
     }
 }
 

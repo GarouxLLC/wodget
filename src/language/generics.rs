@@ -652,6 +652,16 @@ impl Visitor for Mapper<'_, '_> {
         }
         self.engine.site = e.span;
         let named = match &mut e.kind {
+            ExprKind::Transform { name, .. } if name == "group_by" => {
+                for ty in &mut e.type_arguments {
+                    if let Err(err) = self.map_type(ty, 0) {
+                        self.result = Err(err);
+                        break;
+                    }
+                }
+                return;
+            }
+            ExprKind::Record(n, _) if n == "$with" => return,
             ExprKind::Call(n, _) => Some((Kind::Function, n)),
             ExprKind::Record(n, _)
             | ExprKind::Patch(n, _)

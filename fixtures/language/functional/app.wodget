@@ -1,0 +1,39 @@
+app "Invoice terms" {
+  layout workspace;
+  type Amount = decimal { precision: 9; scale: 2; };
+  type Day = date;
+  type Moment = instant;
+  record Draft { reference: text; price: text; }
+  fn total(price: Amount, quantity: number, discount: Amount) -> option<Amount> =
+    and_then(checked_scale(price, quantity), gross => checked_sub(gross, discount));
+  actor main {
+    form draft: Draft = { reference: "  INV 123/US ", price: "19.50" };
+    state quantity: number = 3;
+    state discount: Amount = "0.75";
+    state selected: Day = "2024-01-31";
+    state created: Moment = "2024-01-31T01:30:00.123456789Z";
+    derive reference: text =
+      let raw = trim_end(trim_start(draft.draft.reference)) in
+      replace(raw, " ", "-");
+    derive valid: bool = starts_with(reference, "INV-") && ends_with(reference, "/US");
+    derive net: option<Amount> = and_then(Amount::parse(draft.draft.price),
+      price => total(price, quantity, discount));
+    derive expiry: option<Moment> = add_seconds(created, 3600);
+    action tomorrow() { set selected = value_or(add_days(selected, 1), selected); }
+    action next_month() { set selected = value_or(add_months(selected, 1), selected); }
+    view {
+      <section>
+        <h1>Invoice terms</h1>
+        <p data-runtime-status="true"></p>
+        <label>Reference<input class="ref" bind:value={draft.draft.reference}></label>
+        <label>Unit price<input class="price" bind:value={draft.draft.price}></label>
+        <p class="reference">{if valid then reference else "Invalid reference"}</p>
+        <p class="net">{match (net) { Some(v) => text(v); None => "Invalid total"; }}</p>
+        <p class="selected">{text(selected)}</p>
+        <button class="tomorrow" on:click={tomorrow()}>Next day</button>
+        <button class="next-month" on:click={next_month()}>Next month</button>
+        <p class="expires">{match (expiry) { Some(t) => text(diff_seconds(t, created)); None => "Invalid expiry"; }}</p>
+      </section>
+    }
+  }
+}

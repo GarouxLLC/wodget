@@ -7,6 +7,42 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "FUNCTIONAL-PURE-CORE",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/functional-language.md",
+        "docs/language-conformance.md",
+        "src/language/modules/mod.rs",
+        "src/language/ast.rs",
+        "src/language/parser.rs",
+        "src/language/components.rs",
+        "src/language/slots.rs",
+        "src/language/source_visit.rs",
+        "src/language/modules/rename.rs",
+        "src/language/generics.rs",
+        "src/language/calls.rs",
+        "src/language/resolver.rs",
+        "src/flow_contract/lower.rs",
+        "src/ide/symbols.rs",
+        "src/ide/completion.rs",
+        "src/backends/web/javascript.rs",
+        "src/values/functional.js",
+        "src/backends/wasm/ir_encode.rs",
+        "crates/actor-wasm-runtime/src/vm.rs",
+        "crates/actor-wasm-runtime/src/vm/pure.rs",
+        "crates/actor-wasm-runtime/src/value.rs",
+        "fixtures/language/bounds/functional.json",
+        "fixtures/language/functional/app.wodget",
+        "fixtures/language/functional/policy.json",
+        "tests/functional_language.rs",
+        "tests/language_calls.rs",
+        "crates/wodget-ssr/tests/language_conformance.rs",
+        "crates/wodget-ssr/tests/support/language_browser.rs",
+        "crates/wodget-ssr/tests/support/observe-language.js"
+      ]
+    },
+    {
       "id": "STD-OFFLINE-RESOLUTION",
       "level": "C1",
       "paths": [

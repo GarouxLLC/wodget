@@ -5,9 +5,10 @@ app "Sales desk" {
   record Deal { id: text; name: text; stage: text; }
   record Invoice { due: text; amount: text; }
   record Total { stage: text; count: number; }
+  record StageGroup { key: text; items: list<Deal>; }
 
   fn advance(row: Deal) -> Deal =
-    Deal { id: row.id, name: row.name, stage: "Won" };
+    row with { stage: "Won" };
 
   actor main {
     state deals: list<Deal> = [
@@ -16,12 +17,14 @@ app "Sales desk" {
       { id: "c", name: "Cedar", stage: "Open" }
     ];
     state query: text = "";
-    derive visible: list<Deal> = filter(deals, d => contains(lower_ascii(d.name), lower_ascii(query)));
+    derive visible: list<Deal> =
+      let needle = lower_ascii(query) in
+      filter(deals, d => contains(lower_ascii(d.name), needle));
     action win(id: text) {
       set deals = map(deals, d => if d.id == id then advance(d) else d);
     }
     action reopen(id: text) {
-      set deals = map(deals, d => if d.id == id then Deal { id: d.id, name: d.name, stage: "Open" } else d);
+      set deals = map(deals, d => if d.id == id then d with { stage: "Open" } else d);
     }
 
     form invoice: Invoice = { due: "2028-02-29", amount: "19.50" };
@@ -41,9 +44,9 @@ app "Sales desk" {
     }
 
     derive totals: list<Total> =
-      map(distinct_by(deals, d => d.stage), first => Total {
-        stage: first.stage,
-        count: length(filter(deals, d => d.stage == first.stage))
+      map(group_by::<StageGroup>(deals, d => d.stage), group => Total {
+        stage: group.key,
+        count: length(group.items)
       });
     derive markdown: text = "## Pipeline\n\n" +
       join(map(totals, t => "- " + t.stage + " (" + text(t.count) + ")"), "\n");

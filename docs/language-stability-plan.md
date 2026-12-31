@@ -114,7 +114,7 @@ formal and release CI gates active throughout development.
 Follow the [two-tier library proposal](stdlib-and-datetime-spec.md). Start P1
 and P2 after L1. Package work can proceed alongside pure builtin work.
 
-- [ ] **P1 · Pure core.** Reconcile existing conversions, named types, date
+- [x] **P1 · Pure core.** [Semantics and examples](functional-language.md#pure-core). Reconcile existing conversions, named types, date
   parts and zone handling with the proposed Instant, Date, Time, Text, Parse
   and Math APIs. Specify namespace resolution, invalid input, rounding,
   overflow, Unicode indexing and output bounds. Cover leap days, month-end,
@@ -158,7 +158,7 @@ functions pure and authority explicit.
   lexical scope, type inference, evaluation order, error spans and formatter
   output. Choose the smallest useful set. Prefer lowering into existing typed
   constructs, with no duplicated evaluation, new captures or hidden effects.
-- [ ] **F3 · Collections and options, after F1.** Start with `map_option`,
+- [x] **F3 · Collections and options, after F1.** [Implemented operations, F2 local expressions and trials](functional-language.md). Start with `map_option`,
   `and_then`, `filter_map`, `flat_map` and `group_by`. Check short-circuiting,
   absence and fallible callbacks. Trial `partition` and `index_by` on L2
   workloads. Defer `scan` and `map_accum` unless a second workload needs them.

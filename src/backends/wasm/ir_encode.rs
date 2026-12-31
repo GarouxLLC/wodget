@@ -485,6 +485,29 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     bound("value_depth", defaults.value_depth),
                     bound("complete_value_depth", defaults.complete_value_depth)
                 ))?;
+            } else if matches!(
+                name.as_str(),
+                "checked_add" | "checked_sub" | "checked_scale"
+            ) {
+                let ast::Type::Record(alias) = &args[0].ty else {
+                    unreachable!("typed arithmetic")
+                };
+                w.str(&format!("$exact:{name}:{alias}"))?;
+            } else if matches!(name.as_str(), "replace" | "trim_start" | "trim_end") {
+                let (key, default, alias) = match &expr.ty {
+                    ast::Type::Record(n) => (
+                        "named_text_bytes",
+                        crate::limits::DEFAULT.named_text_bytes,
+                        n.as_str(),
+                    ),
+                    _ => ("text_bytes", crate::limits::DEFAULT.text_bytes, ""),
+                };
+                let max = limits.get(key).copied().unwrap_or(default);
+                let bytes = limits
+                    .get("value_bytes")
+                    .copied()
+                    .unwrap_or(crate::limits::DEFAULT.value_bytes);
+                w.str(&format!("$text:{name}:{}:{alias}", max.min(bytes)))?;
             } else if name == "$decode_json" {
                 let inner_ty = match &expr.ty {
                     ast::Type::Option(inner) => inner.as_ref(),
@@ -538,7 +561,26 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
             body,
         } => {
             w.u8(19);
-            w.str(name)?;
+            if matches!(
+                name.as_str(),
+                "filter_map" | "flat_map" | "group_by" | "map_option" | "and_then"
+            ) {
+                let limits = &ctx.ir.runtime_limits;
+                let d = &crate::limits::DEFAULT;
+                let bound = |n: &str, v| limits.get(n).copied().unwrap_or(v);
+                let ty = w.intern_type_spec(&expr.ty, ctx)?;
+                w.str(&format!(
+                    "$collect:{}:{}:{}:{}:{ty}:{}:{}:{name}",
+                    bound("value_nodes", d.value_nodes),
+                    bound("value_bytes", d.value_bytes),
+                    bound("value_depth", d.value_depth),
+                    bound("complete_value_depth", d.complete_value_depth),
+                    bound("list_items", d.list_items),
+                    bound("text_bytes", d.text_bytes)
+                ))?;
+            } else {
+                w.str(name)?;
+            }
             encode_expr(w, ctx, items)?;
             w.str(binding)?;
             encode_expr(w, ctx, body)

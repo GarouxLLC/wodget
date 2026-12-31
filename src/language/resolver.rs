@@ -2081,6 +2081,7 @@ impl<'a> Resolver<'a> {
         context: Option<&ast::Type>,
     ) -> Result<Expr, Diagnostic> {
         if !source.type_arguments.is_empty()
+            && !matches!(&source.kind, ast::ExprKind::Transform{name,..} if name=="group_by" && source.type_arguments.len()==1)
             && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "decode_json") && !self.program.functions.iter().any(|f| &f.name == n))
         {
             return Err(error(
@@ -2116,7 +2117,8 @@ impl<'a> Resolver<'a> {
                 source.span,
             ));
         }
-        self.collection_feature |= matches!(&value.kind, ExprKind::PairTransform { .. })
+        self.collection_feature |= matches!(&value.kind, ExprKind::Transform{name,..} if matches!(name.as_str(),"map_option"|"and_then"|"flat_map"|"filter_map"|"group_by"))
+            || matches!(&value.kind, ExprKind::PairTransform { .. })
             || matches!(&value.kind, ExprKind::Call(n, args) if n.starts_with("$join:") || n == "item_at" || n == "drop" || (n == "split" && args[0].ty != ast::Type::Text));
         for origin in &source.origins {
             if !value.origins.contains(origin) {
@@ -2285,13 +2287,34 @@ impl<'a> Resolver<'a> {
             }
             A::Record(name, fields) | A::Patch(name, fields) => {
                 let patch = matches!(&source.kind, A::Patch(..));
+                let base = if name == "$with" {
+                    self.locals.get("$base").cloned()
+                } else {
+                    None
+                };
+                let name = match &base {
+                    Some(Expr {
+                        ty: Type::Record(ty),
+                        ..
+                    }) => ty,
+                    Some(_) => {
+                        return Err(error("TYPE", "with requires an application record", span));
+                    }
+                    None => name,
+                };
                 let builtin = crate::language::builtins::record_for(self.program, name);
                 let definition = self
                     .program
                     .records
                     .iter()
                     .find(|r| &r.name == name)
-                    .or(builtin.as_ref())
+                    .or_else(|| {
+                        if base.is_some() {
+                            None
+                        } else {
+                            builtin.as_ref()
+                        }
+                    })
                     .ok_or_else(|| error("UNKNOWN_TYPE", name, span))?;
                 let mut seen = BTreeSet::new();
                 let mut out = vec![];
@@ -2330,7 +2353,30 @@ impl<'a> Resolver<'a> {
                     evaluation_depth = evaluation_depth.max(value.evaluation_depth + 1);
                     out.push((name.clone(), value));
                 }
-                if !patch && fields.len() != definition.fields.len() {
+                if let Some(base) = &base {
+                    // Replacements are already in written order. Only the
+                    // untouched fields project from the eager, single base.
+                    for field in &definition.fields {
+                        if seen.contains(&field.name) {
+                            continue;
+                        }
+                        charge_clone(
+                            base,
+                            &mut self.metadata_count,
+                            &mut self.expression_origin_work,
+                            span,
+                        )?;
+                        let mut value = base.clone();
+                        value.kind = ExprKind::Field(Box::new(base.clone()), field.name.clone());
+                        value.ty = field.ty.clone();
+                        value.evaluation_depth += 1;
+                        merge(&mut dependencies, &value.dependencies, false);
+                        computed_fields.extend_from_set(&value.computed_fields);
+                        derived_depth = derived_depth.max(value.derived_depth);
+                        evaluation_depth = evaluation_depth.max(value.evaluation_depth + 1);
+                        out.push((field.name.clone(), value));
+                    }
+                } else if !patch && fields.len() != definition.fields.len() {
                     return Err(error(
                         "TYPE",
                         "record constructors must supply every field, including explicit nulls",
@@ -2978,7 +3024,7 @@ impl<'a> Resolver<'a> {
                             ir_name = Some("$decode_json".into());
                             Type::Option(Box::new(target.clone()))
                         }
-                        ("checked_add", [a, b])
+                        ("checked_add" | "checked_sub", [a, b])
                             if a.ty == b.ty
                                 && matches!(
                                     crate::values::scalar(self.program, &a.ty),
@@ -2990,16 +3036,90 @@ impl<'a> Resolver<'a> {
                         {
                             Type::Option(Box::new(a.ty.clone()))
                         }
+                        ("checked_scale", [a, b])
+                            if matches!(
+                                crate::values::scalar(self.program, &a.ty),
+                                Some(
+                                    crate::values::Scalar::Integer { .. }
+                                        | crate::values::Scalar::Decimal { .. }
+                                )
+                            ) && (b.ty == Type::Number
+                                || matches!(
+                                    crate::values::scalar(self.program, &b.ty),
+                                    Some(crate::values::Scalar::Integer { .. })
+                                )) =>
+                        {
+                            Type::Option(Box::new(a.ty.clone()))
+                        }
+                        ("add_days" | "add_months", [a, b])
+                            if matches!(
+                                crate::values::scalar(self.program, &a.ty),
+                                Some(crate::values::Scalar::Date)
+                            ) && b.ty == Type::Number =>
+                        {
+                            Type::Option(Box::new(a.ty.clone()))
+                        }
+                        ("add_seconds", [a, b])
+                            if matches!(
+                                crate::values::scalar(self.program, &a.ty),
+                                Some(crate::values::Scalar::Instant)
+                            ) && b.ty == Type::Number =>
+                        {
+                            Type::Option(Box::new(a.ty.clone()))
+                        }
+                        ("start_of_month" | "end_of_month", [a])
+                            if matches!(
+                                crate::values::scalar(self.program, &a.ty),
+                                Some(crate::values::Scalar::Date)
+                            ) =>
+                        {
+                            a.ty.clone()
+                        }
+                        ("days_in_month", [a, b])
+                            if a.ty == Type::Number && b.ty == Type::Number =>
+                        {
+                            Type::Option(Box::new(Type::Number))
+                        }
+                        ("diff_days", [a, b])
+                            if a.ty == b.ty
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Date)
+                                ) =>
+                        {
+                            Type::Number
+                        }
+                        ("diff_seconds", [a, b])
+                            if a.ty == b.ty
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Instant)
+                                ) =>
+                        {
+                            Type::Number
+                        }
+                        ("starts_with" | "ends_with", [a, b])
+                            if crate::values::text_type(self.program, &a.ty)
+                                && crate::values::text_type(self.program, &b.ty) =>
+                        {
+                            Type::Bool
+                        }
+                        ("replace", [a, b, c])
+                            if [a, b, c]
+                                .iter()
+                                .all(|v| crate::values::text_type(self.program, &v.ty)) =>
+                        {
+                            a.ty.clone()
+                        }
                         ("compare", [a, b])
                             if a.ty == b.ty && crate::values::ordered(self.program, &a.ty) =>
                         {
                             Type::Number
                         }
-                        ("trim" | "lower_ascii" | "upper_ascii", [a])
-                            if crate::values::text_type(self.program, &a.ty) =>
-                        {
-                            a.ty.clone()
-                        }
+                        (
+                            "trim" | "trim_start" | "trim_end" | "lower_ascii" | "upper_ascii",
+                            [a],
+                        ) if crate::values::text_type(self.program, &a.ty) => a.ty.clone(),
                         ("join", [a, b]) if b.ty == Type::Text => {
                             let Type::List(item) = &a.ty else {
                                 return Err(error("TYPE", "join requires a list of text", span));
@@ -3441,29 +3561,37 @@ impl<'a> Resolver<'a> {
                 if condition.ty != Type::Bool {
                     return Err(error("TYPE", "if condition must be bool", condition.span));
                 }
-                if context == Some(&Type::Anchor)
+                // Keep the concrete arm types when joining T and option<T>.
+                // Flow lowering needs the source of the implicit Some lift,
+                // and backend calls need their actual (non-option) result type.
+                let ty = if context == Some(&Type::Anchor)
                     && crate::types::assignable(&yes.ty, &Type::Anchor)
                     && crate::types::assignable(&no.ty, &Type::Anchor)
                 {
                     yes.ty = Type::Anchor;
                     no.ty = Type::Anchor;
+                    Type::Anchor
                 } else if crate::types::assignable(&yes.ty, &no.ty) {
-                    yes.ty = no.ty.clone();
+                    if !matches!(no.ty, Type::Option(_)) {
+                        yes.ty = no.ty.clone();
+                    }
+                    no.ty.clone()
                 } else if crate::types::assignable(&no.ty, &yes.ty) {
-                    no.ty = yes.ty.clone();
+                    if !matches!(yes.ty, Type::Option(_)) {
+                        no.ty = yes.ty.clone();
+                    }
+                    yes.ty.clone()
                 } else if yes.ty == Type::Null {
-                    yes.ty = Type::Option(Box::new(no.ty.clone()));
-                    no.ty = yes.ty.clone();
+                    Type::Option(Box::new(no.ty.clone()))
                 } else if no.ty == Type::Null {
-                    no.ty = Type::Option(Box::new(yes.ty.clone()));
-                    yes.ty = no.ty.clone();
+                    Type::Option(Box::new(yes.ty.clone()))
                 } else {
                     return Err(error(
                         "TYPE",
                         format!("if branches differ: {:?} and {:?}", yes.ty, no.ty),
                         span,
                     ));
-                }
+                };
                 merge(&mut dependencies, &condition.dependencies, true);
                 merge(&mut dependencies, &yes.dependencies, false);
                 merge(&mut dependencies, &no.dependencies, false);
@@ -3478,7 +3606,6 @@ impl<'a> Resolver<'a> {
                 computed_fields = condition.computed_fields.clone();
                 computed_fields.extend_from_set(&yes.computed_fields);
                 computed_fields.extend_from_set(&no.computed_fields);
-                let ty = yes.ty.clone();
                 (
                     ExprKind::If(Box::new(condition), Box::new(yes), Box::new(no)),
                     ty,
@@ -3635,20 +3762,8 @@ impl<'a> Resolver<'a> {
                     .as_ref()
                     .map(|e| self.expression_at(e, depth + 1))
                     .transpose()?;
-                if self
-                    .program
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name.as_str())
-                    || self.program.scalars.contains_key(name.as_str())
-                {
-                    return Err(error(
-                        "TYPE",
-                        format!(
-                            "{name} resolves to a declaration and cannot take an inline callback"
-                        ),
-                        span,
-                    ));
+                if let Some(message) = callback_conflict(self.program, name) {
+                    return Err(error("TYPE", message, span));
                 }
                 let second_type = match (name.as_str(), &other) {
                     ("map_indexed", None) => Type::Number,
@@ -3792,27 +3907,88 @@ impl<'a> Resolver<'a> {
             }
             A::Transform {
                 name,
+                syntax_spans,
                 items,
                 binding,
                 body,
             } => {
                 let items = self.expression_at(items, depth + 1)?;
-                let Type::List(item) = &items.ty else {
-                    return Err(error("TYPE", "collection operation requires a list", span));
+                if name == "$with" {
+                    let Type::Record(ty) = &items.ty else {
+                        return Err(error(
+                            "TYPE",
+                            "with requires an application record",
+                            items.span,
+                        ));
+                    };
+                    let Some(record) = self.program.records.iter().find(|r| &r.name == ty) else {
+                        return Err(error(
+                            "TYPE",
+                            "with requires an application record",
+                            items.span,
+                        ));
+                    };
+                    if let A::Record(_, fields) = &body.kind {
+                        for ((key, _), at) in fields.iter().zip(syntax_spans) {
+                            if !record.fields.iter().any(|f| &f.name == key) {
+                                return Err(error("UNKNOWN_FIELD", key, *at));
+                            }
+                        }
+                    }
+                }
+                let lexical = matches!(name.as_str(), "$let" | "$with");
+                if !lexical && let Some(message) = callback_conflict(self.program, name) {
+                    return Err(error("TYPE", message, span));
+                }
+                let optional = matches!(name.as_str(), "map_option" | "and_then");
+                let item = match &items.ty {
+                    Type::Null | Type::Never if lexical => {
+                        return Err(error(
+                            "TYPE",
+                            "binding requires an inferable value",
+                            items.span,
+                        ));
+                    }
+                    Type::List(t) if lexical && **t == Type::Never => {
+                        return Err(error("TYPE", "binding requires a typed list", items.span));
+                    }
+                    ty if lexical => ty,
+                    Type::Option(t) if optional => t.as_ref(),
+                    _ if optional => return Err(error("TYPE", "expected an option", items.span)),
+                    Type::List(t) => t.as_ref(),
+                    _ => {
+                        return Err(error(
+                            "TYPE",
+                            "collection operation requires a list",
+                            items.span,
+                        ));
+                    }
                 };
-                if self.locals.contains_key(binding) {
+                if name != "$with"
+                    && (self.locals.contains_key(binding)
+                        || (name == "$let"
+                            && (self.actor.state.iter().any(|s| s.field.name == *binding)
+                                || self.actor.derived.iter().any(|d| d.name == *binding)
+                                || self.scoped_states.contains_key(binding)
+                                || self.actor.resources.iter().any(|r| r.name == *binding))))
+                {
                     return Err(error(
                         "DUPLICATE",
-                        "collection binding shadows a lexical value",
-                        span,
+                        "binding shadows a lexical value",
+                        syntax_spans.first().copied().unwrap_or(span),
                     ));
                 }
                 self.binding_count += 1;
                 let symbol = format!("$lambda{}", self.binding_count);
-                let local = local_from_meta(&items, symbol.clone(), *item.clone());
-                self.locals.insert(binding.clone(), local);
-                let body = self.expression_at(body, depth + 1);
-                self.locals.remove(binding);
+                let local = local_from_meta(&items, symbol.clone(), item.clone());
+                let previous = self.locals.insert(binding.clone(), local);
+                let body =
+                    self.expression_context(body, depth + 1, if lexical { context } else { None });
+                if let Some(old) = previous {
+                    self.locals.insert(binding.clone(), old);
+                } else {
+                    self.locals.remove(binding);
+                }
                 let body = body?;
                 if ["sort_by", "sort_desc_by", "distinct_by"].contains(&name.as_str())
                     && !crate::values::ordered(self.program, &body.ty)
@@ -3833,22 +4009,94 @@ impl<'a> Resolver<'a> {
                     "map" => Type::List(Box::new(body.ty.clone())),
                     "filter" | "sort_by" | "sort_desc_by" | "distinct_by" | "take_while"
                     | "drop_while" => items.ty.clone(),
-                    "find" => Type::Option(item.clone()),
+                    "find" => Type::Option(Box::new(item.clone())),
+                    "$let" | "$with" => body.ty.clone(),
+                    "map_option"
+                        if !matches!(body.ty, Type::Option(_) | Type::Null | Type::Never) =>
+                    {
+                        Type::Option(Box::new(body.ty.clone()))
+                    }
+                    "and_then" if matches!(body.ty, Type::Option(_)) => body.ty.clone(),
+                    "filter_map" => {
+                        let Type::Option(inner) = &body.ty else {
+                            return Err(error(
+                                "TYPE",
+                                "filter_map callback must return an option",
+                                body.span,
+                            ));
+                        };
+                        Type::List(inner.clone())
+                    }
+                    "flat_map" if matches!(&body.ty,Type::List(t) if **t!=Type::Never) => {
+                        body.ty.clone()
+                    }
+                    "group_by" => {
+                        if !matches!(body.ty, Type::Text | Type::Bool | Type::Number)
+                            && !matches!(crate::values::scalar(self.program,&body.ty),Some(s) if !matches!(s,crate::values::Scalar::Json))
+                        {
+                            return Err(error("TYPE", "group_by needs a scalar key", body.span));
+                        }
+                        let target = source.type_arguments.first().or_else(|| match context {
+                            Some(Type::List(t)) => Some(t.as_ref()),
+                            _ => None,
+                        });
+                        let visible = span
+                            .file
+                            .and_then(|file| self.program.visible_types.get(&file));
+                        let mut candidates = self.program.records.iter().filter(|r| {
+                            r.type_parameters.is_empty()
+                                && (target.is_some()
+                                    || visible.is_none_or(|set| set.contains(&r.name)))
+                                && target.is_none_or(|t| *t == Type::Record(r.name.clone()))
+                                && r.fields.len() == 2
+                                && r.fields.iter().any(|f| f.name == "key" && f.ty == body.ty)
+                                && r.fields
+                                    .iter()
+                                    .any(|f| f.name == "items" && f.ty == items.ty)
+                        });
+                        let Some(group) = candidates.next().filter(|_| candidates.next().is_none())
+                        else {
+                            return Err(error(
+                                "TYPE",
+                                "group_by::<Group> needs a record with key: K and items: list<T>",
+                                span,
+                            ));
+                        };
+                        Type::List(Box::new(Type::Record(group.name.clone())))
+                    }
+                    "and_then" | "map_option" | "flat_map" => {
+                        return Err(error(
+                            "TYPE",
+                            format!("invalid {name} callback result"),
+                            body.span,
+                        ));
+                    }
                     "any" | "all" => Type::Bool,
                     _ => return Err(error("TYPE", "unknown collection operation", span)),
                 };
                 merge(&mut dependencies, &items.dependencies, false);
-                merge(&mut dependencies, &body.dependencies, name != "map");
+                merge(
+                    &mut dependencies,
+                    &body.dependencies,
+                    !lexical && name != "map",
+                );
                 computed_fields = items.computed_fields.clone();
                 computed_fields.extend_from_set(&body.computed_fields);
                 derived_depth = items.derived_depth.max(body.derived_depth);
                 evaluation_depth = items.evaluation_depth.max(body.evaluation_depth) + 1;
                 (
-                    ExprKind::Transform {
-                        name: name.clone(),
-                        items: Box::new(items),
-                        binding: symbol,
-                        body: Box::new(body),
+                    if lexical {
+                        ExprKind::Let {
+                            bindings: vec![(symbol, items)],
+                            body: Box::new(body),
+                        }
+                    } else {
+                        ExprKind::Transform {
+                            name: name.clone(),
+                            items: Box::new(items),
+                            binding: symbol,
+                            body: Box::new(body),
+                        }
                     },
                     ty,
                 )
@@ -4920,6 +5168,15 @@ impl<'a> Resolver<'a> {
                     error_expr(span)
                 }
             }
+            A::Transform { name, .. }
+                if matches!(name.as_str(), "$with" | "$let" | "map_option" | "and_then") =>
+            {
+                self.expression_context(source, depth, context)
+                    .unwrap_or_else(|err| {
+                        push_resolver_diag(diagnostics, err);
+                        error_expr(span)
+                    })
+            }
             A::Transform {
                 items,
                 binding,
@@ -5166,6 +5423,14 @@ fn push_resolver_diag(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic)
         return;
     }
     diagnostics.push(diagnostic);
+}
+
+fn callback_conflict(program: &ast::Program, name: &str) -> Option<String> {
+    super::calls::callback_conflict(
+        name,
+        program.functions.iter().any(|f| f.name == name),
+        program.scalars.contains_key(name),
+    )
 }
 
 fn missing_callback(program: &ast::Program, name: &str, span: ast::Span) -> Option<Diagnostic> {

@@ -3,9 +3,16 @@
   "formatting": {"locale":"en-US","zones":["America/New_York"]},
   "scalars": {
     "Big":{"kind":"text","max_utf8_bytes":10000,"max_utf16_units":10000},
+    "Amount":{"kind":"decimal","precision":6,"scale":2},
+    "WideAmount":{"kind":"decimal","precision":48,"scale":2},
+    "ShortName":{"kind":"text","max_utf8_bytes":32,"max_utf16_units":3},
+    "Quantity":{"kind":"integer","bits":8,"signed":true},
+    "Day":{"kind":"date"},
+    "Moment":{"kind":"instant"},
     "Payload":{"kind":"json"}
   },
   "data": {},
+  "records":{"Sale":{"id":"number","stage":"text"},"Group":{"key":"bool","items":{"list":"number"}}},
   "capabilities": {},
   "actors": {"main":{"reads":[], "uses":[]}}
 }

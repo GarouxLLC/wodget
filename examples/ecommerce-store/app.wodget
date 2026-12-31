@@ -205,14 +205,8 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
 
   fn upsert_cart(items: list<CartItem>, prod: Product, chosen_variant: text, add_qty: number) -> list<CartItem> =
     if any(items, it => it.sku == prod.sku && it.variant == chosen_variant) then
-      map(items, it => if it.sku == prod.sku && it.variant == chosen_variant then CartItem {
-        sku: it.sku,
-        name: it.name,
-        variant: it.variant,
-        category: it.category,
-        price: it.price,
-        qty: it.qty + add_qty
-      } else it)
+      map(items, it => if it.sku == prod.sku && it.variant == chosen_variant
+        then it with { qty: it.qty + add_qty } else it)
     else
       append(items, CartItem {
         sku: prod.sku,
@@ -225,14 +219,8 @@ app "Northridge Field & Studio · Synthetic E-Commerce Store" {
 
   fn update_item_qty(items: list<CartItem>, sku: text, variant: text, delta: number) -> list<CartItem> =
     filter(
-      map(items, it => if it.sku == sku && it.variant == variant then CartItem {
-        sku: it.sku,
-        name: it.name,
-        variant: it.variant,
-        category: it.category,
-        price: it.price,
-        qty: it.qty + delta
-      } else it),
+      map(items, it => if it.sku == sku && it.variant == variant
+        then it with { qty: it.qty + delta } else it),
       it => it.qty > 0
     );
 

@@ -394,11 +394,22 @@ pub fn completions(
         "else",
         "match",
         "for",
+        "let",
+        "with",
+        "in",
     ] {
         items.push(CompletionItem {
             label: kw.into(),
             kind: CompletionKind::Keyword,
-            detail: Some("keyword".into()),
+            detail: Some(
+                match kw {
+                    "let" => "let name = value in expression · evaluates once",
+                    "with" => "record with { field: value } · shallow record copy",
+                    "in" => "body of an expression-local binding",
+                    _ => "keyword",
+                }
+                .into(),
+            ),
             insert_text: None,
         });
     }
