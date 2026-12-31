@@ -404,6 +404,22 @@ pub(crate) fn suggest_quick_fixes(
     let mut fixes = Vec::new();
     let lower_msg = diag.message.to_ascii_lowercase();
 
+    // Guidance for names, alternatives and reading order needs author intent.
+    // Offer a literal replacement only for an unambiguous positive tabindex.
+    if diag.code == "A11Y_POSITIVE_TABINDEX"
+        && let Some(source) = sources.get(&diag.file)
+        && let Some(span) = positive_tabindex(source, diag.span)
+    {
+        fixes.push(QuickFix {
+            title: "Use natural tab order (tabindex 0)".into(),
+            kind: "quickfix".into(),
+            edits: WorkspaceEdit::single(&diag.file, span, "0"),
+        });
+    }
+    if diag.quick_fix.is_some() {
+        return fixes;
+    }
+
     // 1. Typo / edit-distance replacement when candidates exist.
     if let (Some(sf), Some(top_candidate)) = (sources.get(&diag.file), diag.candidates.first())
         && let Some(needle) = extract_mentioned_token(&diag.message)
@@ -467,6 +483,42 @@ pub(crate) fn suggest_quick_fixes(
     }
 
     fixes
+}
+
+fn positive_tabindex(source: &SourceFile, element: IdeSpan) -> Option<IdeSpan> {
+    let start = element.start_byte;
+    let tag = source
+        .text()
+        .get(start..element.end_byte)?
+        .strip_prefix('<')?
+        .split_once('>')?
+        .0;
+    let (prefix, suffix) = tag.split_once("tabindex")?;
+    // Do not edit quoted content, expressions or another attribute's name.
+    if !prefix.ends_with(char::is_whitespace)
+        || prefix.contains(['{', '}', '\\'])
+        || prefix.matches('"').count() % 2 != 0
+        || suffix.contains("tabindex")
+    {
+        return None;
+    }
+    let value = suffix.trim_start().strip_prefix('=')?.trim_start();
+    let (digits, tail) = match value.as_bytes().first()? {
+        b'"' => value[1..].split_once('"')?,
+        b'{' => value[1..].split_once('}')?,
+        _ => return None,
+    };
+    if !digits.bytes().all(|c| c.is_ascii_digit()) || digits.parse::<u32>().ok()? == 0 {
+        return None;
+    }
+    let end = start + tag.len() - tail.len();
+    Some(IdeSpan::from_byte_range(
+        source,
+        ByteRange {
+            start: end - digits.len(),
+            end,
+        },
+    ))
 }
 
 fn find_token_span_near(sf: &SourceFile, needle: &str, around: IdeSpan) -> Option<IdeSpan> {
@@ -2863,6 +2915,8 @@ mod tests {
 
         // 1. Diagnostic span outside any actor -> suppressed (never guesses actor by name!).
         let outside_diag = IdeDiagnostic {
+            wcag_sc: Vec::new(),
+            quick_fix: None,
             diagnostic_id: "diag_outside".into(),
             code: "CAP_DENIED".into(),
             severity: crate::ide::types::IdeSeverity::Error,
@@ -2883,6 +2937,8 @@ mod tests {
         // 2. Duplicate grant (actor already declares `uses post;`) -> suppressed!
         let invoke_start = valid_app.find("invoke post").unwrap();
         let dup_diag = IdeDiagnostic {
+            wcag_sc: Vec::new(),
+            quick_fix: None,
             diagnostic_id: "diag_dup".into(),
             code: "CAP_DENIED".into(),
             severity: crate::ide::types::IdeSeverity::Error,
@@ -2922,6 +2978,8 @@ mod tests {
         bad_sources.insert("app.wodget".to_owned(), bad_sf.clone());
         let bad_invoke = malformed.find("invoke post").unwrap();
         let bad_diag = IdeDiagnostic {
+            wcag_sc: Vec::new(),
+            quick_fix: None,
             diagnostic_id: "diag_bad".into(),
             code: "CAP_DENIED".into(),
             severity: crate::ide::types::IdeSeverity::Error,

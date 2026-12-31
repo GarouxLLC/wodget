@@ -189,7 +189,11 @@ impl CdpClient {
         }
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn std::error::Error>> {
+    pub(super) fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
         self.next_id += 1;
         let id = self.next_id;
         let wire = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))?;

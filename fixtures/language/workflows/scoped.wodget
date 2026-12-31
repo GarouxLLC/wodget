@@ -1,0 +1,37 @@
+app "Order review" {
+  layout workspace {
+    <main>
+      <actor-slot name="list" />
+      <actor-slot name="panel" overlay="true" />
+    </main>
+  }
+  style {
+    body { background: #ffffff; color: #151515; }
+    .chip { font-size: 1rem; padding: 4px; }
+  }
+  actor orders isolated_style {
+    scoped style {
+      .chip { color: #ffffff; background: #103060; }
+    }
+    view in list {
+      <section><h1>Orders</h1><span class="chip order">Order one</span></section>
+    }
+  }
+  actor review isolated_style {
+    state count: number = 0;
+    scoped style {
+      .chip { color: #ffffff; background: #701020; }
+      .panel-space { min-height: 3rem; }
+      .panel { position: fixed; bottom: 4px; left: 4px; }
+    }
+    action approve() { set count = count + 1; }
+    view in panel {
+      <section class="panel-space">
+        <div class="panel">
+          <button class="chip approve" type="button" on:click={approve()}>Approve</button>
+          <span role="status" class="count">{count}</span>
+        </div>
+      </section>
+    }
+  }
+}

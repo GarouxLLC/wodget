@@ -25,6 +25,9 @@ conformance. Browser baselines may retain existing defects.
 
 ## Evidence and remaining decisions
 
+The following records the C1 baseline. See [C2 and C3 evidence](accessibility-evidence.md)
+for subsequent coverage, editor reports and the outstanding human review.
+
 The native run covered 141 passing tests across scoped CSS, static rules,
 primitives, styles, editor, CLI, LSP and MCP. The additional integration
 regression passed with all 14 existing scope tests. The explicit Chromium

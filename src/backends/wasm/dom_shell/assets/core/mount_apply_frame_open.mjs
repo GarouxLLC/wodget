@@ -90,13 +90,13 @@
             recordError('denied', 'cross-actor SetText denied');
           } else {
             const gateBlocked = strictHydrationHold || isHydrationGateBlocked();
-            if (gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)) {
+            if (gateBlocked && shouldDeferLiveWrite(n)) {
               const applyLiveText = () => {
                 if (!stats.disposed && nodes.get(id) === n && canMutatePatchNode(n, expectedActorIdx)) {
-                  n.nodeValue = t;
+                  if (n.nodeValue !== t) n.nodeValue = t;
                 }
               };
-              queueDeferredDomOp(expectedActorIdx, applyLiveText);
+              queueDeferredDomOp(expectedActorIdx, applyLiveText, n, 'text');
             } else {
               n.nodeValue = t;
             }
@@ -125,10 +125,10 @@
             el.multiple = (v === '' || v === 'true' || v === 'multiple');
             if (el.multiple) el.setAttribute('multiple', '');
             else el.removeAttribute('multiple');
-          } else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && el.isConnected) {
+          } else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && shouldDeferLiveWrite(el)) {
             const applyLiveAttr = () => {
               if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
-                el.setAttribute(k, v);
+                if (el.getAttribute(k) !== v) el.setAttribute(k, v);
               }
             };
-            queueDeferredDomOp(expectedActorIdx, applyLiveAttr);
+            queueDeferredDomOp(expectedActorIdx, applyLiveAttr, el, k);

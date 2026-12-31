@@ -1,4 +1,8 @@
-use std::{env, fs, path::PathBuf, process::ExitCode};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use wodget::{check::Policy, server, source_files};
 
 fn arguments()
@@ -442,20 +446,32 @@ fn run_with_args(
             "--require-flow-contract applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
-    if strict_css && !supports_flow_contract {
+    let supports_style_checks = supports_flow_contract
+        || args
+            .first()
+            .is_some_and(|command| command == "compile-web-static");
+    if strict_css && !supports_style_checks {
         return Err(
-            "--strict-css applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+            "--strict-css applies only to check, compile, compile-web, compile-web-static, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
-    if require_wcag_aa && !supports_flow_contract {
+    if require_wcag_aa && !supports_style_checks {
         return Err(
-            "--require-wcag-aa applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+            "--require-wcag-aa applies only to check, compile, compile-web, compile-web-static, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
-    if a11y_report.is_some() && !supports_flow_contract {
+    if a11y_report.is_some() && !supports_style_checks {
         return Err(
-            "--a11y-report applies only to check, compile, compile-web, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
+            "--a11y-report applies only to check, compile, compile-web, compile-web-static, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
+    }
+    // All supported publishing commands take OUT last. Validate before
+    // creating report directories or touching any previous build.
+    if let Some(report) = a11y_report.as_deref()
+        && let [command, .., out] = args.as_slice()
+        && command != "check"
+    {
+        check_report_destination(report, Path::new(out))?;
     }
     // When `--a11y-report` is requested, collect the full ledger before failing
     // on `--require-wcag-aa` so CI always receives `wcag-ledger.json` even on failure.
@@ -659,7 +675,8 @@ fn run_with_args(
         [command, source, policy, adapter, out] if command == "compile-web-static" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;
-            let checked=linked.check_profile(&policy,profile)?;
+            let checked=linked.check_profile_with_options(&policy,profile,check_options)?;
+            write_and_enforce_a11y_report(checked.a11y_ledger(), a11y_report.as_deref(), require_wcag_aa)?;
             let bytes=if adapter=="-" {None}else{Some(fs::read_to_string(adapter)?)};
             wodget::web::static_execution::emit_at(&checked,bytes.as_deref(), &application_base)?.write_to(&PathBuf::from(out))?;
             println!("Compiled static checked web assets into {out}");
@@ -805,6 +822,76 @@ fn run_with_args(
     Ok(())
 }
 
+// Resolve caller-selected aliases without creating missing directories.
+// As with the bundle writers, the caller controls the parent directories
+// throughout publication.
+fn resolved_destination(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(_) => resolved = resolved.canonicalize()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => resolved.push(part),
+        }
+    }
+    #[cfg(windows)]
+    let resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
+    Ok(resolved)
+}
+
+fn check_report_destination(report: &Path, out: &Path) -> std::io::Result<()> {
+    let inside = std::path::absolute(report)?.starts_with(std::path::absolute(out)?);
+    let output = resolved_destination(out)?;
+    let report = resolved_destination(report)?;
+    if inside || report.starts_with(&output) || output.starts_with(&report) {
+        return Err(std::io::Error::other(
+            "--a11y-report must be outside the bundle output directory",
+        ));
+    }
+    Ok(())
+}
+
+// Replacing the directory entry avoids truncating a published artifact if
+// the selected report happens to be a hard link to that artifact.
+fn publish_report(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let previous = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && !m.permissions().readonly() => Some(m.permissions()),
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "--a11y-report requires a writable regular file",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let temporary = path.with_file_name(format!(".wodget-a11y-{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = (|| {
+        if let Some(permissions) = previous {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
 fn write_and_enforce_a11y_report(
     ledger: &wodget::analysis::a11y::WcagLedger,
     report_path: Option<&std::path::Path>,
@@ -820,11 +907,14 @@ fn write_and_enforce_a11y_report(
     {
         fs::create_dir_all(parent)?;
     }
-    fs::write(report_path, serde_json::to_string_pretty(&out_ledger)?)?;
+    publish_report(report_path, &serde_json::to_vec_pretty(&out_ledger)?)?;
     if require_wcag_aa && out_ledger.tier1_static.violation_count > 0 {
         for finding in &out_ledger.tier1_static.diagnostics {
             eprintln!(
-                "error: {} [WCAG {}]: {} (fix: {})",
+                "error: {}:{}:{}: {} [WCAG {}]: {} (fix: {})",
+                finding.source.as_deref().unwrap_or("entry"),
+                finding.line,
+                finding.column,
                 finding.code,
                 finding.wcag_sc.join(", "),
                 finding.message,

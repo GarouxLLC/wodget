@@ -10,11 +10,11 @@
           else if (k === 'native:range') el._rangePlan = null;
           else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
-          else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && el.isConnected) {
+          else if ((strictHydrationHold || isHydrationGateBlocked()) && (k === 'aria-live' || k === 'role') && shouldDeferLiveWrite(el)) {
             const applyLiveRemoveAttr = () => {
               if (!stats.disposed && nodes.get(id) === el && canMutatePatchNode(el, expectedActorIdx)) {
                 el.removeAttribute(k);
               }
             };
-            queueDeferredDomOp(expectedActorIdx, applyLiveRemoveAttr);
+            queueDeferredDomOp(expectedActorIdx, applyLiveRemoveAttr, el, k);
           }

@@ -253,13 +253,14 @@
     if(tag===8)return insertPatchNode(slot,id,x,y);
     const el=slot.nodes.get(id);
     guard(canMutatePatchNode(el,slot.idx));
-    if(el.isConnected && isHydrationGateBlocked() &&
-      ((tag===3 && isLiveRegionEl(el.parentElement)) || ((tag===4||tag===5) && (x==='aria-live'||x==='role')))){
+    if(isHydrationGateBlocked() &&
+      (tag===3 || ((tag===4||tag===5) && (x==='aria-live'||x==='role'))) && shouldDeferLiveWrite(el)){
       guard(queueDeferredDomOp(slot.idx,()=>{
         if(slot.nodes.get(id)!==el || !canMutatePatchNode(el,slot.idx))return;
-        if(tag===3)el.nodeValue=x;
-        else patchAttr(el,id,x,y,tag===5,tag===5?y:z);
-      }));
+        if(tag===3){
+          if(el.nodeValue!==x)el.nodeValue=x;
+        }else if(el.getAttribute(x)!==(tag===5?null:y))patchAttr(el,id,x,y,tag===5,tag===5?y:z);
+      },el,tag===3?'text':x));
       return;
     }
     switch(tag){

@@ -204,7 +204,14 @@ impl std::fmt::Display for Diagnostic {
         if !self.generated && self.line > 0 && self.column > 0 {
             write!(f, " at {}:{}", self.line, self.column)?;
         }
-        write!(f, ": {}", self.message)
+        write!(f, ": {}", self.message)?;
+        if !self.wcag_sc.is_empty() {
+            write!(f, " [WCAG {}]", self.wcag_sc.join(", "))?;
+        }
+        if let Some(hint) = &self.quick_fix {
+            write!(f, " (fix: {hint})")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Diagnostic {}

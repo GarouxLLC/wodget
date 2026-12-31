@@ -290,10 +290,12 @@ jobs:
           Copy-Item crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm $env:WODGET_IMMEDIATE_RUNTIME_DIR
           cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test language_conformance -- --include-ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Scoped CSS, keyboard behavior and staged hydration
+      - name: Scoped CSS, keyboard behavior, immediate and staged hydration
         run: |
           $ErrorActionPreference = 'Stop'
           cargo test --locked --test css_wcag_browser -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test css_wcag_ssr_browser -- --include-ignored --test-threads=1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:WODGET_TEST_STAGED_HOST = '1'
           $env:WODGET_BROKER_WASM = (Resolve-Path target/ci-language/wasm32-wasip1/release/fetch_broker_wasm.wasm).Path

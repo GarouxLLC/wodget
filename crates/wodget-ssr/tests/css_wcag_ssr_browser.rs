@@ -558,11 +558,18 @@ fn real_chromium_ssr_and_hydrated_computed_styles_parity_and_live_announcer_hydr
               const implicitRightAfterConfirm = (rootAccept.querySelector('.implicit-status')?.textContent || '').trim();
 
               // Now HydrationGate === Live -> click twice and verify repeated updates deliver in order!
+              const publications = [];
+              const live = rootAccept.querySelector('.live-region');
+              const changes = new MutationObserver(records => {
+                for (const r of records) publications.push(live.textContent.trim());
+              });
+              changes.observe(live, {childList:true, characterData:true, subtree:true});
               rootAccept.querySelector('.announce-btn').click();
               await sleep(60);
               rootAccept.querySelector('.announce-btn').click();
               await sleep(80);
               const liveAfterLiveClick = (rootAccept.querySelector('.live-region')?.textContent || '').trim();
+              changes.disconnect();
               const assertiveAfterLiveClick = (rootAccept.querySelector('.live-assertive')?.textContent || '').trim();
               const implicitAfterLiveClick = (rootAccept.querySelector('.implicit-status')?.textContent || '').trim();
 
@@ -584,6 +591,7 @@ fn real_chromium_ssr_and_hydrated_computed_styles_parity_and_live_announcer_hydr
                 rejectAssertiveAfter,
                 rejectImplicitAfter,
                 preLiveMutations,
+                publications,
                 acceptLiveInside,
                 acceptAssertiveInside,
                 acceptImplicitInside,
@@ -625,6 +633,10 @@ fn real_chromium_ssr_and_hydrated_computed_styles_parity_and_live_announcer_hydr
     assert_eq!(gate_check["assertiveRightAfterConfirm"], "");
     assert_eq!(gate_check["implicitRightAfterConfirm"], "");
     assert_eq!(gate_check["liveAfterLiveClick"], "Saved item 2");
+    assert_eq!(
+        gate_check["publications"],
+        json!(["Saved item 1", "Saved item 2"])
+    );
     assert_eq!(gate_check["assertiveAfterLiveClick"], "Alert #2");
     assert_eq!(gate_check["implicitAfterLiveClick"], "Saved item 2");
     // After disposal, clicking the button must NOT advance to "Saved item 3"
@@ -1542,6 +1554,17 @@ app "DeferredLiveReplay" {
                 tamperSlot(root, 'live_slot');
                 tamperSlot(root, 'ordinary_slot');
                 tamperSlot(root, 'gate_slot');
+                // Count even a transient publication which later rollback removes.
+                const publications = [];
+                const observer = new MutationObserver(records => {
+                  for (const record of records) for (const node of record.addedNodes) {
+                    if (node.nodeType !== 1) continue;
+                    for (const selector of ['.new-live-root','.nested-live','.transient-live']) {
+                      if (node.matches(selector) || node.querySelector(selector)) publications.push(selector);
+                    }
+                  }
+                });
+                observer.observe(root, {childList:true, subtree:true});
                 const counters = { batchStoreUpdates: 0, singleStoreUpdates: 0, validatedFrames: 0 };
                 let actorMounts = 0;
                 let gatePaused = false;
@@ -1593,16 +1616,19 @@ app "DeferredLiveReplay" {
                   let failed = false;
                   mountProm.catch(() => { failed = true; });
                   for (let i = 0; i < 150 && !gatePaused && !failed; i++) await sleep(20);
+                  const early = publications.slice();
                   releaseGate();
                   if (omitBatch && stagedHost) {
                     try { (await mountProm).unmount(); }
                     catch (err) {
-                      return { rejected: true, gatePaused, actorMounts, counters,
+                      return { rejected: true, gatePaused, actorMounts, counters, publications,
                         announced: Boolean(root.querySelector('.new-live-root')), error: String(err) };
                     }
                     throw new Error('staged recovery accepted a missing batch export');
                   }
                   const handle = await mountProm;
+                  await Promise.resolve();
+                  observer.disconnect();
                   const liveSlotEl = root.querySelector('[data-wodget-slot="live_slot"]');
                   const liveSnap = {
                     polite: (root.querySelector('.live-polite')?.textContent || '').trim(),
@@ -1627,6 +1653,7 @@ app "DeferredLiveReplay" {
                   return {
                     gatePaused,
                     blockedSnap,
+                    early, publications,
                     liveSnap,
                     nestedClicksAfter,
                     afterDropItems,
@@ -1636,6 +1663,7 @@ app "DeferredLiveReplay" {
                     unexpectedErrors: (st.lastErrors || []).filter(e => e.code !== 'hydration_fallback'),
                   };
                 } finally {
+                  observer.disconnect();
                   WebAssembly.instantiate = origInst;
                 }
               };
@@ -1763,6 +1791,7 @@ app "DeferredLiveReplay" {
         assert_eq!(missing["actorMounts"], 4);
         assert_eq!(missing["gatePaused"], false);
         assert_eq!(missing["announced"], false);
+        assert_eq!(missing["publications"], json!([]));
         assert_eq!(missing["counters"]["singleStoreUpdates"], 0);
         assert_eq!(missing["counters"]["batchStoreUpdates"], 0);
     } else {
@@ -1772,6 +1801,15 @@ app "DeferredLiveReplay" {
     for (label, data, exp_batch, exp_single) in cases {
         assert_eq!(data["gatePaused"], true, "{label}: {data}");
         assert_eq!(data["fallback"], true, "{label}: {data}");
+        assert_eq!(data["early"], json!([]));
+        let mut inserted = data["publications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect::<Vec<_>>();
+        inserted.sort_unstable();
+        assert_eq!(inserted, [".nested-live", ".new-live-root"], "{label}");
         assert_eq!(
             data["counters"]["batchStoreUpdates"].as_i64(),
             Some(exp_batch),

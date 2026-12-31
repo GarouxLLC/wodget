@@ -257,6 +257,7 @@ impl LspServer {
         };
 
         let result = match method {
+            "wodget/accessibilityReport" => handlers::accessibility_report(ws, params),
             "textDocument/hover" => handlers::handle_hover(ws, params),
             "textDocument/definition" => handlers::handle_definition(ws, params),
             "textDocument/references" => handlers::handle_references(ws, params),

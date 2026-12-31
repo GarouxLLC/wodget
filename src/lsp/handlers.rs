@@ -23,6 +23,7 @@ pub fn server_capabilities() -> Value {
     json!({
         "capabilities": {
             "positionEncoding": "utf-16",
+            "experimental": { "wodgetAccessibilityReport": true },
             "textDocumentSync": {
                 "openClose": true,
                 "change": 2,
@@ -1054,6 +1055,36 @@ fn ide_span_to_lsp_range(span: IdeSpan) -> Value {
     })
 }
 
+pub fn accessibility_report(
+    workspace: &mut LspWorkspace,
+    params: Value,
+) -> Result<Value, RpcError> {
+    if !workspace.desynced_documents().is_empty() || !workspace.unavailable_sources().is_empty() {
+        return Err(RpcError::request_failed(
+            "Resynchronize unavailable or out-of-date documents before requesting a workspace report.",
+        ));
+    }
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+    struct Options {
+        strict_css: bool,
+        require_wcag_aa: bool,
+    }
+    let opts: Options = if params.is_null() {
+        Options::default()
+    } else {
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?
+    };
+    let opts = crate::check::CheckOptions {
+        strict_css: opts.strict_css,
+        require_wcag_aa: opts.require_wcag_aa,
+    };
+    let report = workspace
+        .engine_mut()
+        .diagnose_with_options(true, opts, true);
+    Ok(json!(report))
+}
+
 fn ide_diagnostic_to_lsp(workspace: &LspWorkspace, diag: &IdeDiagnostic) -> Value {
     let severity = match diag.severity {
         IdeSeverity::Error => 1,
@@ -1065,7 +1096,20 @@ fn ide_diagnostic_to_lsp(workspace: &LspWorkspace, diag: &IdeDiagnostic) -> Valu
     obj.insert("severity".into(), json!(severity));
     obj.insert("code".into(), Value::String(diag.code.clone()));
     obj.insert("source".into(), Value::String("wodget".into()));
-    obj.insert("message".into(), Value::String(diag.message.clone()));
+    let mut message = diag.message.clone();
+    if !diag.wcag_sc.is_empty() {
+        message.push_str(&format!(" [WCAG {}]", diag.wcag_sc.join(", ")));
+    }
+    if let Some(hint) = &diag.quick_fix {
+        message.push_str(&format!("\n{hint}"));
+    }
+    if diag.quick_fix.is_some() || !diag.wcag_sc.is_empty() {
+        obj.insert(
+            "data".into(),
+            json!({"wcag_sc":diag.wcag_sc,"quick_fix":diag.quick_fix}),
+        );
+    }
+    obj.insert("message".into(), Value::String(message));
 
     if !diag.related.is_empty() {
         let related: Vec<Value> = diag

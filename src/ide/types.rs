@@ -244,6 +244,10 @@ pub struct RelatedLocation {
 /// Enriched compiler/IDE diagnostic (spec Sections 2.2 & 4.1A).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeDiagnostic {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wcag_sc: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_fix: Option<String>,
     /// Deterministic snapshot-bound diagnostic identifier for unambiguous quick-fix targeting.
     #[serde(default)]
     pub diagnostic_id: String,
@@ -310,6 +314,8 @@ pub(crate) fn compute_diagnostic_id(
 /// whether parse/link checks succeeded (`error_count == 0`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnoseResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_report: Option<crate::analysis::a11y::WcagLedger>,
     pub valid: bool,
     #[serde(default)]
     pub semantic_checks_run: bool,

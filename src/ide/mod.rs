@@ -17,9 +17,12 @@ pub mod symbols;
 pub mod types;
 
 pub use cache::{AnalysisCache, CacheStats, FileCacheKey, ProgramCacheKey, sha256_hex};
+pub(crate) use compile::compile_summary_with_options;
 pub use compile::{CompileSummary, CompileTarget, FetchProfileSummary, compile_summary};
 pub use completion::{CompletionItem, CompletionKind, completions};
-pub use diagnostics::{FallbackDecl, ParsedFileData, ParsedImport, diagnose};
+pub use diagnostics::{
+    FallbackDecl, ParsedFileData, ParsedImport, diagnose, diagnose_with_options,
+};
 pub use dom_vocab::{
     AttrValidationOutcome, DomVocabContext, DomVocabLimits, DomVocabReport, ReservedAttrRules,
     StyleAttrRules, UrlAttrRules, all_html_tags, all_svg_tags, allowed_attrs_for_tag,
@@ -101,6 +104,21 @@ impl IdeEngine {
 
     pub fn diagnose(&mut self, include_warnings: bool) -> DiagnoseResult {
         diagnose(&self.snapshot, &mut self.cache, include_warnings)
+    }
+
+    pub fn diagnose_with_options(
+        &mut self,
+        include_warnings: bool,
+        options: crate::check::CheckOptions,
+        report: bool,
+    ) -> DiagnoseResult {
+        diagnose_with_options(
+            &self.snapshot,
+            &mut self.cache,
+            include_warnings,
+            options,
+            report,
+        )
     }
 
     /// Runs speculative diagnostics with transient overlays without mutating session state.

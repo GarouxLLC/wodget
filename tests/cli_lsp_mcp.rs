@@ -74,6 +74,352 @@ const SAMPLE_CONTRACT: &str = r#"{
   "restrictions": []
 }"#;
 
+#[test]
+fn accessibility_report_cannot_modify_a_managed_output() {
+    let dir = TempDir::new("report-paths");
+    fs::write(dir.path().join("app.wodget"), SAMPLE_APP).unwrap();
+    fs::write(dir.path().join("policy.json"), SAMPLE_POLICY).unwrap();
+    let compile = |command: &str, out: &str, report: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wodget"));
+        cmd.current_dir(dir.path())
+            .args([command, "app.wodget", "policy.json"]);
+        match command {
+            "compile-web-static" => {
+                cmd.arg("-");
+            }
+            "providers-compile" => {
+                cmd.args(["--target=wasm", "package.json", "approval.json"]);
+            }
+            _ => {}
+        }
+        cmd.args([out, "--a11y-report", report]).output().unwrap()
+    };
+    let publish = |report| {
+        let r = compile("compile-web-static", "site", report);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    };
+    publish("reports/site.json");
+    let index = dir.path().join("site/index.html");
+    let before = fs::read(&index).unwrap();
+    for command in [
+        "compile",
+        "compile-web",
+        "compile-web-static",
+        "compile-wasm",
+        "compile-wasm-embed",
+        "providers-compile",
+    ] {
+        for (out, report) in [
+            ("site", "./site/index.html"),
+            ("site", "reports/../site/extra.json"),
+            ("fresh", "fresh/nested/report.json"),
+            ("fresh", "fresh"),
+        ] {
+            let r = compile(command, out, report);
+            assert!(!r.status.success());
+            let error = String::from_utf8_lossy(&r.stderr);
+            assert!(
+                error.contains("outside the bundle"),
+                "{command} {report}: {error}"
+            );
+        }
+    }
+    assert!(!dir.path().join("fresh").exists());
+    assert!(!dir.path().join("site/extra.json").exists());
+    assert_eq!(fs::read(&index).unwrap(), before);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("site", dir.path().join("alias")).unwrap();
+        let r = compile("compile-web-static", "site", "alias/index.html");
+        assert!(String::from_utf8_lossy(&r.stderr).contains("outside the bundle"));
+    }
+    fs::hard_link(&index, dir.path().join("external.json")).unwrap();
+    publish("external.json");
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("external.json")).unwrap()).unwrap();
+    assert_eq!(ledger["tier1_static"]["violation_count"], 0);
+    publish("reports/site.json");
+}
+
+#[test]
+fn accessibility_report_tracks_the_entry_graph_and_real_input_ifc() {
+    use wodget::mcp::{McpConfig, McpServer};
+    let dir = TempDir::new("report-modules");
+    let entry = r#"app "Check" { import {Card} from "./input.ifc"; layout workspace; actor main { view { <div><h1>Heading</h1><button tabindex={7}>Entry</button><Card></Card></div> } } }"#;
+    // The two buttons deliberately start at the same byte offset.
+    let prefix = "module {export component Card {view{";
+    let module = format!(
+        "{prefix}{}{}",
+        " ".repeat(entry.find("<button").unwrap() - prefix.len()),
+        r#"<button tabindex={3}>Card</button>}}}"#
+    );
+    for (name, source) in [
+        ("app.wodget", entry),
+        ("input.ifc", &module),
+        ("policy.json", SAMPLE_POLICY),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let mut mcp = McpServer::new(McpConfig::new(dir.path())).unwrap();
+    let mut diagnose = |files: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagnose",
+            "arguments":{"files_overlay":files,"strict_css":true,"a11y_report":true,"require_wcag_aa":true}}});
+        let reply: Value =
+            serde_json::from_str(&mcp.handle_message(&request.to_string()).unwrap()).unwrap();
+        reply["result"]["structuredContent"].clone()
+    };
+    let clean = diagnose(json!({}));
+    let unrelated = diagnose(json!({"draft.wodget":"app {"}));
+    assert_eq!(
+        clean["a11y_report"]["tier1_static"]["violation_count"], 2,
+        "{clean}"
+    );
+    assert_eq!(clean["a11y_report"], unrelated["a11y_report"]);
+    let diagnostics = unrelated["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["file"] == "draft.wodget" && d["code"] == "PARSE")
+    );
+    for (path, source, digit) in [
+        ("app.wodget", entry, "7"),
+        ("input.ifc", module.as_str(), "3"),
+    ] {
+        let diag = diagnostics
+            .iter()
+            .find(|d| d["file"] == path && d["code"] == "A11Y_POSITIVE_TABINDEX")
+            .unwrap();
+        let edit = &diag["quick_fixes"][0]["edits"]["edits"][0];
+        assert_eq!(edit["file"], path);
+        let span = &edit["span"];
+        let range = span["start_byte"].as_u64().unwrap() as usize
+            ..span["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(&source[range], digit);
+        assert_eq!(edit["new_text"], "0");
+    }
+    let broken = diagnose(json!({"input.ifc":"module {"}));
+    assert!(broken.get("a11y_report").is_none());
+    for check in ["strict_css", "a11y_report"] {
+        assert!(
+            broken["checks_skipped"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(check)),
+            "{broken}"
+        );
+    }
+}
+
+#[test]
+fn accessibility_report_matches_cli_lsp_and_mcp() {
+    use wodget::{
+        lsp::{LspConfig, LspServer},
+        mcp::{McpConfig, McpServer},
+    };
+    let dir = TempDir::new("accessibility");
+    let app = SAMPLE_APP.replace(
+        "<button type=",
+        "<span>🧭</span><button tabindex={32} type=",
+    );
+    let file = dir.path().join("app.wodget");
+    fs::write(&file, &app).unwrap();
+    fs::write(dir.path().join("policy.json"), SAMPLE_POLICY).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&[
+        "check",
+        "app.wodget",
+        "policy.json",
+        "--require-wcag-aa",
+        "--a11y-report=report.json",
+    ]);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success()
+            && error.contains("app.wodget:")
+            && error.contains("2.4.3")
+            && error.contains("Change tabindex"),
+        "{error}"
+    );
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("report.json")).unwrap()).unwrap();
+    let finding = &ledger["tier1_static"]["diagnostics"][0];
+    assert_eq!(finding["code"], "A11Y_POSITIVE_TABINDEX");
+    assert_eq!(finding["source"], "app.wodget");
+    let denied = run(&[
+        "compile-web-static",
+        "app.wodget",
+        "policy.json",
+        "-",
+        "out",
+        "--require-wcag-aa",
+        "--a11y-report=static.json",
+    ]);
+    assert!(!denied.status.success());
+    assert!(!dir.path().join("out").exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(dir.path().join("static.json")).unwrap())
+            .unwrap(),
+        ledger
+    );
+    let mut mcp = McpServer::new(McpConfig::new(dir.path())).unwrap();
+    let mut tool = |name: &str, args: Value| {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+        let response: Value =
+            serde_json::from_str(&mcp.handle_message(&raw.to_string()).unwrap()).unwrap();
+        response["result"]["structuredContent"].clone()
+    };
+    let review = tool(
+        "diagnose",
+        json!({"require_wcag_aa":true,"a11y_report":true,"include_warnings":false}),
+    );
+    assert_eq!(review["a11y_report"], ledger);
+    assert_eq!(review["valid"], false);
+    let diag = &review["diagnostics"][0];
+    assert_eq!(diag["quick_fix"], finding["quick_fix"]);
+    assert_eq!(diag["wcag_sc"], finding["wcag_sc"]);
+    assert_eq!(diag["file"], finding["source"]);
+    assert_eq!(diag["span"]["start_line"], finding["line"]);
+    assert_eq!(diag["span"]["start_col"], finding["column"]);
+    let normal = tool("diagnose", json!({}));
+    assert_eq!(normal["valid"], true);
+    assert!(normal.get("a11y_report").is_none());
+    assert_eq!(
+        normal["diagnostics"][0]["diagnostic_id"],
+        diag["diagnostic_id"]
+    );
+    let preview = tool(
+        "apply_quick_fix",
+        json!({"diagnostic_id":diag["diagnostic_id"],"fix_index":0,"dry_run":true}),
+    );
+    assert!(preview.to_string().contains("tabindex={0}"), "{preview}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), app);
+
+    let mut lsp = LspServer::new(LspConfig {
+        workspace: Some(dir.path().to_owned()),
+    })
+    .unwrap();
+    let uri = path_to_file_uri(&fs::canonicalize(&file).unwrap());
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}),
+        json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"wodget/accessibilityReport","params":{"requireWcagAa":true}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"wodget/accessibilityReport","params":{"requireWcagAa":"yes"}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":1,"languageId":"wodget","text":app}}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"range":{"start":{"line":999,"character":0},"end":{"line":999,"character":0}},"text":"x"}]}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"wodget/accessibilityReport","params":{}}),
+        json!({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":SAMPLE_APP}]}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"wodget/accessibilityReport","params":{}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"shutdown","params":null}),
+        json!({"jsonrpc":"2.0","method":"exit"}),
+    ];
+    let wire: String = requests.iter().map(lsp_frame).collect();
+    let mut out = Vec::new();
+    lsp.serve(std::io::Cursor::new(wire), &mut out).unwrap();
+    let mut reader = BufReader::new(out.as_slice());
+    let mut published = false;
+    let mut received_report = false;
+    let mut rejected_stale = false;
+    loop {
+        let message = read_lsp_frame(&mut reader);
+        if !published && message["method"] == "textDocument/publishDiagnostics" {
+            let item = &message["params"]["diagnostics"][0];
+            assert_eq!(item["data"]["quick_fix"], finding["quick_fix"]);
+            assert_eq!(item["range"]["start"], diag["span"]["utf16_start"]);
+            published = true;
+        }
+        if message["id"] == 2 {
+            assert!(published);
+            received_report = true;
+            assert_eq!(message["result"]["a11y_report"], ledger);
+            assert_eq!(message["result"]["diagnostics"][0], *diag);
+        }
+        if message["id"] == 3 {
+            assert!(received_report);
+            assert_eq!(message["error"]["code"], -32602);
+        }
+        if message["id"] == 4 {
+            assert_eq!(message["error"]["code"], wodget::lsp::rpc::REQUEST_FAILED);
+            rejected_stale = true;
+        }
+        if message["id"] == 5 {
+            assert!(rejected_stale);
+            assert_eq!(
+                message["result"]["a11y_report"]["tier1_static"]["violation_count"], 0,
+                "{message}"
+            );
+            break;
+        }
+    }
+    let fixed = app.replace(
+        "layout workspace;",
+        "layout workspace; style { .card { position: fixed; } }",
+    );
+    let css = tool(
+        "diagnose",
+        json!({"files_overlay":{"app.wodget":fixed},"strict_css":true}),
+    );
+    let invalid = fixed.replace("{bump()}", "{unknown_action()}");
+    let combined = tool(
+        "diagnose",
+        json!({"files_overlay":{"app.wodget":invalid},"strict_css":true}),
+    );
+    let issues = combined["diagnostics"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "STRICT_CSS_POSITION_FIXED"),
+        "{combined}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["severity"] == "error" && d["code"] != "STRICT_CSS_POSITION_FIXED"),
+        "{combined}"
+    );
+    fs::write(&file, &invalid).unwrap();
+    let cli = run(&["check", "app.wodget", "policy.json", "--strict-css"]);
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("STRICT_CSS_POSITION_FIXED"));
+    let summary = tool("compile_summary", json!({"strict_css":true,"target":"web"}));
+    assert_eq!(summary["error"]["code"], "STRICT_CSS_POSITION_FIXED");
+    fs::write(&file, &app).unwrap();
+    assert!(
+        css["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "STRICT_CSS_POSITION_FIXED"
+                && d["quick_fix"].as_str().unwrap().contains("overlay"))
+    );
+    for target in ["web", "wasm"] {
+        let denied = tool(
+            "compile_summary",
+            json!({"target":target,"require_wcag_aa":true}),
+        );
+        assert_eq!(
+            denied["error"]["code"], "A11Y_POSITIVE_TABINDEX",
+            "{denied}"
+        );
+    }
+    let incomplete = tool(
+        "diagnose",
+        json!({"a11y_report":true,"files_overlay":{"app.wodget":"app {"}}),
+    );
+    assert!(incomplete.get("a11y_report").is_none());
+    assert!(
+        incomplete["checks_skipped"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("a11y_report"))
+    );
+}
+
 fn lsp_frame(payload: &Value) -> String {
     let body = serde_json::to_string(payload).expect("serialize LSP payload");
     format!("Content-Length: {}\r\n\r\n{}", body.len(), body)
