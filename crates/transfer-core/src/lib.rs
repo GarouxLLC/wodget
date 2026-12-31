@@ -167,7 +167,8 @@ pub struct Usage {
 }
 
 struct Actor {
-    attempts: u64,
+    rows: u64,
+    attempts: BTreeMap<String, u64>,
     binding: Binding,
     spent: Usage,
     live: bool,
@@ -239,7 +240,8 @@ impl Broker {
             Actor {
                 binding,
                 spent: Usage::default(),
-                attempts: 0,
+                rows: 0,
+                attempts: BTreeMap::new(),
                 live: true,
             },
         );
@@ -277,7 +279,6 @@ impl Broker {
         if matches!(event, Retire) {
             return Ok(self.retire(owner));
         }
-        self.time(now)?;
         match &event {
             Picked(t, _)
             | Deliver(t, ..)
@@ -302,6 +303,18 @@ impl Broker {
             Dropped(f) if f.0.owner != owner => return Err(Refusal::Denied),
             _ => (),
         }
+        // The DOM may already have been mutated. A timeout must never
+        // downgrade a matching partial acknowledgement to a clean rollback.
+        let partial = match &event {
+            Commit(t, Frame::Partial) => self.actions.get(t).is_some_and(Execution::expects_frame),
+            Deliver(t, Frame::Partial, _) => self.delivering(*t),
+            _ => false,
+        };
+        let time = self.time(now);
+        if partial {
+            return Ok(self.retire(owner));
+        }
+        time?;
         if let Dropped(f) = event {
             return Ok(self.dropped(f));
         }

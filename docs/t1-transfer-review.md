@@ -49,6 +49,9 @@ Deployment must authenticate its inputs.
   Its empty `connect_src` set requires no network destinations.
 - Requirements and approval use version 3 with `transfer.local.v1`. The
   `actions` map pins each action's explicit await sites to its operations.
+  Awaiting actions must use `concurrency drop lifetime actor`. The checker
+  permits a single upload on each execution path, counting loops and taking
+  the maximum across mutually exclusive branches.
   Earlier draft approvals without these bindings must be reviewed again. The
   SHA-256 digest covers compact serialization of the typed plan in declaration
   order, with sorted map keys. The manifest includes the plan itself.

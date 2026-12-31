@@ -70,10 +70,10 @@ pub enum Outcome {
     Unknown(Correlation),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Correlation(u64, u64);
+pub struct Correlation(u64, usize, u64);
 impl Correlation {
     pub fn public_id(self) -> String {
-        format!("request-{}-{}", self.0, self.1)
+        format!("request-{}-{}-{}", self.0, self.1, self.2)
     }
 }
 
@@ -116,6 +116,8 @@ struct Grant {
 }
 #[derive(Clone)]
 struct Intent {
+    refusal: Option<Refusal>,
+    bad_clock: bool,
     correlation: Correlation,
     reserved_bytes: Option<u32>,
     arguments: u32,
@@ -169,6 +171,9 @@ impl Job {
 }
 
 impl Execution {
+    pub(super) fn expects_frame(&self) -> bool {
+        matches!(self.phase, Awaiting | Finishing | Rendering)
+    }
     pub(super) fn deadline(&self) -> u64 {
         self.intent
             .as_ref()
@@ -178,6 +183,14 @@ impl Execution {
     // Observing expiry or a bad clock permanently burns a live descriptor,
     // even if the caller supplies a different wall time on its next poll.
     pub(super) fn observe_time(&mut self, previous: Clock, now: Clock) {
+        if self.phase == Issued
+            && self.intent().kind == Kind::Prepare
+            && (now.monotonic < previous.monotonic
+                || now.unix.is_none()
+                || now.unix < previous.unix)
+        {
+            self.intent_mut().bad_clock = true;
+        }
         if let Some(g) = self.intent.as_mut().and_then(|i| i.grant.as_mut())
             && (now.monotonic < previous.monotonic
                 || now.unix < previous.unix
@@ -209,12 +222,16 @@ impl Execution {
     pub(super) fn invalidate(&mut self, file: File) {
         if let Some(i) = &mut self.intent
             && i.file == Some(file)
+            && i.refusal.is_none()
         {
             i.revoked = true
         }
     }
     pub(super) fn account(&self, u: &mut Usage) {
         if let Some(i) = &self.intent {
+            if i.refusal.is_some() {
+                return;
+            }
             if i.delegated {
                 u.reservations += 1;
                 if i.kind == Kind::Prepare || i.grant.is_some() {
@@ -318,13 +335,14 @@ impl Broker {
                 || self
                     .files
                     .get(&f)
-                    .is_some_and(|h| h.state == FileState::Candidate)
-                || kind != Kind::Release && !self.live(o, f))
+                    .is_some_and(|h| h.state == FileState::Candidate))
         {
             return Err(Refusal::Denied);
         }
-        let i = Intent {
-            correlation: Correlation(o.scope.public_namespace, 0),
+        let mut i = Intent {
+            refusal: None,
+            bad_clock: false,
+            correlation: Correlation(o.scope.public_namespace, 0, 0),
             reserved_bytes: None,
             arguments: v.argument_bytes,
             operation: v.operation.into(),
@@ -341,7 +359,13 @@ impl Broker {
             grant: None,
             revoked: false,
         };
-        self.check_capacity(o, &i, true)?;
+        // A legitimate but unavailable operation still commits the caller's
+        // segment and resumes its settled continuation. Reserve nothing.
+        i.refusal = if kind != Kind::Release && i.file.is_some_and(|f| !self.live(o, f)) {
+            Some(Refusal::Unavailable)
+        } else {
+            self.check_capacity(o, &i, true).err()
+        };
         Ok(i)
     }
 
@@ -351,7 +375,7 @@ impl Broker {
         }
         let b = &self.actors[&o].binding;
         let bytes = i.file.map_or(0, |f| self.files[&f].bytes);
-        if i.kind == Kind::Read && bytes > b.read.as_ref().unwrap().max_bytes
+        if i.kind == Kind::Read && bytes > b.read.as_ref().unwrap().file_bytes
             || i.kind.body() && bytes > i.step(b).unwrap().request_bytes
         {
             return Err(Refusal::Budget);
@@ -379,6 +403,9 @@ impl Broker {
     fn authorize(&self, o: Owner, i: &Intent, guard: Authority, acquire: bool) -> Result<()> {
         let b = &self.actors[&o].binding;
         let step = i.step(b);
+        if i.kind == Kind::Prepare && self.clock.unix.is_none() {
+            return Err(Refusal::Unavailable);
+        }
         if guard.plan != b.plan
             || guard.context != i.context
             || guard.step != step.map_or(b.plan, |s| s.fingerprint)
@@ -481,7 +508,8 @@ impl Broker {
             (Kind::Prepare, Evidence::Prepared(d)) => {
                 let wall = self.clock.unix.ok_or(Refusal::Unavailable)?;
                 let remaining = d.expires_unix.checked_sub(wall).ok_or(Refusal::Protocol)?;
-                if d.prepare != t
+                if i.bad_clock
+                    || d.prepare != t
                     || d.request_id != i.correlation.public_id()
                     || d.bytes != self.files[&i.file.unwrap()].bytes
                     || d.target != b.network[&i.operation][1].fingerprint
@@ -611,16 +639,28 @@ impl Broker {
             | (Rendering, Commit(_, Frame::Rejected) | Fault(_)) => return Ok(self.retire(t.owner)),
             (Awaiting | Finishing, Commit(_, Frame::Rejected)) => self.recover(t, &mut a, next),
             (Awaiting, Commit(_, Frame::Accepted)) => {
-                let actor = self.actors.get_mut(&t.owner).unwrap();
-                actor.attempts = actor.attempts.checked_add(1).ok_or(Refusal::Exhausted)?;
-                a.intent_mut().correlation =
-                    Correlation(t.owner.scope.public_namespace, actor.attempts);
                 a.intent_mut().attempt = next;
                 a.uploaded |= matches!(a.intent().kind, Kind::Prepare | Kind::Direct);
-                if a.intent().kind == Kind::Release {
+                if let Some(reason) = a.intent().refusal {
+                    self.settle(&mut a, Outcome::Failed(reason), next)
+                } else if a.intent().kind == Kind::Release {
                     self.release(a.intent().file.unwrap());
                     self.settle(&mut a, Outcome::Returned, next)
                 } else {
+                    if a.intent().kind.writes() {
+                        let actor = self.actors.get_mut(&t.owner).unwrap();
+                        let name = &a.intent().operation;
+                        let port = actor
+                            .binding
+                            .network
+                            .keys()
+                            .position(|n| n == name)
+                            .unwrap();
+                        let count = actor.attempts.entry(name.clone()).or_default();
+                        *count = count.checked_add(1).ok_or(Refusal::Exhausted)?;
+                        a.intent_mut().correlation =
+                            Correlation(t.owner.scope.public_namespace, port, *count);
+                    }
                     a.phase = Ready;
                     Delta::observe(Observation::Ready(next))
                 }

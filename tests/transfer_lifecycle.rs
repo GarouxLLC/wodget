@@ -117,3 +117,33 @@ fn public_row_id_requires_an_approved_text_projection() {
             .row_ids
     );
 }
+
+#[test]
+fn review_checks_every_execution_path_before_admission() {
+    let call = r#"await settled result=upload_document(UploadRequest{file:item.file,document_id:"document-17"});"#;
+    assert!(SOURCE.contains(call));
+    let first = call.replace("result=", "prior=");
+    for s in [
+        SOURCE.replace(call, &format!("{first} {call}")),
+        SOURCE.replace(
+            call,
+            &format!(r#"for pass in ["one","two"] limit 2 {{ {first} }} {call}"#),
+        ),
+        SOURCE.replace("concurrency drop", "concurrency queue"),
+        SOURCE.replace("lifetime actor", "lifetime scope"),
+    ] {
+        let p = parser::parse(&s).unwrap();
+        let Err(d) = transfer::requirements(&p, POLICY, PLAN) else {
+            panic!("accepted unsupported action")
+        };
+        assert_eq!(d.code, "TRANSFER_ACTION");
+    }
+    let end = SOURCE.find("          match(result)").unwrap();
+    let close = SOURCE[end..].find("\n          }").unwrap() + end + "\n          }".len();
+    let s = format!(
+        "{} if (item.size == 1) {{ {first} }} else {{ {call} }} {}",
+        SOURCE[..end].replace(call, ""),
+        &SOURCE[close..]
+    );
+    checked(&s, POLICY, PLAN);
+}

@@ -82,12 +82,14 @@ fn config(delegated: bool) -> Binding {
         }),
         release: Some("dispose".into()),
         read: Some(TextRule {
+            file_bytes: 10,
             operation: "read".into(),
             max_bytes: 10,
             max_units: Some(6),
             timeout: 5,
         }),
         save: Some(TextRule {
+            file_bytes: 10,
             operation: "save".into(),
             max_bytes: 10,
             max_units: Some(6),
@@ -244,6 +246,16 @@ impl Test {
         quiet(self.send(Event::Commit(frame, Frame::Accepted)));
         t
     }
+    fn refused(&mut self, run: Ticket, op: &str, f: File, reason: Refusal) {
+        let before = self.broker.usage(None);
+        let frame = self.next(stage(run, op, Some(f)));
+        assert_eq!(self.broker.usage(None), before);
+        let done = self.next(Event::Commit(frame, Frame::Accepted));
+        quiet(self.send(Event::Commit(frame, Frame::Accepted)));
+        assert_eq!(self.finish(done), Outcome::Failed(reason));
+        quiet(self.send(Event::Resume(done)));
+        assert_eq!(self.broker.usage(None), before);
+    }
     fn issue(&mut self, t: Ticket, k: Kind) -> Ticket {
         let res = self.next(Event::Reserve(t, auth(k)));
         let Some(Command::Issue(cmd)) = self.send(Event::Issue(res, auth(k))).command else {
@@ -376,11 +388,7 @@ fn single_use_order_replay_and_cumulative_body_budget() {
         assert_eq!(h.requests, steps.repeat(2));
         assert_eq!(h.broker.usage(None), h.broker.usage(Some(h.owner)));
         let t = h.next(Event::Begin("send"));
-        assert!(matches!(
-            h.broker
-                .apply(h.time, h.owner, stage(t, "upload", Some(file))),
-            Err(Refusal::Budget)
-        ));
+        h.refused(t, "upload", file, Refusal::Budget);
     }
 }
 
@@ -473,13 +481,12 @@ fn replace_while_issued_and_release_while_reserved() {
     assert!(h.broker.poll(h.time).unwrap().is_none());
     assert!(matches!(h.finish(settled), Outcome::Unknown(_)));
     let run = h.next(Event::Begin("send"));
-    assert!(matches!(
-        h.broker
-            .apply(h.time, h.owner, stage(run, "upload", Some(new))),
-        Err(Refusal::Budget)
-    ));
+    h.refused(run, "upload", new, Refusal::Budget);
     quiet(h.send(Event::Aborted(issued)));
     h.drop_file(f);
+    let run = h.next(Event::Begin("send"));
+    h.refused(run, "upload", f, Refusal::Unavailable);
+    let run = h.next(Event::Begin("send"));
     let frame = h.next(stage(run, "upload", Some(new)));
     let ready = h.next(Event::Commit(frame, Frame::Accepted));
     let reserved = h.next(Event::Reserve(ready, auth(Kind::Direct)));
@@ -660,11 +667,7 @@ fn actor_and_mount_ledgers_and_teardown() {
             .apply(h.time, second, stage(run, "upload", Some(f)))
             .is_err()
     );
-    assert!(matches!(
-        h.broker
-            .apply(h.time, second, stage(run, "upload", Some(g))),
-        Err(Refusal::Budget)
-    ));
+    h.refused(run, "upload", g, Refusal::Budget);
     assert_eq!(h.broker.usage(Some(second)).bodies, 0);
     assert_eq!(h.broker.usage(Some(first)).bytes, 10);
     assert_eq!(h.broker.usage(None).bytes, 20);
@@ -721,10 +724,7 @@ fn read_is_charged_once_and_save_needs_fresh_activation() {
     let done = h.next(success(&h.broker, issued, Kind::Read));
     assert_eq!(h.finish(done), Outcome::Returned);
     let run = h.next(Event::Begin("load"));
-    assert!(matches!(
-        h.broker.apply(h.time, h.owner, stage(run, "read", Some(f))),
-        Err(Refusal::Budget)
-    ));
+    h.refused(run, "read", f, Refusal::Budget);
     let save = |n, name| Event::Save {
         operation: "save",
         gesture: gesture(n),
@@ -870,4 +870,123 @@ fn provisional_release_and_cancelled_commit_cannot_publish_work() {
     let frame = h.next(stage(remove, "dispose", Some(f)));
     let _ = h.send(Event::Commit(frame, Frame::Accepted));
     assert!(!h.broker.live(h.owner, f));
+}
+
+#[test]
+fn partial_application_wins_over_expiry() {
+    for time in [0, 1, 2] {
+        for selection in [false, true] {
+            let mut h = Test::new(false);
+            let (frame, deadline) = if selection {
+                (h.offer(&[candidate(10)]).0, 12)
+            } else {
+                let f = h.file();
+                let run = h.next(Event::Begin("send"));
+                (h.next(stage(run, "upload", Some(f))), 60)
+            };
+            h.time = clock(deadline - 1 + time);
+            let event = if selection {
+                Event::Deliver(frame, Frame::Partial, &[])
+            } else {
+                Event::Commit(frame, Frame::Partial)
+            };
+            assert!(matches!(h.send(event).command, Some(Command::Remount(_))));
+            assert!(
+                h.broker
+                    .apply(h.time, h.owner, Event::Begin("send"))
+                    .is_err()
+            );
+            assert!(h.requests.is_empty());
+        }
+    }
+}
+
+#[test]
+fn unrelated_activity_does_not_change_public_ids() {
+    let observe = |noise| {
+        let mut h = Test::new(true);
+        if noise {
+            let first = h.owner;
+            h.owner = h.broker.bind(scope(2), config(true)).unwrap();
+            h.file();
+            h.owner = first;
+        }
+        let (ticket, mut rows) = h.offer(&[candidate(10)]);
+        let row = rows.pop().unwrap();
+        let _ = h.send(Event::Deliver(ticket, Frame::Accepted, &[row.file]));
+        if noise {
+            let run = h.next(Event::Begin("load"));
+            let frame = h.next(stage(run, "read", Some(row.file)));
+            let committed = h.next(Event::Commit(frame, Frame::Accepted));
+            let done = h.next(Event::Cancel(committed));
+            assert_eq!(h.finish(done), Outcome::Cancelled);
+        }
+        let ready = h.ready(row.file);
+        (
+            row.selection_id.unwrap(),
+            h.broker.request_id(ready).unwrap(),
+        )
+    };
+    assert_eq!(observe(false), observe(true));
+}
+
+#[test]
+fn prepare_clock_discontinuity_cannot_install_a_descriptor() {
+    for wall in [None, Some(995)] {
+        let mut h = Test::new(true);
+        let f = h.file();
+        let ready = h.ready(f);
+        let issued = h.issue(ready, Kind::Prepare);
+        h.time = Clock {
+            monotonic: 1,
+            unix: wall,
+        };
+        assert!(h.broker.poll(h.time).unwrap().is_none());
+        h.time = clock(2);
+        let done = h.next(success(&h.broker, issued, Kind::Prepare));
+        assert!(matches!(h.finish(done), Outcome::Unknown(_)));
+        assert_eq!(h.broker.usage(None).grants, 0);
+        assert_eq!(h.requests, [Kind::Prepare]);
+    }
+}
+
+#[test]
+fn physical_and_decoded_read_limits_are_independent() {
+    for (physical, decoded, units, expected) in [
+        (10, 7, 6, Outcome::Returned),
+        (9, 7, 6, Outcome::Failed(Refusal::Budget)),
+        (10, 10, 6, Outcome::Failed(Refusal::Protocol)),
+        (10, 7, 7, Outcome::Failed(Refusal::Protocol)),
+    ] {
+        let mut b = config(false);
+        let read = b.read.as_mut().unwrap();
+        read.file_bytes = physical;
+        read.max_bytes = 7;
+        let mut h = Test::from_binding(b);
+        let f = h.file();
+        let run = h.next(Event::Begin("load"));
+        let frame = h.next(stage(run, "read", Some(f)));
+        let next = h.next(Event::Commit(frame, Frame::Accepted));
+        let done = if physical < 10 {
+            next
+        } else {
+            let issued = h.issue(next, Kind::Read);
+            h.next(Event::Reply(
+                issued,
+                Reply::Success {
+                    status: 0,
+                    bytes: 10,
+                    evidence: Evidence::Text {
+                        utf8: decoded,
+                        utf16: units,
+                    },
+                },
+            ))
+        };
+        assert_eq!(h.finish(done), expected);
+        assert_eq!(
+            h.broker.usage(None).read_bytes,
+            if physical < 10 { 0 } else { 10 }
+        );
+    }
 }

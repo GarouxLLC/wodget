@@ -20,6 +20,9 @@ noninterference claim.
   private step. The actor and mount share the same charged entries.
   Cancellation preserves evidence for possible writes. Release invalidates
   aliases immediately and retains the physical charge through disposal.
+  Public counters are separate from private tickets. A matching partial
+  render retires the owner even at expiry. Expected budget and liveness
+  refusals settle only after the segment commits.
   Tests use synthetic facts and a command recorder. No runtime transport,
   host authentication, server authorization or proof is supplied here.
 

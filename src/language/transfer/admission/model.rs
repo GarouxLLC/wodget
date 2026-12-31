@@ -47,7 +47,7 @@ pub(super) fn lower(r: Requirements) -> Result<Binding, Diagnostic> {
         attempt_seconds: 120,
         grant_seconds: 0,
     };
-    let text = |operation: &str, ty: &str, timeout: u32| {
+    let text = |operation: &str, ty: &str, file_bytes: u32, timeout: u32| {
         let Some(Scalar::Text {
             max_utf8_bytes,
             max_utf16_units,
@@ -56,6 +56,7 @@ pub(super) fn lower(r: Requirements) -> Result<Binding, Diagnostic> {
             return Err(invalid());
         };
         Ok(TextRule {
+            file_bytes,
             operation: operation.into(),
             max_bytes: u32::try_from(*max_utf8_bytes).map_err(|_| invalid())?,
             max_units: max_utf16_units
@@ -100,7 +101,12 @@ pub(super) fn lower(r: Requirements) -> Result<Binding, Diagnostic> {
                 limits,
                 ..
             } => {
-                binding.read = Some(text(read, text_type, limits.read_timeout_seconds)?);
+                binding.read = Some(text(
+                    read,
+                    text_type,
+                    limits.max_file_bytes,
+                    limits.read_timeout_seconds,
+                )?);
                 binding.limits.read_bytes = limits.max_read_bytes;
                 binding.limits.reads = limits.max_concurrent_reads;
             }
@@ -110,7 +116,12 @@ pub(super) fn lower(r: Requirements) -> Result<Binding, Diagnostic> {
                 limits,
                 ..
             } => {
-                binding.save = Some(text(save, text_type, limits.cleanup_seconds)?);
+                binding.save = Some(text(
+                    save,
+                    text_type,
+                    limits.max_save_bytes,
+                    limits.cleanup_seconds,
+                )?);
                 binding.limits.save_bytes = limits.max_save_bytes;
                 binding.limits.urls = limits.max_urls;
             }

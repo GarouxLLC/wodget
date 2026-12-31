@@ -468,6 +468,26 @@ impl Analysis<'_> {
     }
 }
 
+// Sequential statements add. Mutually exclusive branches take the maximum.
+// Stop counting at two, including loops, without unrolling author code.
+fn uploads(body: &[Statement], policy: &Policy) -> usize {
+    body.iter()
+        .map(|s| match s {
+            Statement::Await { operation, .. } => {
+                usize::from(matches!(policy.ports[operation].kind, Kind::Upload { .. }))
+            }
+            Statement::Match { arms, .. } => arms
+                .iter()
+                .map(|arm| uploads(&arm.body, policy))
+                .max()
+                .unwrap_or(0),
+            Statement::If { yes, no, .. } => uploads(yes, policy).max(uploads(no, policy)),
+            Statement::For { body, limit, .. } => uploads(body, policy) * (*limit).min(2),
+            _ => 0,
+        })
+        .fold(0, |n, count| (n + count).min(2))
+}
+
 pub(super) fn analyze(
     ir: &Resolved,
     policy: &Policy,
@@ -494,6 +514,20 @@ pub(super) fn analyze(
         a.graph
             .add(&format!("status:{}", action.name), &Inputs::new(), &guard)?;
         a.statements(action, &action.body, guard)?;
+        if a.sites.contains_key(&action.name) {
+            if action.concurrency != crate::ast::Concurrency::Drop
+                || action.lifetime != crate::ast::Lifetime::Actor
+            {
+                return Err(err(
+                    "TRANSFER_ACTION",
+                    "transfer awaits require concurrency drop lifetime actor",
+                )
+                .at_span(action.span));
+            }
+            if uploads(&action.body, policy) > 1 {
+                return Err(err("TRANSFER_ACTION", "at most one upload may execute per action. Start a fresh action for another upload").at_span(action.span));
+            }
+        }
     }
     if !a.graph.calls.iter().eq(policy.ports.keys()) {
         return Err(err(

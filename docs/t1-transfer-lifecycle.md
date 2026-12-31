@@ -36,6 +36,12 @@ They do not authenticate a caller, issue a runtime grant or open a network path.
    control awaits may follow in fresh segments. A recovery render observes
    cleared pending state while its execution slot stays fenced until its
    acknowledgement. Partial application retires the owner.
+   A matching partial acknowledgement takes priority over due timers.
+   A stale same-owner reference or exhausted capacity stages a refusal
+   without acquiring any permit. Acceptance resumes the settled continuation
+   with failure. Foreign or provisional handles remain protocol violations.
+   Apply the physical file limit before read, then the named text bounds
+   after removing one leading UTF-8 BOM. Charge all original bytes.
 4. At reserve and issue, supply the current complete plan digest, step
    fingerprint, argument context and encoded request size. The fingerprint
    covers the normalized step, including destination, credentials and
@@ -45,6 +51,9 @@ They do not authenticate a caller, issue a runtime grant or open a network path.
 5. A delegated preparation ticket indexes one private descriptor. Keep
    signed material outside the model. Report the decoded staging key,
    approved target fingerprint, file length, echoed request ID and expiry.
+   Fail closed on clock discontinuity from prepare issue through consumption.
+   Use a separate serial per operation in the public actor namespace.
+   Row IDs use a separate actor-local counter. Neither ID uses ticket serials.
    `request_id` is available only at prepare and confirm. The body command
    consumes the reference. Discard unaccepted replies immediately and obey
    `DiscardDescriptor` on abandonment. Dropping a grant cannot revoke a URL

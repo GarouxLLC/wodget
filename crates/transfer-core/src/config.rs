@@ -59,6 +59,7 @@ pub struct PickerRule {
 
 pub struct TextRule {
     pub operation: String,
+    pub file_bytes: u32,
     pub max_bytes: u32,
     pub max_units: Option<u32>,
     pub timeout: u32,
@@ -127,6 +128,7 @@ impl Binding {
         let text = |t: &TextRule| {
             !t.operation.is_empty()
                 && t.max_bytes > 0
+                && t.max_bytes <= t.file_bytes
                 && t.max_units != Some(0)
                 && (1..=120).contains(&t.timeout)
         };
@@ -145,12 +147,17 @@ impl Binding {
                     || !(1..=120).contains(&p.timeout)
             })
             || self.read.as_ref().is_some_and(|r| {
-                !text(r) || self.picker.is_none() || r.max_bytes > self.limits.read_bytes
+                !text(r)
+                    || self
+                        .picker
+                        .as_ref()
+                        .is_none_or(|p| r.file_bytes > p.file_bytes)
+                    || r.file_bytes > self.limits.read_bytes
             })
             || self
                 .save
                 .as_ref()
-                .is_some_and(|s| !text(s) || s.max_bytes > self.limits.save_bytes)
+                .is_some_and(|s| !text(s) || s.file_bytes > self.limits.save_bytes)
             || (self.release.is_some() && self.picker.is_none())
         {
             return false;

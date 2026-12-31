@@ -168,9 +168,16 @@ impl Broker {
         if self.serial.checked_add(offered.len() as u64 + 1).is_none() {
             return Ok(self.end_pick(Selection::Failed(Refusal::Exhausted)));
         }
+        let first = self.actors[&t.owner].rows;
+        if ids {
+            let Some(last) = first.checked_add(offered.len() as u64) else {
+                return Ok(self.end_pick(Selection::Failed(Refusal::Exhausted)));
+            };
+            self.actors.get_mut(&t.owner).unwrap().rows = last;
+        }
         let ticket = self.mint(t.owner)?;
         let mut rows = Vec::new();
-        for f in offered {
+        for (offset, f) in offered.iter().enumerate() {
             let id = self.mint(t.owner)?;
             let file = File(id);
             self.files.insert(
@@ -182,7 +189,13 @@ impl Broker {
             );
             rows.push(Row {
                 file,
-                selection_id: ids.then(|| format!("row-{}", id.serial)),
+                selection_id: ids.then(|| {
+                    format!(
+                        "row-{}-{}",
+                        t.owner.scope.public_namespace,
+                        first + offset as u64 + 1
+                    )
+                }),
             });
         }
         self.picker = Some(Picker {
@@ -227,12 +240,14 @@ impl Broker {
         }
     }
 
-    pub(super) fn deliver(&mut self, t: Ticket, frame: Frame, retained: &[File]) -> Result<Delta> {
-        if !self
-            .picker
+    pub(super) fn delivering(&self, t: Ticket) -> bool {
+        self.picker
             .as_ref()
             .is_some_and(|p| p.ticket == t && p.delivering)
-        {
+    }
+
+    pub(super) fn deliver(&mut self, t: Ticket, frame: Frame, retained: &[File]) -> Result<Delta> {
+        if !self.delivering(t) {
             return Ok(Delta::default());
         }
         if frame == Frame::Partial {
