@@ -26,6 +26,7 @@ pub const WIR_CONV_VERSION: u32 = 9;
 pub const WIR_CAP_TABLE_VERSION: u32 = 10;
 pub const WIR_LAYOUT_VERSION: u32 = 11;
 pub const WIR_STORE_SCHEMA_VERSION: u32 = 12;
+pub const WIR_FORMATTING_VERSION: u32 = 13;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -100,6 +101,7 @@ struct BinWriter {
     type_table_index: HashMap<Vec<u8>, u32>,
     named_type_index: HashMap<(u8, String), u32>,
     uses_zone_tables: bool,
+    needs_v13: bool,
 }
 
 impl BinWriter {
@@ -112,6 +114,7 @@ impl BinWriter {
             type_table_index: HashMap::new(),
             named_type_index: HashMap::new(),
             uses_zone_tables: false,
+            needs_v13: false,
         }
     }
 
@@ -234,7 +237,10 @@ impl BinWriter {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
         let mut out = Vec::with_capacity(13 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        if needs_v12 {
+        if self.needs_v13 {
+            out.extend_from_slice(&WIR_FORMATTING_VERSION.to_le_bytes());
+            out.push(u8::from(profile == super::ValueProfile::Complete));
+        } else if needs_v12 {
             out.extend_from_slice(&WIR_STORE_SCHEMA_VERSION.to_le_bytes());
             out.push(u8::from(profile == super::ValueProfile::Complete));
         } else if needs_v11 {
@@ -458,7 +464,6 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     && matches!(ty.as_str(), "Zone" | "CurrencyCode")
                 {
                     if ty == "Zone" {
-                        w.uses_zone_tables = true;
                         "split_zone"
                     } else {
                         "split_currency"
@@ -493,7 +498,11 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     unreachable!("typed arithmetic")
                 };
                 w.str(&format!("$exact:{name}:{alias}"))?;
-            } else if matches!(name.as_str(), "replace" | "trim_start" | "trim_end") {
+            } else if matches!(name.as_str(), "replace" | "trim_start" | "trim_end")
+                || (matches!(name.as_str(), "trim" | "lower_ascii" | "upper_ascii")
+                    && ctx.program.native_profile
+                    && matches!(&expr.ty, ast::Type::Record(n) if nominal_formatting_type(n)))
+            {
                 let (key, default, alias) = match &expr.ty {
                     ast::Type::Record(n) => (
                         "named_text_bytes",
@@ -519,6 +528,16 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                 let arg_ty = args.first().map(|a| &a.ty).unwrap_or(&ast::Type::Null);
                 let idx = w.intern_type_spec(arg_ty, ctx)?;
                 w.str(&format!("$encode_json:{idx}:{scalar_name}"))?;
+            } else if name == "format_currency" {
+                let limit = limits
+                    .get("formatting_fraction")
+                    .copied()
+                    .unwrap_or(crate::limits::DEFAULT.formatting_fraction);
+                let bytes = limits
+                    .get("text_bytes")
+                    .copied()
+                    .unwrap_or(crate::limits::DEFAULT.text_bytes);
+                w.str(&format!("$currency:{limit}:{bytes}"))?;
             } else {
                 if name.starts_with("$date_zone:")
                     || name.starts_with("$instant_zone:")
@@ -817,6 +836,13 @@ fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Resul
             }
             w.opt(binding.as_ref(), |w, b| {
                 w.str(&b.property)?;
+                if w.needs_v13 {
+                    let scalar = match &b.value.ty {
+                        ast::Type::Record(name) if nominal_formatting_type(name) => Some(name),
+                        _ => None,
+                    };
+                    w.opt(scalar, |w, name| w.str(name))?;
+                }
                 w.slice(&b.path, |w, p| w.str(p))?;
                 encode_expr(w, ctx, &b.value)
             })?;
@@ -2073,6 +2099,7 @@ struct ActorSliceRefs {
 /// Pre-indexed `BTreeMap` lookup tables built once per program to avoid
 /// repeated linear `.iter().find(...)` scans during per-actor WIR slicing.
 pub(crate) struct ProgramIndex<'a> {
+    isolation_version: u32,
     records: BTreeMap<&'a str, &'a ast::Record>,
     unions: BTreeMap<&'a str, &'a ast::Union>,
     functions: BTreeMap<&'a str, (usize, &'a ir::Function)>,
@@ -2082,8 +2109,11 @@ pub(crate) struct ProgramIndex<'a> {
 }
 
 impl<'a> ProgramIndex<'a> {
-    pub(crate) fn new(program: &'a ast::Program, ir_program: &'a ir::Program) -> Self {
+    pub(crate) fn new(checked: &'a Checked<'_>) -> Self {
+        let program = &checked.program;
+        let ir_program = &checked.ir;
         Self {
+            isolation_version: isolation_version(checked),
             records: program
                 .records
                 .iter()
@@ -2573,7 +2603,7 @@ fn encode_wir_inner<'a>(
     functions: &[&ir::Function],
     allowed_scalars: Option<&BTreeSet<String>>,
     force_v11: bool,
-    force_v12: bool,
+    isolation_version: Option<u32>,
 ) -> Result<Vec<u8>, Diagnostic> {
     let mut w = BinWriter::new();
     let ctx = EncodeCtx {
@@ -2601,13 +2631,37 @@ fn encode_wir_inner<'a>(
     .filter(|(name, _)| !base_names.contains(name.as_str()))
     .collect();
     w.usize_u32(base_scalars.len() + extra_scalars.len())?;
-    for (name, spec) in base_scalars {
+    // All isolated slices must advertise one version, even when a sibling
+    // actor is the only user of formatting types.
+    w.needs_v13 = isolation_version == Some(WIR_FORMATTING_VERSION)
+        || (program.native_profile
+            && (base_scalars
+                .iter()
+                .any(|(name, _)| nominal_formatting_type(name))
+                || extra_scalars
+                    .iter()
+                    .any(|(name, _)| nominal_formatting_type(name))));
+    for (name, spec) in base_scalars
+        .into_iter()
+        .chain(extra_scalars.iter().map(|(name, spec)| (name, spec)))
+    {
         w.str(name)?;
-        encode_scalar(&mut w, spec)?;
-    }
-    for (name, spec) in &extra_scalars {
-        w.str(name)?;
-        encode_scalar(&mut w, spec)?;
+        match name.as_str() {
+            "CurrencyCode" if program.native_profile => {
+                w.u8(8);
+            }
+            "Zone" if program.native_profile => {
+                w.u8(9);
+                // Constructors need the allowlist even without time formatting.
+                // Keep transitions out of parse-only programs.
+                let zones = tables.into_iter().flat_map(|t| t.zones.keys());
+                w.usize_u32(tables.map_or(0, |t| t.zones.len()))?;
+                for zone in zones {
+                    w.str(zone)?;
+                }
+            }
+            _ => encode_scalar(&mut w, spec)?,
+        }
     }
 
     // 2. operations: Vec<OpSpec> (WIR1 v5 includes checked output_type & item_type)
@@ -2763,7 +2817,7 @@ fn encode_wir_inner<'a>(
         w.f64(max)?;
     }
 
-    let needs_v12 = force_v12;
+    let needs_v12 = isolation_version.is_some() || w.needs_v13;
     let needs_v11 = needs_v12
         || force_v11
         || !program.layout_nodes.is_empty()
@@ -2889,7 +2943,7 @@ pub fn encode_wir(
         &functions,
         None,
         false,
-        false,
+        None,
     )
 }
 
@@ -2937,11 +2991,11 @@ pub(super) fn encode_with_profile(
         &functions,
         None,
         false,
-        false,
+        None,
     )
 }
 
-/// Encodes an isolated `WIR1` v12 binary slice containing ONLY Actor `actor_idx`,
+/// Encodes an isolated `WIR1` binary slice containing ONLY Actor `actor_idx`,
 /// ONLY the `data_stores` that Actor `actor_idx` reads (with exact per-field
 /// `TypeSpec` schemas for `deliver_store_update`), ONLY the `operations`
 /// referenced by Actor `actor_idx` (with peer query names stripped from
@@ -2958,7 +3012,7 @@ pub fn encode_actor_slice(
     value_profile: super::ValueProfile,
     actor_idx: usize,
 ) -> Result<Vec<u8>, Diagnostic> {
-    let index = ProgramIndex::new(&checked.program, &checked.ir);
+    let index = ProgramIndex::new(checked);
     encode_actor_slice_with_index(checked, policy, value_profile, actor_idx, &index)
 }
 
@@ -3075,11 +3129,52 @@ pub(crate) fn encode_actor_slice_with_index(
         &filtered_fns,
         Some(&refs.scalars),
         true,
-        true,
+        Some(index.isolation_version),
     )
 }
 
-/// Encodes an isolated `WIR1` v12 binary slice for Actor `actor_idx` using the
+fn nominal_formatting_type(name: &str) -> bool {
+    matches!(name, "Zone" | "CurrencyCode")
+}
+
+pub(super) fn isolation_version(checked: &Checked<'_>) -> u32 {
+    if checked.formatting.is_none() {
+        return WIR_STORE_SCHEMA_VERSION;
+    }
+    // Rounding and the other UIX formatting types alone need no new tags.
+    // Scan once per bundle, before pruning unrelated actors from each slice.
+    let scalars = collect_conversion_builtin_scalars(
+        &checked.ir,
+        &checked.program,
+        &checked.ir.actors,
+        &checked
+            .authority
+            .operations
+            .iter()
+            .map(|(name, op)| {
+                (
+                    name.as_str(),
+                    op.kind,
+                    op.invalidates.as_slice(),
+                    &op.output,
+                )
+            })
+            .collect::<Vec<_>>(),
+        &checked.program.data.iter().collect::<Vec<_>>(),
+        &checked.ir.functions.iter().collect::<Vec<_>>(),
+    );
+    if scalars
+        .keys()
+        .chain(checked.ir.scalars.keys())
+        .any(|name| nominal_formatting_type(name))
+    {
+        WIR_FORMATTING_VERSION
+    } else {
+        WIR_STORE_SCHEMA_VERSION
+    }
+}
+
+/// Encodes an isolated `WIR1` binary slice for Actor `actor_idx` using the
 /// program's admitted [`ValueProfile`].
 pub fn encode_actor_slice_default(
     checked: &Checked<'_>,

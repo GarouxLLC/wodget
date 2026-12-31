@@ -601,6 +601,8 @@ pub struct WasmManifest {
     pub target: String,
     pub profile: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<crate::check::DocumentPolicy>,
     pub layout: String,
     pub base_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2452,6 +2454,7 @@ pub(crate) fn derive_slice_wir_header(
 fn policy_from_checked(checked: &Checked<'_>) -> Policy {
     Policy {
         formatting: None,
+        document: checked.program.document.clone(),
         scalars: checked.authority.scalars.as_ref().clone(),
         unions: checked.authority.unions.as_ref().clone(),
         schema_version: checked.authority.schema_version,
@@ -3904,7 +3907,7 @@ pub fn build_manifest(
         ActorIsolationMode::Shared
     };
     let wir_version = match actor_isolation {
-        ActorIsolationMode::PerActor => Some(super::ir_encode::WIR_STORE_SCHEMA_VERSION),
+        ActorIsolationMode::PerActor => Some(super::ir_encode::isolation_version(checked)),
         ActorIsolationMode::NotApplicable => None,
         ActorIsolationMode::Shared => super::ir_encode::encode_with_profile(checked, value_profile)
             .ok()
@@ -4129,6 +4132,7 @@ pub(crate) fn build_manifest_checked(
         },
         profile: profile_str(checked).to_owned(),
         title: checked.program.title.clone(),
+        document: checked.program.document.clone(),
         layout: checked.program.layout.clone(),
         base_path: base.as_str().to_owned(),
         actor_isolation: Some(actor_isolation),

@@ -494,6 +494,7 @@ mod tests {
         let linked = crate::language::modules::link("app.wodget", &sources).unwrap();
         let policy = Policy {
             formatting: None,
+            document: None,
             scalars: BTreeMap::new(),
             unions: BTreeMap::new(),
             schema_version: POLICY_SCHEMA_VERSION,

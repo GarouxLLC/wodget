@@ -1,6 +1,9 @@
 //! Real browser input, accessible names and scoped layout on each retained path.
 use super::*;
 
+#[path = "locale.rs"]
+mod locale;
+
 const SCOPED: &str = include_str!("../../../../fixtures/language/workflows/scoped.wodget");
 
 #[test]

@@ -116,12 +116,14 @@
             if (vrRec && vrRec.lid) dispatchJsonEventForActor(ownerActor, vrRec.lid, { issues: [{ index: 0, code: 'value_rejected' }] });
             return;
           }
-          el._invalidDraft = false;
+          // A separate change handler cannot clear a rejected bound input.
+          if (el._invalidDraft !== 'binding') el._invalidDraft = false;
         }
         const prevEvent = activeNativeEvent;
         if (ev === 'click') activeNativeEvent = e;
         try {
           const res = dispatchActorEvent(slotEx, encodeDomEvent(lid, ev, flags, e));
+          if (flags & 4) el._invalidDraft = res.rc < 0 || (res.rc & 4) ? 'binding' : false;
           if (res.rc >= 0) {
             if ((res.rc & 1) && !e.defaultPrevented) { e.preventDefault(); stats.syncPreventCount += 1; }
             if (res.rc & 2) e.stopPropagation();

@@ -2173,17 +2173,19 @@ fn a_long_member_name_is_cut_and_the_position_of_the_member_is_kept() {
     let error = Policy::from_json(&text).unwrap_err();
     assert_eq!(error.code, "POLICY", "{error}");
     let shown = format!(
-        "unknown field `x\\u{{60}}\\u{{a}}{}...({} more characters)`, expected one of `formatting`",
+        "unknown field `x\\u{{60}}\\u{{a}}{}...({} more characters)`, expected one of ",
         "y".repeat(removed::MAX_NAME_CHARACTERS - 3),
         350 + 3 - removed::MAX_NAME_CHARACTERS
     );
-    assert!(error.message.starts_with(&shown), "{error}");
-    assert!(
-        error
-            .message
-            .ends_with(&format!("`providers` at line 1 column {column}")),
-        "{error}"
-    );
+    // The order of policy fields can change as the schema evolves.
+    let fields = error
+        .message
+        .strip_prefix(&shown)
+        .and_then(|tail| tail.strip_suffix(&format!(" at line 1 column {column}")))
+        .unwrap_or_else(|| panic!("{error}"));
+    for field in ["`document`", "`formatting`", "`providers`"] {
+        assert!(fields.split(", ").any(|name| name == field), "{error}");
+    }
     assert!(!error.message.chars().any(char::is_control), "{error}");
 }
 

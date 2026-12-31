@@ -125,6 +125,8 @@ pub struct Program {
     pub(crate) generic_statistics: Vec<super::generics::Statistics>,
     #[serde(skip)]
     pub(crate) formatting: Option<std::sync::Arc<super::formatting::Prepared>>,
+    #[serde(skip)]
+    pub(crate) document: Option<super::document::DocumentPolicy>,
     pub behaviors: Vec<Behavior>,
     pub queries: Vec<QueryDefinition>,
     pub scalars: std::collections::BTreeMap<String, crate::values::Scalar>,

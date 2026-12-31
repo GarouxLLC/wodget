@@ -8,8 +8,8 @@ use actor_wasm_runtime::{
         EventBinding, EventInput, EventPayload, Expr, Interaction, LIFE_ACTOR, MAX_ACTOR_SURFACES,
         Node, OP_BIND_ROOT, OP_BIND_SLOT_ROOT, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT, OP_QUERY,
         OperationSpec, PatchOp, Program, Resource, ResponseFrame, SsrContext, Stmt, TelemetryStats,
-        WIR_CAP_TABLE_VERSION, WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, decode_program,
-        decode_response_frame, decode_ssr_frame,
+        WIR_CAP_TABLE_VERSION, WIR_FORMATTING_VERSION, WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION,
+        decode_program, decode_response_frame, decode_ssr_frame,
         encode::{
             encode_deliver_response, encode_event_input, encode_program, encode_program_v3,
             encode_program_v4, encode_program_v5, encode_program_v11, encode_response_frame,
@@ -251,10 +251,10 @@ fn wir_v11_roundtrip_and_v1_to_v10_backwards_compatibility() {
     let decoded_v11 = decode_program(&v11_bytes).expect("decode v11");
     assert_eq!(decoded_v11, v11_prog);
 
-    // Unsupported future version 13 is rejected fail-closed.
-    let mut v13_bytes = v11_bytes.clone();
-    v13_bytes[4..8].copy_from_slice(&13u32.to_le_bytes());
-    assert_eq!(decode_program(&v13_bytes), Err(ERR_BAD_MAGIC));
+    // Reject the first unsupported version before reading the v11 payload.
+    let mut future_bytes = v11_bytes.clone();
+    future_bytes[4..8].copy_from_slice(&(WIR_FORMATTING_VERSION + 1).to_le_bytes());
+    assert_eq!(decode_program(&future_bytes), Err(ERR_BAD_MAGIC));
 
     // Truncated and trailing bytes on v11 fail closed.
     assert_eq!(

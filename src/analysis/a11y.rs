@@ -113,6 +113,8 @@ pub struct WcagLedger {
     pub standard: String,
     pub app_title: String,
     pub locale: String,
+    #[serde(default)]
+    pub document: crate::check::DocumentPolicy,
     pub require_wcag_aa: bool,
     pub tier1_static: Tier1StaticReport,
     pub tier2_browser: Tier2BrowserReport,
@@ -587,7 +589,7 @@ pub fn analyse_ir_with_contrast_budget(
     }
 
     // 3. Page metadata (2.4.1, 2.4.2, 3.1.1).
-    ctx.check_page_metadata(program, locale, has_main);
+    ctx.check_page_metadata(program, has_main);
 
     // 4. Static design token & CSS cascade contrast across light & dark themes (1.4.3, 1.4.11).
     let contrast_outcome =
@@ -739,7 +741,7 @@ pub fn analyse_ast_with_contrast_budget(
         }
     }
 
-    ctx.check_page_metadata(program, locale, has_main);
+    ctx.check_page_metadata(program, has_main);
     let contrast_outcome = super::a11y_contrast::analyse_contrast_ast(program, contrast_budget);
     let stats = ctx.apply_contrast_outcome(contrast_outcome);
     let (diags, ledger) = ctx.finish(program, locale);
@@ -2931,7 +2933,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn check_page_metadata(&mut self, program: &ast::Program, locale: &str, has_main: bool) {
+    fn check_page_metadata(&mut self, program: &ast::Program, has_main: bool) {
         if program.title.trim().is_empty() {
             self.emit(
                 "A11Y_PAGE_METADATA",
@@ -2943,12 +2945,16 @@ impl<'a> Collector<'a> {
                 "metadata",
             );
         }
-        if locale.trim().is_empty() {
+        if program
+            .document
+            .as_ref()
+            .is_some_and(|d| d.language().trim().is_empty())
+        {
             self.emit(
                 "A11Y_PAGE_METADATA",
                 &["2.4.1", "2.4.2", "3.1.1"],
                 "document language (<html lang>) is empty",
-                "Set a valid BCP-47 locale (e.g. \"en-US\") in the application policy.",
+                "Set document.language in the application policy.",
                 program.span,
                 "app",
                 "metadata",
@@ -3114,6 +3120,7 @@ impl<'a> Collector<'a> {
             standard: "WCAG 2.2 AA".into(),
             app_title: program.title.clone(),
             locale: locale.to_owned(),
+            document: program.document.clone().unwrap_or_default(),
             require_wcag_aa: self.require_wcag_aa,
             tier1_static: Tier1StaticReport {
                 passed: violation_count == 0

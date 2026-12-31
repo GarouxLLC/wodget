@@ -29,8 +29,17 @@ pub enum PropKey {
 }
 
 #[derive(Clone, Debug)]
+pub struct BoundField {
+    scope: Option<u32>,
+    property: String,
+    scalar: Option<String>,
+    path: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub enum ListenerKind {
     Action {
+        field: Option<Box<BoundField>>,
         actor_idx: usize,
         binding: Box<EventBinding>,
         locals: Arc<[(String, Value)]>,
@@ -39,9 +48,7 @@ pub enum ListenerKind {
     },
     FieldBind {
         actor_idx: usize,
-        scope: Option<u32>,
-        property: String,
-        path: Vec<String>,
+        field: BoundField,
         locals: Arc<[(String, Value)]>,
     },
 }
@@ -1461,116 +1468,163 @@ impl VdomEngine {
                     // Stale listener from a concurrently removed node: safe no-op.
                     return Ok((0, Vec::new()));
                 };
-                match listener {
+                // A bound event has a single listener. Commit the edit before
+                // evaluating any explicit handler, including its arguments.
+                let edit = match &listener {
                     ListenerKind::FieldBind {
                         actor_idx,
-                        scope,
-                        property,
-                        path,
+                        field,
                         locals,
-                    } => {
-                        let new_val = match (&payload, property.as_str()) {
-                            (EventPayload::Input { value, .. }, "value" | "selected") => {
-                                Value::Text(value.clone())
-                            }
-                            (EventPayload::Input { checked, .. }, "checked") => {
-                                Value::Bool(*checked)
-                            }
-                            _ => event_value(&payload, false, vm.program.value_profile),
-                        };
-                        vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
+                    } => Some((*actor_idx, field, locals)),
+                    ListenerKind::Action {
+                        actor_idx,
+                        field,
+                        locals,
+                        ..
+                    } => field.as_deref().map(|field| (*actor_idx, field, locals)),
+                };
+                if let Some((actor_idx, field, locals)) = edit {
+                    let new_val = match (&payload, field.property.as_str()) {
+                        (
+                            EventPayload::Input {
+                                value,
+                                number: Some(n),
+                                ..
+                            },
+                            "value",
+                        ) if !value.is_empty() && n.is_finite() => Value::Num(*n),
+                        (EventPayload::Input { value, .. }, "value" | "selected") => {
+                            Value::Text(value.clone())
+                        }
+                        (EventPayload::Input { checked, .. }, "checked") => Value::Bool(*checked),
+                        _ => event_value(&payload, false, vm.program.value_profile),
+                    };
+                    let valid = field.scalar.as_ref().is_none_or(|name| {
+                        new_val
+                            .as_str()
+                            .and_then(|value| {
+                                vm.lookup_scalar(name)?
+                                    .normalize_for(value, vm.program.value_profile)
+                            })
+                            .is_some()
+                    });
+                    if valid {
+                        vm.assign_state_path(actor_idx, field.scope, locals, &field.path, new_val);
                         vm.flush_all_resources();
                         if let Some(err) = vm.take_last_error() {
                             let code = runtime_error_code(&err);
                             self.last_error = Some(err);
                             return Err(code);
                         }
+                    } else {
+                        // Web still delivers the input event with the prior model.
+                        policy_flags |= crate::ir_bin::EVENT_INVALID_DRAFT;
                     }
-                    ListenerKind::Action {
-                        actor_idx,
-                        binding,
-                        locals,
-                        scope_tag,
-                        is_textkeydown,
-                    } => {
-                        if let Some((op_name, arg_expr)) = &binding.activation {
-                            vm.start_activation_effect(
+                }
+                if let ListenerKind::Action {
+                    actor_idx,
+                    field,
+                    binding,
+                    locals,
+                    scope_tag,
+                    is_textkeydown,
+                } = listener
+                {
+                    if let Some((op_name, arg_expr)) = &binding.activation {
+                        vm.start_activation_effect(
+                            actor_idx,
+                            op_name,
+                            arg_expr,
+                            &binding.action,
+                            &binding.arguments,
+                            &locals,
+                            &scope_tag,
+                        );
+                        if let Some(err) = vm.take_last_error() {
+                            let code = runtime_error_code(&err);
+                            self.last_error = Some(err);
+                            return Err(code);
+                        }
+                    } else {
+                        let composing = matches!(
+                            &payload,
+                            EventPayload::Key {
+                                composing: true,
+                                ..
+                            }
+                        );
+                        let mut interaction =
+                            event_value(&payload, is_textkeydown, vm.program.value_profile);
+                        // A multiple select binds all keys but exposes the first
+                        // selected value to the explicit input/change handler.
+                        if field.is_some()
+                            && let Value::List(keys) = &interaction
+                        {
+                            interaction = event_value(
+                                &EventPayload::Input {
+                                    value: keys
+                                        .first()
+                                        .map(Value::to_display_string)
+                                        .unwrap_or_default(),
+                                    checked: false,
+                                    number: None,
+                                },
+                                false,
+                                vm.program.value_profile,
+                            );
+                        }
+                        if let Some(policy) = &binding.policy {
+                            policy_flags |= match vm.eval_event_policy(
                                 actor_idx,
-                                op_name,
-                                arg_expr,
-                                &binding.action,
-                                &binding.arguments,
+                                policy,
                                 &locals,
+                                &interaction,
                                 &scope_tag,
-                            );
-                            if let Some(err) = vm.take_last_error() {
-                                let code = runtime_error_code(&err);
-                                self.last_error = Some(err);
-                                return Err(code);
-                            }
-                        } else {
-                            let composing = matches!(
-                                &payload,
-                                EventPayload::Key {
-                                    composing: true,
-                                    ..
+                                composing,
+                            ) {
+                                Ok(flags) => flags,
+                                Err(e) => {
+                                    let code = runtime_error_code(&e);
+                                    self.last_error = Some(e);
+                                    return Err(code);
                                 }
-                            );
-                            let interaction =
-                                event_value(&payload, is_textkeydown, vm.program.value_profile);
-                            if let Some(policy) = &binding.policy {
-                                policy_flags = match vm.eval_event_policy(
-                                    actor_idx,
-                                    policy,
-                                    &locals,
-                                    &interaction,
-                                    &scope_tag,
-                                    composing,
-                                ) {
-                                    Ok(flags) => flags,
-                                    Err(e) => {
-                                        let code = runtime_error_code(&e);
-                                        self.last_error = Some(e);
-                                        return Err(code);
-                                    }
-                                };
-                            }
-                            let mut evaluated = Vec::with_capacity(binding.arguments.len());
-                            for arg_expr in &binding.arguments {
-                                let val = match vm.eval_expr_fresh(
-                                    actor_idx,
-                                    arg_expr,
-                                    &locals,
-                                    Some(&interaction),
-                                    &scope_tag,
-                                ) {
-                                    Ok(v) => v,
-                                    Err(e) if is_fatal_view_error(&e) => {
-                                        let code = runtime_error_code(&e);
-                                        self.last_error = Some(e);
-                                        return Err(code);
-                                    }
-                                    Err(_) => Value::Null,
-                                };
-                                evaluated.push(val);
-                            }
-                            vm.dispatch_action_in_scope(
+                            };
+                        }
+                        let mut evaluated = Vec::with_capacity(binding.arguments.len());
+                        for arg_expr in &binding.arguments {
+                            let val = match vm.eval_expr_fresh(
                                 actor_idx,
-                                &binding.action,
-                                evaluated,
-                                (!scope_tag.is_empty()).then_some(scope_tag.as_str()),
-                            );
-                            if let Some(err) = vm.take_last_error() {
-                                let code = runtime_error_code(&err);
-                                self.last_error = Some(err);
-                                return Err(code);
-                            }
-                            vm.flush_all_resources();
-                            if let Some(err) = vm.take_last_error() {
-                                let code = runtime_error_code(&err);
-                                self.last_error = Some(err);
-                                return Err(code);
-                            }
+                                arg_expr,
+                                &locals,
+                                Some(&interaction),
+                                &scope_tag,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) if is_fatal_view_error(&e) => {
+                                    let code = runtime_error_code(&e);
+                                    self.last_error = Some(e);
+                                    return Err(code);
+                                }
+                                Err(_) => Value::Null,
+                            };
+                            evaluated.push(val);
+                        }
+                        vm.dispatch_action_in_scope(
+                            actor_idx,
+                            &binding.action,
+                            evaluated,
+                            (!scope_tag.is_empty()).then_some(scope_tag.as_str()),
+                        );
+                        if let Some(err) = vm.take_last_error() {
+                            let code = runtime_error_code(&err);
+                            self.last_error = Some(err);
+                            return Err(code);
+                        }
+                        vm.flush_all_resources();
+                        if let Some(err) = vm.take_last_error() {
+                            let code = runtime_error_code(&err);
+                            self.last_error = Some(err);
+                            return Err(code);
                         }
                     }
                 }
@@ -2944,7 +2998,7 @@ fn eval_node(
             }
 
             let mut pending_listeners = Vec::new();
-            let mut explicit_events = FlatSet::new();
+
             let mut pending_observe = None;
 
             for (ev_name, ev_binding) in events {
@@ -2977,7 +3031,7 @@ fn eval_node(
                     });
                     continue;
                 }
-                explicit_events.insert(ev_name.clone());
+
                 let mut flags = 0u8;
                 if ev_name == "submit" {
                     flags |= POLICY_SUBMIT | POLICY_PREVENT_DEFAULT;
@@ -3043,6 +3097,7 @@ fn eval_node(
                     event_name: dom_ev,
                     policy_flags: flags,
                     kind: ListenerKind::Action {
+                        field: None,
                         actor_idx,
                         binding: Box::new(ev_binding.clone()),
                         locals: snapshot_locals(locals, locals_snap),
@@ -3054,6 +3109,7 @@ fn eval_node(
 
             if let Some(FieldBinding {
                 property,
+                scalar,
                 path,
                 value,
             }) = binding
@@ -3073,25 +3129,46 @@ fn eval_node(
                     Err(e) if is_fatal_view_error(&e) => return Err(e),
                     Err(_) => Value::Null,
                 };
-                let target_scope = expr_state_scope(value);
+                // Keep the full input record for a numeric handler. The
+                // binding-only transport would reduce it to a JSON number.
+                let numeric = tag.eq_ignore_ascii_case("input")
+                    && attrs.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("type")
+                            && (v.eq_ignore_ascii_case("number") || v.eq_ignore_ascii_case("range"))
+                    });
+                let mut bind = |event: &str| {
+                    let edit = BoundField {
+                        scope: expr_state_scope(value),
+                        property: property.clone(),
+                        scalar: scalar.clone(),
+                        path: path.clone(),
+                    };
+                    if let Some(listener) =
+                        pending_listeners.iter_mut().find(|l| l.event_name == event)
+                        && let ListenerKind::Action { field, .. } = &mut listener.kind
+                    {
+                        if !numeric {
+                            listener.policy_flags |= POLICY_INPUT_BINDING;
+                        }
+                        *field = Some(Box::new(edit));
+                    } else {
+                        pending_listeners.push(PendingListener {
+                            event_name: event.to_owned(),
+                            policy_flags: POLICY_INPUT_BINDING,
+                            kind: ListenerKind::FieldBind {
+                                actor_idx,
+                                field: edit,
+                                locals: snapshot_locals(locals, locals_snap),
+                            },
+                        });
+                    }
+                };
                 if property == "checked" {
                     props.insert(
                         PropKey::Checked,
                         PropValue::Checked(cur_val.as_bool().unwrap_or(false)),
                     );
-                    if !explicit_events.contains("change") {
-                        pending_listeners.push(PendingListener {
-                            event_name: "change".to_owned(),
-                            policy_flags: POLICY_INPUT_BINDING,
-                            kind: ListenerKind::FieldBind {
-                                actor_idx,
-                                scope: target_scope,
-                                property: property.clone(),
-                                path: path.clone(),
-                                locals: snapshot_locals(locals, locals_snap),
-                            },
-                        });
-                    }
+                    bind("change");
                 } else if property == "selected"
                     && !is_svg
                     && tag.eq_ignore_ascii_case("input")
@@ -3120,19 +3197,7 @@ fn eval_node(
                     attrs.insert("value".to_owned(), opt_val.clone());
                     let is_checked = !cur_val.is_null() && cur_val.to_display_string() == opt_val;
                     props.insert(PropKey::Checked, PropValue::Checked(is_checked));
-                    if !explicit_events.contains("input") {
-                        pending_listeners.push(PendingListener {
-                            event_name: "input".to_owned(),
-                            policy_flags: POLICY_INPUT_BINDING,
-                            kind: ListenerKind::FieldBind {
-                                actor_idx,
-                                scope: target_scope,
-                                property: property.clone(),
-                                path: path.clone(),
-                                locals: snapshot_locals(locals, locals_snap),
-                            },
-                        });
-                    }
+                    bind("input");
                 } else {
                     let s = if cur_val.is_null() {
                         String::new()
@@ -3145,19 +3210,7 @@ fn eval_node(
                     } else {
                         "input"
                     };
-                    if !explicit_events.contains(bind_ev) {
-                        pending_listeners.push(PendingListener {
-                            event_name: bind_ev.to_owned(),
-                            policy_flags: POLICY_INPUT_BINDING,
-                            kind: ListenerKind::FieldBind {
-                                actor_idx,
-                                scope: target_scope,
-                                property: property.clone(),
-                                path: path.clone(),
-                                locals: snapshot_locals(locals, locals_snap),
-                            },
-                        });
-                    }
+                    bind(bind_ev);
                 }
             }
 
@@ -3651,6 +3704,7 @@ fn eval_node(
                     operation: operation.clone(),
                     arg_json,
                     event: ListenerKind::Action {
+                        field: None,
                         actor_idx,
                         binding: event.clone(),
                         locals: snapshot_locals(locals, locals_snap),

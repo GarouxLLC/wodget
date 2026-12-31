@@ -1,3 +1,4 @@
+pub use super::document::{Direction, DocumentPolicy};
 use crate::{Diagnostic, ast::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,6 +113,12 @@ fn policy_shape(value: &serde_json::Value) -> Result<(), Diagnostic> {
                 "unsupported policy schema; this compiler reads schema_version {POLICY_SCHEMA_VERSION}, and `{}` rewrites a label-era policy of schema_version 1 or 2",
                 crate::removed::MIGRATION_COMMAND
             ),
+        ));
+    }
+    if value.get("document").is_some_and(|doc| !doc.is_object()) {
+        return Err(err(
+            "POLICY",
+            "document must be an object with language and direction",
         ));
     }
     match removed_policy_member(value) {
@@ -314,6 +321,8 @@ impl<'de> Deserialize<'de> for Policy {
 #[serde(deny_unknown_fields)]
 struct PolicyDocument {
     #[serde(default)]
+    document: Option<DocumentPolicy>,
+    #[serde(default)]
     formatting: Option<super::formatting::Policy>,
     #[serde(default)]
     scalars: BTreeMap<String, crate::values::Scalar>,
@@ -334,6 +343,7 @@ impl From<PolicyDocument> for Policy {
     fn from(d: PolicyDocument) -> Self {
         Self {
             formatting: d.formatting,
+            document: d.document,
             scalars: d.scalars,
             unions: d.unions,
             schema_version: d.schema_version,
@@ -349,6 +359,8 @@ impl From<PolicyDocument> for Policy {
 
 #[derive(Debug, Serialize)]
 pub struct Policy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatting: Option<super::formatting::Policy>,
     #[serde(default)]
@@ -826,6 +838,7 @@ fn check_target<'a>(
         warnings.extend(super::generics::check_bodies(&abstract_bodies, target)?);
         source = super::behaviors::lower(concrete)?;
     }
+    source.document = policy.document.clone();
     super::formatting::prepare(&mut source, policy.formatting.as_ref())?;
     let formatting_calls = super::formatting::used_calls(&mut source);
     struct Folds(bool);
@@ -5743,6 +5756,7 @@ fn collect_check_diagnostics(
             }
         }
     }
+    source.document = configuration.document.clone();
     if let Err(e) = super::formatting::prepare(&mut source, configuration.formatting.as_ref()) {
         push_check_diag(&mut diagnostics, e);
     }

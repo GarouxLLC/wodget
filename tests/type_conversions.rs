@@ -32,7 +32,7 @@ use wodget::{
     },
     wasm::{
         WIR_MAGIC, WIR_VERSION, WasmEmitOptions, compile_wasm,
-        ir_encode::{WIR_CONV_VERSION, WIR_PROFILE_VERSION},
+        ir_encode::{WIR_CONV_VERSION, WIR_FORMATTING_VERSION, WIR_PROFILE_VERSION},
     },
     web::{self, profile::Profile},
 };
@@ -111,6 +111,7 @@ fn empty_policy(program: &Program) -> Policy {
         .collect();
     Policy {
         formatting: None,
+        document: None,
         scalars: program.scalars.clone(),
         unions,
         schema_version: POLICY_SCHEMA_VERSION,
@@ -192,7 +193,7 @@ fn read_wir_section1_scalars(wir: &[u8]) -> (u32, Vec<String>, Vec<String>) {
     assert_eq!(&wir[..4], WIR_MAGIC, "bad WIR magic");
     let version = u32::from_le_bytes(wir[4..8].try_into().unwrap());
     let mut pos = 8;
-    if version == WIR_PROFILE_VERSION || version == WIR_CONV_VERSION {
+    if version >= WIR_PROFILE_VERSION {
         pos += 1;
     }
     let read_u32 = |p: &mut usize| -> u32 {
@@ -221,7 +222,7 @@ fn read_wir_section1_scalars(wir: &[u8]) -> (u32, Vec<String>, Vec<String>) {
         let name_idx = read_u32(&mut pos) as usize;
         scalars.push(strings[name_idx].clone());
         match read_u8(&mut pos) {
-            0 | 4 | 5 | 6 => {}
+            0 | 4 | 5 | 6 | 8 => {}
             1 => {
                 let _ = read_u32(&mut pos);
                 if read_u8(&mut pos) != 0 {
@@ -230,7 +231,7 @@ fn read_wir_section1_scalars(wir: &[u8]) -> (u32, Vec<String>, Vec<String>) {
             }
             2 => pos += 2,
             3 => pos += 4,
-            7 => {
+            7 | 9 => {
                 let n = read_u32(&mut pos) as usize;
                 pos += n * 4;
             }
@@ -1322,7 +1323,7 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
     let (ver_jv9, _, _) = read_wir_header(bundle_jv9.app_wir.as_deref().unwrap());
     assert_eq!(ver_jv9, WIR_CONV_VERSION, "decode_json must emit WIR v9");
 
-    // D. App using Day::from_instant with configured IANA zone bumps IR to 58 AND WIR to v9!
+    // D. A configured IANA Zone uses the nominal scalar introduced in WIR v13.
     let tz_v9 = r#"app "TzV9" {
         layout workspace;
         type Day = date;
@@ -1343,8 +1344,8 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
     let bundle_tz = compile_wasm(tz_v9, &pol_tz, Profile::Uix1, &shared_opts).unwrap();
     let (ver_tz, _, strings_tz) = read_wir_header(bundle_tz.app_wir.as_deref().unwrap());
     assert_eq!(
-        ver_tz, WIR_CONV_VERSION,
-        "zone-aware date/instant conversion with zone tables must emit WIR v9"
+        ver_tz, WIR_FORMATTING_VERSION,
+        "zone-aware conversion must carry the admitted Zone schema"
     );
     assert!(strings_tz.iter().any(|s| s == "America/New_York"));
 }
@@ -1833,7 +1834,7 @@ fn cross_runtime_comprehensive_app_js_and_wasm_parity() {
             .contains_key("OutcomeTag")
     );
 
-    // 2. WASM bundle emission + WIR v9 binary header & string table verification
+    // 2. WASM bundle emission with nominal Zone and string table verification
     let wasm_bundle = compile_wasm(
         &source,
         &policy,
@@ -1846,7 +1847,7 @@ fn cross_runtime_comprehensive_app_js_and_wasm_parity() {
     .expect("compile_wasm parity app");
     assert!(wasm_bundle.dom_shell_mjs.len() > 100);
     let (wir_ver, _, strings) = read_wir_header(wasm_bundle.app_wir.as_deref().unwrap());
-    assert_eq!(wir_ver, WIR_CONV_VERSION, "expected WIR v9");
+    assert_eq!(wir_ver, WIR_FORMATTING_VERSION, "expected nominal Zone");
     for expected_op in [
         "$parse_number",
         "$parse_bool",

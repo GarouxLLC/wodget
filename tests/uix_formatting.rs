@@ -7,6 +7,80 @@ mod flow_rules;
 mod source;
 
 #[test]
+fn document_selection_is_validated_and_independent_of_formatting() {
+    use serde_json::json;
+    use wodget::{
+        check::{Policy, check_profile},
+        parser,
+        web::{self, profile::Profile},
+    };
+    let app = parser::parse(
+        r#"app "Invoice" { layout workspace; actor main {view {<h1>Invoice</h1>}} }"#,
+    )
+    .unwrap();
+    let mut policy: Value =
+        serde_json::from_str(include_str!("../examples/uix-formatting-policy.json")).unwrap();
+    let default = Policy::from_json(&policy.to_string()).unwrap();
+    let checked = check_profile(&app, &default, Profile::Uix1).unwrap();
+    assert!(web::emit(&checked).files["index.html"].contains(r#"<html lang="en">"#));
+    assert_eq!(checked.a11y_ledger().document, Default::default());
+    for (tag, dir) in [
+        ("ar", "rtl"),
+        ("ar-EG", "rtl"),
+        ("es-419", "ltr"),
+        ("zh-Hant-TW", "ltr"),
+        ("fil", "ltr"),
+    ] {
+        policy["document"] = json!({"language":tag,"direction":dir});
+        let p = Policy::from_json(&policy.to_string()).unwrap();
+        let checked = check_profile(&app, &p, Profile::Uix1).unwrap();
+        let out = web::emit(&checked);
+        assert!(out.files["index.html"].contains(&format!(r#"<html lang="{tag}" dir="{dir}">"#)));
+        assert!(!out.files.contains_key("formatting.json"));
+        let ledger = checked.a11y_ledger();
+        assert_eq!(ledger.locale, "en-US");
+        assert_eq!(
+            serde_json::to_value(&ledger.document).unwrap(),
+            policy["document"]
+        );
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["document"],
+            policy["document"]
+        );
+    }
+    for tag in [
+        "",
+        "a",
+        "123",
+        "en_Us",
+        "ar-",
+        " ar",
+        "en--US",
+        "ar-SA-x",
+        "en-12",
+        "en-US-Latn",
+        "en\" dir=\"rtl",
+        "éé",
+    ] {
+        policy["document"] = json!({"language":tag,"direction":"rtl"});
+        assert!(Policy::from_json(&policy.to_string()).is_err(), "{tag}");
+    }
+    for document in [
+        json!(["ar", "rtl"]),
+        json!(null),
+        json!({"language":"en"}),
+        json!({"direction":"ltr"}),
+        json!({"language":"en","direction":"auto"}),
+        json!({"language":"ar","direction":"rtl","locale":"ar"}),
+    ] {
+        policy["document"] = document;
+        assert!(Policy::from_json(&policy.to_string()).is_err());
+        assert!(Policy::from_value(policy.clone()).is_err());
+        assert!(serde_json::from_value::<Policy>(policy.clone()).is_err());
+    }
+}
+
+#[test]
 fn source_functions_fold_and_emit_only_admitted_data() {
     use sha2::{Digest, Sha256};
     let out = source::compile(&source::constant_source(), false).unwrap();

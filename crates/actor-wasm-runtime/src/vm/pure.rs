@@ -209,10 +209,15 @@ pub(super) fn text(
 ) -> Result<Value, String> {
     let max = match spec {
         Some(ScalarSpec::Text { max_utf8_bytes, .. }) => limit.min(*max_utf8_bytes as usize),
+        Some(ScalarSpec::CurrencyCode) => limit.min(3),
+        Some(ScalarSpec::Zone { .. }) => limit.min(128),
         None => limit,
         _ => return Err(REJECT.into()),
     };
     let result = match (op, args) {
+        ("trim", [Value::Text(s)]) => s.trim().to_owned(),
+        ("lower_ascii", [Value::Text(s)]) => s.to_ascii_lowercase(),
+        ("upper_ascii", [Value::Text(s)]) => s.to_ascii_uppercase(),
         ("trim_start", [Value::Text(s)]) => s.trim_start().to_owned(),
         ("trim_end", [Value::Text(s)]) => s.trim_end().to_owned(),
         ("replace", [Value::Text(s), Value::Text(from), Value::Text(to)]) if !from.is_empty() => {

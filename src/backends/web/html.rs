@@ -10,6 +10,22 @@ pub(crate) fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Shared by the Web, WASM and SSR standalone envelopes.
+pub fn document_attributes(document: Option<&crate::check::DocumentPolicy>) -> String {
+    match document {
+        Some(d) => format!(
+            include_str!("document-attributes.html"),
+            language = escape(d.language()),
+            direction = d.direction.as_str()
+        )
+        .trim_end()
+        .to_owned(),
+        None => include_str!("default-document-attributes.html")
+            .trim_end()
+            .to_owned(),
+    }
+}
+
 pub(super) fn emit_at(
     checked: &Checked<'_>,
     chrome: &Chrome,
@@ -28,12 +44,13 @@ pub(super) fn emit_at(
     };
     format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
+<html {document}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src {connect}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>{title}</title>{fonts}<link rel="stylesheet" href="{base}app.css"></head>
 <body>{before}
 <{root_tag} id="app" class="{layout}"></{root_tag}><p data-session-status hidden role="status"></p>{after}
 <script src="{base}ses.js"></script><script src="{base}app.js"></script></body></html>"#,
+        document = document_attributes(checked.program.document.as_ref()),
         root_tag = if checked.program.layout_nodes.is_empty() {
             "main"
         } else {

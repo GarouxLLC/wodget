@@ -1,0 +1,81 @@
+app "Locale edits" {
+  layout workspace;
+  type Amount = decimal { precision:18; scale:4; };
+  component Price {
+    state amount:Amount="2.3456";
+    state digits:number=2;
+    state clicks:number=0;
+    action reject() { set digits=3; set clicks=clicks+1; set digits=21; }
+    action advance() { set clicks=clicks+1; }
+    view {
+      <div>
+        <p class="scoped-money">{format_currency(amount,CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::digits(digits),rounding:Rounding::literal("half_up")})}</p>
+        <p class="clicks">{clicks}</p>
+        <button type="button" class="reject" on:click={reject()}>Reject</button>
+        <button type="button" class="advance" on:click={advance()}>Advance</button>
+      </div>
+    }
+  }
+  actor main {
+    state currency:CurrencyCode="USD";
+    state region:Zone="utc";
+    state submitted:text="None";
+    state observed:text="None";
+    state edits:number=0;
+    state units:number=1;
+    state choices:list<text>=[];
+    state entered:text="";
+    action note(value:text) { set entered=value; }
+    state code:CurrencyCode="USD";
+    state raw:text="ZZZ";
+    state count:number=0;
+    state precision:number=2;
+    state amount:Amount="1.2345";
+    state ticks:number=0;
+    action send() { set submitted=text(currency); }
+    action edit() { set observed=text(currency); set edits=edits+1; }
+    action tick() { set ticks=ticks+1; }
+    action change() { set code=replace(trim_start(trim_end(code)),"USD","KWD"); set count=count+1; }
+    action lower() { set code=lower_ascii(code); set count=count+1; }
+    action upper() { set region=upper_ascii(region); set count=count+1; }
+    action combine() { set code=join::<CurrencyCode>([raw],""); set count=count+1; }
+    action invalid() { set precision=21; set count=count+1; }
+    action oversized() { set precision=20; set count=count+1; }
+    action exact() { set precision=10; set count=count+1; }
+    view {
+      <div>
+        <form on:submit={send()}>
+          <input class="currency-edit" aria-label="Currency" bind:value={currency} on:input={edit()}>
+          <input class="zone-edit" aria-label="Zone" bind:value={region}>
+          <button type="submit">Save</button>
+        </form>
+        <p class="currency-model">{text(currency)}</p>
+        <p class="zone-model">{text(region)}</p>
+        <p class="submitted">{submitted}</p>
+        <p class="observed">{observed}</p>
+        <p class="edits">{edits}</p>
+        <input class="units" aria-label="Units" type="number" bind:value={units} on:input={note(event.value)}>
+        <p class="unit-model">{units}</p>
+        <p class="entered">{entered}</p>
+        <select class="choices" aria-label="Choices" multiple="true" bind:value={choices} on:change={note(event.value)}>
+          <option value="one">One</option><option value="two">Two</option>
+        </select>
+        <p class="selected">{length(choices)}</p>
+        <p class="ticks">{ticks}</p>
+        <p class="code">{text(code)}</p>
+        <p class="count">{count}</p>
+        <p class="precision">{precision}</p>
+        <p class="money">{format_currency(amount,CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::digits(precision),rounding:Rounding::literal("half_up")})}</p>
+        <button class="tick" type="button" on:click={tick()}>Tick</button>
+        <button class="change" type="button" on:click={change()}>Change</button>
+        <button class="lower" type="button" on:click={lower()}>Lower</button>
+        <button class="upper" type="button" on:click={upper()}>Upper</button>
+        <button class="combine" type="button" on:click={combine()}>Join</button>
+        <button class="invalid" type="button" on:click={invalid()}>Invalid</button>
+        <button class="oversized" type="button" on:click={oversized()}>Oversized</button>
+        <button class="exact" type="button" on:click={exact()}>Exact</button>
+        <Price></Price>
+      </div>
+    }
+  }
+}

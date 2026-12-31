@@ -51,8 +51,8 @@ use actor_wasm_runtime::{
     ir_bin::{
         CAP_ISOLATED_BIND, CAP_NEEDS_WIR, CAP_SSR_HTML, ERR_RUNTIME, EffectIntent, OP_MUTATION,
         OP_QUERY, OP_STREAM, SsrActorExternalOp, SsrChunk, SsrContext, SsrResponseFrame,
-        SsrRouteOp, StoreUpdateRef, WIR_CONV_VERSION, WIR_MAGIC, WIR_PROFILE_VERSION,
-        WIR_STORE_SCHEMA_VERSION, WIR_VERSION_V1, WIR_VERSION_V6, decode_ssr_frame_with_profile,
+        SsrRouteOp, StoreUpdateRef, WIR_CONV_VERSION, WIR_FORMATTING_VERSION, WIR_MAGIC,
+        WIR_PROFILE_VERSION, WIR_VERSION_V1, WIR_VERSION_V6, decode_ssr_frame_with_profile,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_deliver_store_update_batch_into,
             encode_deliver_tagged_response, encode_ssr_context,
@@ -2399,7 +2399,7 @@ pub(crate) fn validate_wir_header(wir: &[u8], expected_profile: ValueProfile) ->
         ));
     }
     let version = u32::from_le_bytes([wir[4], wir[5], wir[6], wir[7]]);
-    if !(WIR_VERSION_V1..=WIR_STORE_SCHEMA_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_FORMATTING_VERSION).contains(&version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported WIR version {version}"),
@@ -4343,6 +4343,7 @@ pub(crate) fn format_shell_chunk(
     write!(
         out,
         include_str!("shell/document.html"),
+        wodget::web::document_attributes(manifest.document.as_ref()),
         autostart_str,
         escape_attr(&format!("{asset_base}manifest.json")),
         escape_attr(app_base),

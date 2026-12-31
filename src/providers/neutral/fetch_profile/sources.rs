@@ -666,6 +666,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/wodget-dom-vocab/src/currency.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-dom-vocab/src/currency.rs"
+        )),
+    ),
+    (
         "crates/wodget-dom-vocab/src/external.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4738,6 +4746,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/default-document-attributes.html",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/default-document-attributes.html"
+        )),
+    ),
+    (
+        "src/backends/web/document-attributes.html",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/document-attributes.html"
+        )),
+    ),
+    (
         "src/backends/web/dom.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4751,6 +4775,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/web/embed.rs"
+        )),
+    ),
+    (
+        "src/backends/web/formatting.js",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/formatting.js"
+        )),
+    ),
+    (
+        "src/backends/web/formatting.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/formatting.rs"
         )),
     ),
     (
@@ -4903,6 +4943,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/language/check.rs"
+        )),
+    ),
+    (
+        "src/language/document.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/language/document.rs"
         )),
     ),
     (

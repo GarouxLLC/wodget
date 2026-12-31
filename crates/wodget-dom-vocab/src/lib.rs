@@ -6,6 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod currency;
+
 /// Versioned ABI identifier for the closed HTML/SVG DOM vocabulary.
 pub const DOM_VOCAB_ABI_VERSION: u32 = 1;
 

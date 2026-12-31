@@ -1705,11 +1705,25 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     slices and actor-indexed prerendered replay envelopes without requiring
     `app.wir`.
   - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
-    v12 slices (`actor-{i}.wir`) containing only Actor `i`'s state, views,
+    v12 slices (v13 for bundles using nominal UIX currency or zone schemas)
+    in `actor-{i}.wir` containing only Actor `i`'s state, views,
     resources, actions, reachable functions/scalars, and read stores/operations
     (never peer actors' code, peer query names in `op.invalidates`, peer
     capabilities, or write-only sibling store initializers), along with
-    per-field `store_field_types` schemas. `manifest.runtime.actor_modules`
+    per-field `store_field_types` schemas. WIR v13 adds scalar tags 8
+    (`CurrencyCode`, pinned code set) and 9 (`Zone`, a vector of admitted
+    names plus implicit UTC and fixed offsets). In v13 field bindings carry
+    an optional scalar name after the property. Invalid edits preserve the
+    last admitted model. The actor returns bit 2 (mask 4) for a rejected
+    binding. The shell blocks submission until the draft is corrected or
+    replaced. An explicit handler sees the model after the binding attempt.
+    Parse-only uses omit transition data. Shared WIR uses v13 for these
+    schemas. `$currency` carries the fraction and output byte bounds.
+    Invalid precision, oversized currency output and rejected nominal text
+    results abort the action.
+    Earlier versions retain their original scalar meanings.
+    Rebuild runtime and WIR together. See [C4](c4-locale-scope.md).
+    `manifest.runtime.actor_modules`
     records the unified per-actor runtime `.wasm` (`actor_wasm_runtime.wasm`),
     SHA-256 digests, explicit `required_capabilities` bitmasks, and `headless`
     flags; `manifest.published_files` records the exact local artifacts
@@ -2194,6 +2208,22 @@ cover both engines, the local actor grants and the supported targets.
     no formal proofs or whole-browser security claims apply.
 
 ## STATIC-CSS-AND-WCAG-TOOLING
+
+[C4 document metadata](c4-locale-scope.md) is fixed at build time.
+`document.language` and `document.direction` select the standalone HTML
+root independently of UIX numeric formatting. The checked program, ledger
+and WASM manifest carry the same selection. SSR applies it before bootstrap.
+Hosts own the enclosing language and direction of embedded output. Omitting
+the option preserves the English root and effective LTR direction.
+
+For Web/SES and static Web, a UIX-13 formatter failure during candidate
+view evaluation restores the current action's local actor and component
+writes since the previous render. Each cell keeps its first value, and a
+newer independent write takes precedence. Revisions advance on restoration.
+The rejected candidate drops queued outputs and the scheduler refreshes
+the restored view. This does not undo store writes, external effects or
+earlier committed renders. Other view faults retain the existing UIX
+recovery behavior.
 
 C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
 tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence

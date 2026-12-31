@@ -1,23 +1,30 @@
 //! Conditional UIX-13 target integration; no formatting payload for other programs.
-pub(crate) fn runtime(source: String) -> String {
+pub(crate) fn runtime(mut source: String) -> String {
     let helpers = format!(
-        "const formattingData=JSON.parse(program.formatting);\n{}\n{}\n",
+        "{}\n{}\nconst apiFor=a=>harden({{\n format:(name,args)=>formatBuiltin(a,name,args),",
         crate::values::formatting::javascript(),
-        r#"
-function formatBuiltin(name,args){
- try{
- if(name==='format_currency'){
-   const option=formatObject(args[2],['fraction','rounding']),fraction=formatObject(option.fraction,['tag','value']);
-   const rule=fraction.tag==='currency_default'?{kind:'currency_default'}:{kind:fraction.tag,value:fraction.value};
-   args=[args[0],args[1],{fraction:rule,rounding:option.rounding}];
- }
- return formatValue(name,args,formattingData);
- }catch(error){throw Object.assign(new Error(error.message),{code:error.message});}
-}
-"#
+        include_str!("formatting.js"),
     );
+    for (hook, replacement) in [
+        ("const apiFor=a=>harden({", helpers.as_str()),
+        ("setState(a,path,value);", "formatSetState(a,t,path,value);"),
+        (
+            "const key=setScope(a,path,field,value);",
+            "const key=formatSetScope(a,t,path,field,value);",
+        ),
+        (
+            "flushResources(a);refresh(a);",
+            "flushResources(a);formatRefresh(a);",
+        ),
+    ] {
+        assert_eq!(
+            source.matches(hook).count(),
+            1,
+            "formatting hook changed: {hook}"
+        );
+        source = source.replacen(hook, replacement, 1);
+    }
     source
-        .replacen("const apiFor=a=>harden({",&format!("{helpers}const apiFor=a=>harden({{\n format:formatBuiltin,"),1)
         .replacen("if(t.kind==='text')return",r#"if(name==='CurrencyCode'&&!Object.hasOwn(formattingData.tables.currencies,s))return null;
  if(name==='Zone'&&formatOffset(s)===null&&!Object.hasOwn(formattingData.tables.zones,s))return null;
  if(t.kind==='text')return"#,1)

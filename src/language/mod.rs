@@ -8,6 +8,7 @@ pub(crate) mod builtins;
 pub(crate) mod calls;
 pub mod check;
 pub(crate) mod components;
+mod document;
 pub(crate) mod drag;
 mod environment;
 pub mod events;

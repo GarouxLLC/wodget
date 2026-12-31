@@ -731,6 +731,7 @@ pub(crate) fn check_bodies(
     let mut warnings = vec![];
     let mut policy = crate::check::Policy {
         formatting: None,
+        document: None,
         scalars: BTreeMap::new(),
         unions: BTreeMap::new(),
         schema_version: 3,

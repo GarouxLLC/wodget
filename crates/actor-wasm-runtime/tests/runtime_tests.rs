@@ -206,6 +206,65 @@ fn wir_roundtrip_and_malformed_rejection() {
 }
 
 #[test]
+fn formatting_scalar_wire_and_json_admission() {
+    use actor_wasm_runtime::{
+        ir_bin::{TypeSpec, WIR_FORMATTING_VERSION},
+        value::parse_and_validate_json,
+    };
+    let program = Program {
+        scalars: vec![
+            (
+                "Zone".into(),
+                ScalarSpec::Zone {
+                    names: vec!["Europe/London".into()],
+                },
+            ),
+            ("CurrencyCode".into(), ScalarSpec::CurrencyCode),
+        ],
+        ..Default::default()
+    };
+    let mut encoded = encode_program(&program);
+    assert_eq!(&encoded[4..8], &WIR_FORMATTING_VERSION.to_le_bytes());
+    assert_eq!(decode_program(&encoded).unwrap(), program);
+    encoded[4..8].copy_from_slice(&12u32.to_le_bytes());
+    assert_eq!(decode_program(&encoded), Err(ERR_INVALID_TAG));
+    let empty = ScalarSpec::Zone { names: vec![] };
+    for (index, raw, valid) in [
+        (0, "utc", true),
+        (0, "UTC", false),
+        (0, "+23:59", true),
+        (0, "-00:00", true),
+        (0, "+24:00", false),
+        (0, "-01:60", false),
+        (0, "Europe/London", true),
+        (0, "Asia/Tokyo", false),
+        (1, "XXX", true),
+        (1, "KWD", true),
+        (1, "usd", false),
+        (1, "ZZZ", false),
+    ] {
+        let (name, spec) = &program.scalars[index];
+        assert_eq!(spec.normalize(raw).is_some(), valid, "{raw}");
+        assert_eq!(
+            parse_and_validate_json(
+                &format!(r#""{raw}""#),
+                &TypeSpec::Scalar(name.clone()),
+                &program.scalars
+            )
+            .is_ok(),
+            valid,
+            "{raw}"
+        );
+        if index == 0 {
+            assert_eq!(
+                empty.normalize(raw).is_some(),
+                valid && raw != "Europe/London"
+            );
+        }
+    }
+}
+
+#[test]
 fn scalar_normalization_and_json_roundtrip() {
     let stage = ScalarSpec::Enum {
         values: vec!["new".into(), "screening".into(), "customer".into()],
@@ -1020,6 +1079,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
                 tag: "input".into(),
                 attributes: vec![],
                 binding: Some(FieldBinding {
+                    scalar: None,
                     property: "value".into(),
                     path: vec!["search".into()],
                     value: state_expr(0, "search"),
@@ -2156,7 +2216,10 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
                     ("rounding".into(), lit_str("half_even")),
                     (
                         "fraction".into(),
-                        Expr::Record(vec![("kind".into(), lit_str("currency_default"))]),
+                        Expr::Record(vec![
+                            ("tag".into(), lit_str("currency_default")),
+                            ("value".into(), Expr::Literal(Value::Null)),
+                        ]),
                     ),
                 ]),
             ],
