@@ -4,7 +4,16 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
+pub const LOADER: &str = include_str!("../assets/bootstrap.mjs");
+pub(crate) const PROJECTION: &str = include_str!("../assets/projection.js");
+pub fn csp(path: Path) -> &'static str {
+    if path == Path::WebSes {
+        include_str!("../assets/ses.csp").trim()
+    } else {
+        include_str!("../assets/static.csp").trim()
+    }
+}
 pub const SHELL: &str = include_str!("../assets/transfer.mjs");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +45,8 @@ struct Header {
     actors: u32,
     slots: Vec<String>,
     binding: Binding,
+    program: author::Program,
+    csp: Digest,
 }
 pub fn digest(bytes: &[u8]) -> Digest {
     Sha256::digest(bytes).into()
@@ -47,32 +58,20 @@ pub struct Deployment {
     pub path: Path,
     pub actor: u32,
     pub slots: Vec<String>,
-    pub neutral: bool,
     pub module: Digest,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Deployment {
-    /// The compiler accepts the operator's exact report, never caller-built
-    /// action or port tables. The separately supplied portable projection
-    /// becomes part of the independently pinned deployment.
+    /// Lower the resolved actions and view from this exact approval.
     pub fn reviewed_image(
         self,
         program: &wodget::ast::Program,
         policy: &str,
         plan: &str,
         approval: &str,
-        renderer: &[u8],
     ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
-        let binding =
-            wodget::language::transfer::reviewed_binding(program, policy, plan, approval)?;
-        let mut pins = Pins {
-            path: self.path,
-            image: [0; 32],
-            module: self.module,
-            shell: digest(SHELL.as_bytes()),
-            plan: binding.plan,
-            ir: if self.neutral { 63 } else { 62 },
-        };
+        let reviewed =
+            wodget::language::transfer::reviewed_program(program, policy, plan, approval)?;
         let bad = |_| {
             wodget::Diagnostic::new(
                 "TRANSFER_PAIRING",
@@ -81,7 +80,20 @@ impl Deployment {
                 0,
             )
         };
-        let image = self.package(binding, renderer).map_err(bad)?;
+        let code = lower::compile(program, &reviewed).map_err(bad)?;
+        let renderer = lower::renderer(&self).map_err(bad)?;
+        let binding = reviewed.binding;
+        let mut pins = Pins {
+            path: self.path,
+            image: [0; 32],
+            module: self.module,
+            shell: digest(SHELL.as_bytes()),
+            plan: binding.plan,
+            ir: code.schema,
+            program: code_digest(&code).map_err(bad)?,
+            csp: digest(csp(self.path).as_bytes()),
+        };
+        let image = self.package(binding, code, &renderer).map_err(bad)?;
         pins.image = digest(&image);
         let decoded = pins.decode(&image).map_err(bad)?;
         if !pins.path.web() {
@@ -89,12 +101,19 @@ impl Deployment {
         }
         Ok((pins, image))
     }
-    fn package(self, binding: Binding, renderer: &[u8]) -> Result<Vec<u8>> {
+    fn package(
+        self,
+        binding: Binding,
+        program: author::Program,
+        renderer: &[u8],
+    ) -> Result<Vec<u8>> {
         let header = Header {
-            schema: 2,
+            schema: 3,
             feature: "transfer.local.v1".into(),
             abi: ABI,
-            ir: if self.neutral { 63 } else { 62 },
+            ir: program.schema,
+            program,
+            csp: digest(csp(self.path).as_bytes()),
             path: self.path,
             module: self.module,
             shell: digest(SHELL.as_bytes()),
@@ -119,7 +138,7 @@ impl Deployment {
 
 fn prefix(path: Path) -> &'static [u8; 8] {
     if path.web() {
-        b"WTJS\x01\0\0\0"
+        b"WTJS\x02\0\0\0"
     } else {
         b"WIR1\x0e\0\0\0"
     }
@@ -136,10 +155,13 @@ pub struct Pins {
     pub shell: Digest,
     pub plan: Digest,
     pub ir: u32,
+    pub program: Digest,
+    pub csp: Digest,
 }
 pub(crate) struct Decoded<'a> {
     pub placement: Placement,
     pub binding: Binding,
+    pub program: author::Program,
     pub renderer: &'a [u8],
 }
 pub(crate) struct Placement {
@@ -162,11 +184,16 @@ impl Pins {
         }
         let h: Header = serde_json::from_slice(&bytes[12..12 + len]).map_err(|_| Error::Pairing)?;
         let renderer = &bytes[12 + len..];
-        if h.schema != 2
+        if h.schema != 3
             || h.abi != ABI
             || h.feature != "transfer.local.v1"
             || h.ir != self.ir
-            || !matches!(h.ir, 62 | 63)
+            || h.ir != 62
+            || h.ir != h.program.schema
+            || self.program != code_digest(&h.program)?
+            || self.csp != h.csp
+            || self.csp != digest(csp(self.path).as_bytes())
+            || (self.path.web() && renderer != PROJECTION.as_bytes())
             || h.path != self.path
             || h.module != self.module
             || h.shell != self.shell
@@ -194,7 +221,29 @@ impl Pins {
                 slots: h.slots,
             },
             binding: h.binding,
+            program: h.program,
             renderer,
         })
+    }
+}
+
+fn code_digest(p: &author::Program) -> Result<Digest> {
+    Ok(digest(&serde_json::to_vec(p).map_err(|_| Error::Pairing)?))
+}
+impl Pins {
+    /// Empty-root, text-only SSR for the exact paired application.
+    pub fn ssr(self, image: &[u8]) -> Result<String> {
+        let d = self.decode(image)?;
+        if !self.path.web() {
+            view::Renderer::load(&d.placement, d.renderer, 1)?;
+        }
+        let text = d.program.project(&d.program.init()?, None)?;
+        Ok(include_str!("../assets/ssr.html").trim().replace(
+            "CONTENT",
+            &text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+        ))
     }
 }

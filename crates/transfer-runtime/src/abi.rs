@@ -15,6 +15,8 @@ struct Init {
     shell: Digest,
     plan: Digest,
     ir: u32,
+    program: Digest,
+    csp: Digest,
     epoch: u64,
     instance: u64,
     generation: u64,
@@ -33,40 +35,26 @@ struct InputRow {
 #[serde(tag = "op", deny_unknown_fields)]
 enum Input {
     Mount,
+
     Pick {
-        port: String,
-        multiple: bool,
         serial: u64,
         active: bool,
         trusted: bool,
     },
     Offer {
         rows: Vec<InputRow>,
-        projection: String,
     },
+    Fail,
     Begin {
         action: String,
     },
-    Stage {
-        port: String,
-        context: Digest,
-        bytes: u32,
-        slot: Option<(u64, usize)>,
-        projection: String,
-    },
     Cancel,
     Resume,
-    Recover {
-        projection: String,
-    },
-    Finish {
-        projection: String,
-    },
+    Recover,
     Ack {
         key: u64,
         applied: u32,
         result: u8,
-        retained: u8,
     },
     Poll,
     Close,
@@ -78,11 +66,14 @@ struct Host {
     action: Option<Ticket>,
     cursor: u64,
     pending: Option<Key>,
-    generation: u64,
-    selection: bool,
-    // Frozen for a published generation. Removing a root cannot renumber
-    // the remaining wrappers. These aliases hold no physical objects.
-    slots: Vec<Local>,
+}
+fn evidence(o: Outcome) -> serde_json::Value {
+    match o {
+        Outcome::Returned => json!({"tag":"Returned"}),
+        Outcome::Failed(reason) => json!({"tag":"Failed","reason":format!("{reason:?}")}),
+        Outcome::Cancelled => json!({"tag":"Cancelled"}),
+        Outcome::Unknown(id) => json!({"tag":"Unknown","id":id.public_id()}),
+    }
 }
 impl Host {
     fn step(&mut self, now: Clock, input: Input, predecessor: u64) -> Result<Vec<u8>> {
@@ -93,23 +84,22 @@ impl Host {
                 .filter(|_| predecessor == self.cursor)
                 .ok_or(Error::Stale)
         };
-        let mut cursor = None;
-        let mut batch = None;
-        let mut projected = None;
-        let mut status = "quiet";
-        let mut rows = vec![];
-        let mut delta = match input {
-            Input::Mount => {
-                batch = Some(rt.mount(c, now)?);
-                Delta::default()
-            }
+        let phase = match input {
+            Input::Recover => "recovery",
+            Input::Resume => "resumed",
+            _ => "retired",
+        };
+        let turn = match input {
+            Input::Mount => Turn {
+                batch: Some(rt.mount(c, now)?),
+                ..Turn::plain(Delta::default())
+            },
             Input::Ack {
                 key,
                 applied,
                 result,
-                retained,
             } => {
-                let k = self
+                let key = self
                     .pending
                     .take_if(|k| k.serial == key)
                     .ok_or(Error::Stale)?;
@@ -118,194 +108,135 @@ impl Host {
                     0 => Frame::Rejected,
                     _ => Frame::Partial,
                 };
-                let d = rt.finish(c, now, k, frame, applied, retained)?;
-                if self.selection && matches!(d.observation, Some(Observation::Published(_))) {
-                    self.generation = key;
-                    self.slots = rt.locals(c)?.to_vec();
-                }
-                self.selection = false;
-                d
+                Turn::plain(rt.finish(c, now, key, frame, applied)?)
             }
-            Input::Poll => rt.poll(now)?.unwrap_or_default(),
+            Input::Poll => rt
+                .poll(now)?
+                .unwrap_or_else(|| Turn::plain(Delta::default())),
             Input::Close => {
                 rt.close();
-                Delta::default()
+                Turn::plain(Delta::default())
             }
-            other => {
-                let candidates;
-                let (event, projection) = match &other {
-                    Input::Pick {
-                        port,
-                        serial,
-                        multiple,
-                        trusted,
-                        active,
-                    } => (
-                        Event::Pick {
-                            operation: port,
-                            multiple: *multiple,
-                            gesture: Gesture {
-                                serial: *serial,
-                                trusted: *trusted,
-                                active: *active,
-                                adopted: rt.adopted(),
-                            },
-                        },
-                        "",
+            Input::Pick {
+                serial,
+                trusted,
+                active,
+            } => rt.choose(
+                c,
+                now,
+                Gesture {
+                    serial,
+                    trusted,
+                    active,
+                    adopted: rt.adopted(),
+                },
+            )?,
+            Input::Offer { rows } => {
+                let candidates = rows
+                    .iter()
+                    .take(9)
+                    .map(|v| Candidate {
+                        bytes: v.bytes,
+                        display_name: &v.name,
+                        media_type: &v.media,
+                    })
+                    .collect::<Vec<_>>();
+                rt.turn(
+                    c,
+                    now,
+                    Event::Picked(
+                        self.picker.ok_or(Error::Stale)?,
+                        PickResult::Files(&candidates),
                     ),
-                    Input::Offer { rows, projection } => {
-                        if rows.len() > 8 {
-                            return Err(Error::Stale);
-                        }
-                        candidates = rows
-                            .iter()
-                            .map(|v| Candidate {
-                                bytes: v.bytes,
-                                display_name: &v.name,
-                                media_type: &v.media,
-                            })
-                            .collect::<Vec<_>>();
-                        (
-                            Event::Picked(
-                                self.picker.ok_or(Error::Stale)?,
-                                PickResult::Files(&candidates),
-                            ),
-                            projection.as_str(),
-                        )
-                    }
-                    Input::Begin { action } => (Event::Begin(action), ""),
-                    Input::Stage {
-                        port,
-                        context,
-                        bytes,
-                        slot,
-                        projection,
-                    } => {
-                        let file = match slot {
-                            None => None,
-                            Some((g, i)) if *g == self.generation => {
-                                let Local::File(f) = *self.slots.get(*i).ok_or(Error::Stale)?;
-                                Some(f)
-                            }
-                            _ => return Err(Error::Stale),
-                        };
-                        (
-                            Event::Stage(
-                                action()?,
-                                Invocation {
-                                    operation: port,
-                                    file,
-                                    argument_bytes: *bytes,
-                                    context: *context,
-                                },
-                            ),
-                            projection.as_str(),
-                        )
-                    }
-                    Input::Cancel => (Event::Cancel(action()?), ""),
-                    Input::Resume => (Event::Resume(action()?), ""),
-                    Input::Finish { projection } => (Event::Finish(action()?), projection.as_str()),
-                    Input::Recover { projection } => {
-                        (Event::Recover(action()?), projection.as_str())
-                    }
-                    _ => unreachable!(),
-                };
-                if matches!(event, Event::Begin(_)) && self.action.is_some() {
+                )?
+            }
+            Input::Fail => rt.turn(
+                c,
+                now,
+                Event::Picked(self.picker.ok_or(Error::Stale)?, PickResult::Failed),
+            )?,
+            Input::Begin { action } => {
+                if self.action.is_some() {
                     return Err(Error::Busy);
                 }
-                let turn = rt.turn(c, now, event, projection)?;
-                batch = turn.batch;
-                turn.delta
+                rt.turn(c, now, Event::Begin(&action))?
             }
+            Input::Cancel => rt.turn(c, now, Event::Cancel(action()?))?,
+            Input::Resume => rt.turn(c, now, Event::Resume(action()?))?,
+            Input::Recover => rt.turn(c, now, Event::Recover(action()?))?,
         };
-        match delta.command.take() {
+        let Turn {
+            delta,
+            batch,
+            mut settled,
+        } = turn;
+        let mut cursor = None;
+        let mut status = match delta.command {
             Some(Command::Open(t)) => {
                 self.picker = Some(t);
-                status = "open";
+                "open"
             }
             Some(Command::Dispose(f)) => {
-                // Handshake-only helper owns no physical File objects.
                 rt.acknowledge_cleanup(now, Event::Dropped(f))?;
-                status = "disposed";
+                "disposed"
             }
-            Some(Command::Remount(_) | Command::ClosePicker(_)) => status = "retired",
-            Some(Command::RenderRecovery(_) | Command::RestoreFocus(_)) | None => (),
+            Some(Command::Abort(t)) => {
+                rt.acknowledge_cleanup(now, Event::Aborted(t))?;
+                "aborted"
+            }
+            Some(Command::Remount(_) | Command::ClosePicker(_)) => {
+                self.picker = None;
+                "retired"
+            }
+            Some(Command::RenderRecovery(_) | Command::RestoreFocus(_)) | None => "quiet",
             _ => return Err(Error::Closed),
-        }
-        if let Some(o) = delta.observation {
-            match o {
-                Observation::Selection(_, result) => {
+        };
+        if let Some(obs) = delta.observation {
+            status = match obs {
+                Observation::Selection(_, out) => {
                     self.picker = None;
-                    if let Selection::Candidate(v) = result {
-                        rows = v
-                            .into_iter()
-                            .map(|r| {
-                                let mut metadata = serde_json::Map::new();
-                                if let Some(id) = r.selection_id {
-                                    metadata.insert("selection_id".into(), json!(id));
-                                }
-                                if let Some(name) = r.name {
-                                    metadata.insert("name".into(), json!(name));
-                                }
-                                if let Some(media) = r.media_type {
-                                    metadata.insert("media_type".into(), json!(media));
-                                }
-                                if let Some(size) = r.size {
-                                    metadata.insert("size".into(), json!(size));
-                                }
-                                json!({"field":r.file_field,"metadata":metadata})
-                            })
-                            .collect();
-                        self.selection = true;
-                    } else {
-                        status = "refused";
+                    match out {
+                        Selection::Candidate(_) => "candidate",
+                        Selection::Failed(_) => "failed",
+                        Selection::Cancelled => "cancelled",
                     }
                 }
-                Observation::Published(_) => status = "published",
+                Observation::Published(_) => "published",
                 Observation::Finished(_) => {
                     self.action = None;
-                    status = "finished";
+                    "finished"
                 }
-                Observation::Retired(..) => {
+                Observation::Retired(_, last) => {
                     self.action = None;
-                    status = "retired";
+                    settled = last;
+                    "retired"
                 }
-                _ => {
-                    let (ticket, label) = match o {
-                        Observation::Running(t) => (t, "running"),
+                o => {
+                    let (t, label) = match o {
                         Observation::AwaitingCommit(t) => (t, "awaiting"),
                         Observation::Ready(t) => (t, "ready"),
                         Observation::Settling(t) => (t, "settling"),
-                        Observation::Resumed(t, out) => {
-                            projected = Some(match out {
-                                Outcome::Returned => "Returned",
-                                Outcome::Cancelled => "Cancelled",
-                                Outcome::Failed(_) => "Failed",
-                                Outcome::Unknown(_) => "Unknown",
-                            });
-                            (t, "resumed")
-                        }
                         Observation::Recovering(t) => (t, "recovering"),
-                        Observation::Recovery(t, _) => (t, "recovery"),
+                        Observation::Recovery(t, last) => {
+                            settled = last;
+                            (t, "recovery")
+                        }
                         _ => return Err(Error::Stale),
                     };
-                    self.action = Some(ticket);
+                    self.action = Some(t);
                     self.cursor = self.cursor.checked_add(1).ok_or(Error::Closed)?;
                     cursor = Some(self.cursor.to_string());
-                    status = label;
+                    label
                 }
-            }
+            };
         }
-        if !rt.adopted() {
-            self.slots.clear();
-        }
-        let frame = batch.map(|b| {
-            self.pending = Some(b.key);
-            json!({"key":b.key.serial,"count":b.count,"bytes":b.bytes})
-        });
+        let frame=batch.map(|b|{
+ self.pending=Some(b.key);
+ json!({"key":b.key.serial,"count":b.count,"bytes":b.bytes,"status":if rt.view.is_none(){Some(b.text)}else{None}})
+ });
         serde_json::to_vec(
-            &json!({"frame":frame,"status":status,"rows":rows,"outcome":projected,
-          "cursor":cursor,"deadline":rt.deadline(),"live":rt.adopted()}),
+            &json!({"status":status,"frame":frame,"cursor":cursor,"deadline":rt.deadline(),
+ "live":rt.adopted(),"closed":rt.closed,"evidence":settled.map(evidence),"phase":phase}),
         )
         .map_err(|_| Error::Closed)
     }
@@ -353,6 +284,8 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
         shell: i.shell,
         plan: i.plan,
         ir: i.ir,
+        program: i.program,
+        csp: i.csp,
     };
     let scope = Scope {
         instance: i.instance,
@@ -370,10 +303,7 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
         picker: None,
         action: None,
         pending: None,
-        generation: 0,
         cursor: 0,
-        selection: false,
-        slots: Vec::new(),
     });
     b.buf.clear();
     0

@@ -310,6 +310,37 @@ pub fn reviewed_binding(
 
 mod model;
 
+/// Resolved input to the opt-in renderer. The private transfer checker uses
+/// explicit operation grants and currently installs no neutral resolutions.
+pub struct ReviewedProgram {
+    pub binding: transfer_core::Binding,
+    pub schema_version: u32,
+    pub actions: Vec<crate::ir::Action>,
+    pub views: Vec<crate::ir::Node>,
+}
+
+pub fn reviewed_program(
+    program: &Program,
+    policy: &str,
+    plan: &str,
+    approval: &str,
+) -> Result<ReviewedProgram, Diagnostic> {
+    let report = check(program, policy, plan, approval)?;
+    let ir = ports::resolve(program, &report.policy, &report.plan)?;
+    if !ir.derived.is_empty() {
+        return Err(err(
+            "TRANSFER_PAIRING",
+            "derived fields are outside the transfer execution profile",
+        ));
+    }
+    Ok(ReviewedProgram {
+        binding: model::lower(report)?,
+        schema_version: crate::ir::TRANSFER_SCHEMA_VERSION,
+        actions: ir.actions,
+        views: ir.views,
+    })
+}
+
 /// The operator supplies the complete reviewed manifest separately. Exact
 /// comparison also rejects additional permissions, destinations and flow edges.
 pub fn check(

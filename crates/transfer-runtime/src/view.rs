@@ -92,21 +92,18 @@ impl Renderer {
     }
     /// Apply a portable projection action to a speculative VM and DOM.
     /// Only the side channel holds its corresponding local roots.
-    pub fn prepare(&mut self, action: Option<&str>) -> Result<(Vec<u8>, u32)> {
+    pub fn prepare(&mut self, text: &str, mount: bool) -> Result<(Vec<u8>, u32)> {
         if self.pending.is_some() {
             return Err(Error::Busy);
         }
         let mut candidate = self.view.clone();
         let View { vm, dom, index } = &mut candidate;
-        let patches = if let Some(name) = action {
-            if !vm.program.actors[*index]
-                .actions
-                .iter()
-                .any(|a| a.name == name && a.params.is_empty())
-            {
-                return Err(Error::Render);
-            }
-            vm.dispatch_action(*index, name, vec![]);
+        vm.dispatch_action(
+            *index,
+            "project",
+            vec![actor_wasm_runtime::value::Value::Text(text.into())],
+        );
+        let patches = if !mount {
             dom.try_render_dirty(vm)
         } else {
             dom.try_mount_all(vm)

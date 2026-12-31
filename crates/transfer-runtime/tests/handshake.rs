@@ -17,106 +17,473 @@ fn scope() -> Scope {
         public_namespace: 4,
     }
 }
-fn install(path: Path, epoch: u64) -> (Session, Caller) {
-    let (pins, image) = package(path, [1; 32]);
-    Session::install(pins, &image, epoch, scope()).unwrap()
+
+fn install(path: Path, src: &str) -> (Session, Caller) {
+    let (p, i) = package(path, [1; 32], src);
+    let (mut s, c) = Session::install(p, &i, 1, scope()).unwrap();
+    let b = s.mount(c, clock()).unwrap();
+    let _ = accepted(&mut s, c, b);
+    assert!(s.adopted());
+    (s, c)
 }
-fn pick(serial: u64) -> Event<'static> {
-    Event::Pick {
-        operation: "choose_file",
-        gesture: Gesture {
-            serial,
-            trusted: true,
-            active: true,
-            adopted: true,
-        },
-        multiple: false,
-    }
-}
-fn candidate(s: &mut Session, c: Caller, serial: u64) -> Batch {
-    let Some(Command::Open(t)) = s.turn(c, clock(), pick(serial), "").unwrap().delta.command else {
-        panic!()
-    };
-    s.turn(
-        c,
-        clock(),
-        Event::Picked(
-            t,
-            PickResult::Files(&[Candidate {
-                bytes: 4,
-                display_name: "file.pdf",
-                media_type: "application/pdf",
-            }]),
-        ),
-        "picked",
-    )
-    .unwrap()
-    .batch
-    .unwrap()
-}
-fn accepted(s: &mut Session, c: Caller, b: Batch, mask: u8) -> Delta {
+fn accepted(s: &mut Session, c: Caller, b: Batch) -> Delta {
     let d = s
-        .finish(c, clock(), b.key, Frame::Accepted, b.count, mask)
+        .finish(c, clock(), b.key, Frame::Accepted, b.count)
         .unwrap();
     assert!(
-        s.finish(c, clock(), b.key, Frame::Accepted, b.count, mask)
+        s.finish(c, clock(), b.key, Frame::Accepted, b.count)
             .is_err()
     );
     d
 }
-fn mount(s: &mut Session, c: Caller) {
-    assert!(s.turn(c, clock(), pick(1), "").is_err());
-    let b = s.mount(c, clock()).unwrap();
-    assert!(s.turn(c, clock(), pick(1), "").is_err());
-    let _ = accepted(s, c, b, 0);
-    assert!(s.adopted());
+fn pick(s: &mut Session, c: Caller, serial: u64) -> Ticket {
+    let Some(Command::Open(t)) = s
+        .choose(
+            c,
+            clock(),
+            Gesture {
+                serial,
+                trusted: true,
+                active: true,
+                adopted: true,
+            },
+        )
+        .unwrap()
+        .delta
+        .command
+    else {
+        panic!()
+    };
+    t
+}
+fn offer(s: &mut Session, c: Caller, n: u64, result: PickResult<'_>) -> Batch {
+    let t = pick(s, c, n);
+    s.turn(c, clock(), Event::Picked(t, result))
+        .unwrap()
+        .batch
+        .unwrap()
+}
+fn candidate(name: &str) -> Candidate<'_> {
+    Candidate {
+        bytes: 4,
+        display_name: name,
+        media_type: if name.ends_with("pdf") {
+            "application/pdf"
+        } else {
+            "text/plain"
+        },
+    }
+}
+fn select(s: &mut Session, c: Caller, n: u64, name: &str) {
+    let b = offer(s, c, n, PickResult::Files(&[candidate(name)]));
+    assert!(matches!(
+        accepted(s, c, b).observation,
+        Some(Observation::Published(_))
+    ));
+}
+fn begin(s: &mut Session, c: Caller, action: &str) -> Observation {
+    let t = s.turn(c, clock(), Event::Begin(action)).unwrap();
+    assert!(t.delta.command.is_none());
+    accepted(s, c, t.batch.unwrap()).observation.unwrap()
+}
+fn resume(s: &mut Session, c: Caller, t: Ticket) -> Outcome {
+    let r = s.turn(c, clock(), Event::Resume(t)).unwrap();
+    assert!(matches!(
+        accepted(s, c, r.batch.unwrap()).observation,
+        Some(Observation::Finished(_))
+    ));
+    r.settled.unwrap()
 }
 #[test]
-fn deployment_requires_independent_approval() {
-    let (source, policy, plan, approval) = fixture();
-    let mut unapproved: serde_json::Value = serde_json::from_str(&approval).unwrap();
-    unapproved["actions"] = serde_json::json!({});
+fn examples() {
     for path in ALL {
-        let result = Deployment {
-            path,
-            actor: 0,
-            slots: vec!["main".into()],
-            module: [1; 32],
-            neutral: false,
+        for (src, name) in [(UPLOAD, "paper.pdf"), (LOCAL, "note.txt")] {
+            let (mut s, c) = install(path, src);
+            select(&mut s, c, 1, name);
+            let upload = src == UPLOAD;
+            assert_eq!(
+                s.text(c).unwrap(),
+                if upload {
+                    "paper.pdf\nReady"
+                } else {
+                    "Select local notes\n"
+                }
+            );
+            let Observation::Ready(t) =
+                begin(&mut s, c, if upload { "send" } else { "read_first" })
+            else {
+                panic!()
+            };
+            let Some(Observation::Settling(t)) = s
+                .turn(c, clock(), Event::Cancel(t))
+                .unwrap()
+                .delta
+                .observation
+            else {
+                panic!()
+            };
+            assert_eq!(resume(&mut s, c, t), Outcome::Cancelled);
+            assert_eq!(
+                s.text(c).unwrap(),
+                if upload {
+                    "paper.pdf\nUpload cancelled"
+                } else {
+                    "Cancelled\n"
+                }
+            );
         }
-        .reviewed_image(&source, policy, plan, &unapproved.to_string(), &view(path));
-        assert!(result.is_err());
     }
 }
 
+fn drain(s: &mut Session) -> (Vec<Outcome>, usize) {
+    let mut evidence = vec![];
+    let mut disposed = 0;
+    while let Some(turn) = s.poll(clock()).unwrap() {
+        assert!(turn.batch.is_none());
+        if let Some(Observation::Retired(_, Some(out))) = turn.delta.observation {
+            evidence.push(out);
+        }
+        match turn.delta.command {
+            Some(Command::Dispose(f)) => {
+                disposed += 1;
+                s.acknowledge_cleanup(clock(), Event::Dropped(f)).unwrap();
+            }
+            Some(Command::Abort(t)) => s.acknowledge_cleanup(clock(), Event::Aborted(t)).unwrap(),
+            _ => (),
+        }
+    }
+    (evidence, disposed)
+}
 #[test]
-fn exact_pairing_omission_and_legacy_rejection() {
+fn author_controls_ownership_arguments_and_continuation() {
     for path in ALL {
-        let (pins, image) = package(path, [1; 32]);
+        let changed = UPLOAD
+            .replace("Ready", "Accepted")
+            .replace("document-17", "document-21")
+            .replace("Upload cancelled", "Stopped");
+        let (mut s, c) = install(path, &changed);
+        select(&mut s, c, 1, "choice.pdf");
+        assert_eq!(s.text(c).unwrap(), "choice.pdf\nAccepted");
+        let Observation::Ready(t) = begin(&mut s, c, "send") else {
+            panic!()
+        };
+        let v = s.invocation(c).unwrap();
+        assert_eq!(v.context, digest(br#"{"document_id":"document-21"}"#));
+        assert_eq!(v.operation, "upload_document");
+        assert!(v.file == Some(s.resolve(c, s.locals(c).unwrap()[0]).unwrap()));
+        assert!(s.turn(c, clock(), Event::Finish(t)).is_err());
+        let Some(Observation::Settling(t)) = s
+            .turn(c, clock(), Event::Cancel(t))
+            .unwrap()
+            .delta
+            .observation
+        else {
+            panic!()
+        };
+        assert_eq!(resume(&mut s, c, t), Outcome::Cancelled);
+        assert_eq!(s.text(c).unwrap(), "choice.pdf\nStopped");
+        let (mut s, c) = install(
+            path,
+            &UPLOAD.replace("set selection=item;", "set selection=null;"),
+        );
+        select(&mut s, c, 1, "choice.pdf");
+        assert!(s.locals(c).unwrap().is_empty());
+        assert!(s.turn(c, clock(), Event::Begin("send")).is_err());
+        assert_eq!(drain(&mut s).1, 1);
+    }
+}
+#[test]
+fn typed_picker_failures_preserve_roots_and_timeout_is_transactional() {
+    for path in ALL {
+        let (mut s, c) = install(path, UPLOAD);
+        select(&mut s, c, 1, "a.pdf");
+        let f = s.locals(c).unwrap()[0];
+        let invalid = [candidate("bad.txt")];
+        let large = std::array::from_fn::<_, 9, _>(|_| candidate("a.pdf"));
+        for (i, result) in [
+            PickResult::Files(&[]),
+            PickResult::Cancelled,
+            PickResult::Failed,
+            PickResult::Files(&invalid),
+            PickResult::Files(&large),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = s.text(c).unwrap();
+            let b = offer(&mut s, c, 2 + i as u64, result);
+            assert_eq!(s.text(c).unwrap(), before);
+            let _ = accepted(&mut s, c, b);
+            assert!(s.resolve(c, f).is_ok());
+            assert_eq!(
+                s.text(c).unwrap(),
+                if i < 2 {
+                    "a.pdf\nSelection cancelled"
+                } else {
+                    "a.pdf\nSelection failed"
+                }
+            );
+        }
+        select(&mut s, c, 7, "b.pdf");
+        assert!(s.resolve(c, f).is_err());
+        assert_eq!(drain(&mut s).1, 1);
+        let _ = pick(&mut s, c, 8);
+        let now = Clock {
+            monotonic: s.deadline().unwrap(),
+            unix: Some(1090),
+        };
+        let batch = s.poll(now).unwrap().unwrap().batch.unwrap();
+        assert_eq!(s.text(c).unwrap(), "b.pdf\nReady");
+        let _ = s
+            .finish(c, now, batch.key, Frame::Accepted, batch.count)
+            .unwrap();
+        assert_eq!(s.text(c).unwrap(), "b.pdf\nSelection failed");
+    }
+}
+#[test]
+fn stale_alias_read_and_release_do_not_strand_current_file() {
+    for path in ALL {
+        let (mut s, c) = install(path, &aliases());
+        select(&mut s, c, 1, "a.txt");
+        let stale = s.locals(c).unwrap()[0];
+        assert_eq!(format!("{stale:?}"), "<local>");
+        select(&mut s, c, 2, "b.txt");
+        assert!(s.resolve(c, stale).is_err());
+        assert_eq!(drain(&mut s).1, 1);
+        let Observation::Settling(t) = begin(&mut s, c, "previous") else {
+            panic!()
+        };
+        assert_eq!(resume(&mut s, c, t), Outcome::Failed(Refusal::Unavailable));
+        let Observation::Settling(t) = begin(&mut s, c, "discard") else {
+            panic!()
+        };
+        assert_eq!(resume(&mut s, c, t), Outcome::Returned);
+        assert!(matches!(
+            begin(&mut s, c, "read_first"),
+            Observation::Ready(_)
+        ));
+        s.close();
+        assert_eq!(drain(&mut s).1, 1);
+        assert_eq!(s.usage().held, 0);
+    }
+}
+fn issue(s: &mut Session, c: Caller, src: &str) -> Ticket {
+    let (source, policy, plan, approval) = fixture(src);
+    let binding =
+        wodget::language::transfer::reviewed_binding(&source, policy, &plan, &approval).unwrap();
+    let upload = src == UPLOAD;
+    let Observation::Ready(t) = begin(s, c, if upload { "send" } else { "read_first" }) else {
+        panic!()
+    };
+    let auth = Authority {
+        plan: binding.plan,
+        context: s.invocation(c).unwrap().context,
+        step: if upload {
+            binding.network["upload_document"][0].fingerprint
+        } else {
+            binding.plan
+        },
+        request_bytes: if upload { 4 } else { 0 },
+    };
+    let Some(Observation::Reserved(t)) = s
+        .turn(c, clock(), Event::Reserve(t, auth))
+        .unwrap()
+        .delta
+        .observation
+    else {
+        panic!()
+    };
+    let Some(Command::Issue(dispatch)) = s
+        .turn(c, clock(), Event::Issue(t, auth))
+        .unwrap()
+        .delta
+        .command
+    else {
+        panic!()
+    };
+    assert!(
+        s.turn(c, clock(), Event::Issue(t, auth))
+            .unwrap()
+            .delta
+            .command
+            .is_none()
+    );
+    dispatch.ticket
+}
+#[test]
+fn returned_payload_reaches_checked_tail_only_after_ack() {
+    for path in ALL {
+        for src in [UPLOAD, LOCAL] {
+            let upload = src == UPLOAD;
+            let (mut s, c) = install(path, src);
+            select(&mut s, c, 1, if upload { "a.pdf" } else { "a.txt" });
+            let t = issue(&mut s, c, src);
+            let d = if upload {
+                s.reply(c, clock(), t, 200, Response::UploadId("receipt"))
+            } else {
+                s.reply(c, clock(), t, 0, Response::Read("body"))
+            }
+            .unwrap();
+            let Some(Observation::Settling(k)) = d.delta.observation else {
+                panic!()
+            };
+            let before = s.text(c).unwrap();
+            let r = s.turn(c, clock(), Event::Resume(k)).unwrap();
+            assert_eq!(r.settled, Some(Outcome::Returned));
+            assert_eq!(s.text(c).unwrap(), before);
+            let _ = accepted(&mut s, c, r.batch.unwrap());
+            assert_eq!(
+                s.text(c).unwrap(),
+                if upload {
+                    "a.pdf\nreceipt"
+                } else {
+                    "Select local notes\nbody"
+                }
+            );
+        }
+    }
+}
+#[test]
+fn unknown_correlation_survives_failed_final_and_recovery() {
+    for path in ALL {
+        let (mut s, c) = install(path, UPLOAD);
+        select(&mut s, c, 1, "a.pdf");
+        let issued = issue(&mut s, c, UPLOAD);
+        let Some(Observation::Settling(t)) = s
+            .turn(c, clock(), Event::Reply(issued, Reply::Lost))
+            .unwrap()
+            .delta
+            .observation
+        else {
+            panic!()
+        };
+        let r = s.turn(c, clock(), Event::Resume(t)).unwrap();
+        let Some(Outcome::Unknown(id)) = r.settled else {
+            panic!()
+        };
+        assert_eq!(id.public_id(), "request-4-0-1");
+        let b = r.batch.unwrap();
+        let d = s.finish(c, clock(), b.key, Frame::Rejected, 0).unwrap();
+        if path != Path::Staged {
+            let Some(Observation::Recovering(t)) = d.observation else {
+                panic!()
+            };
+            let recovery = s.turn(c, clock(), Event::Recover(t)).unwrap();
+            assert_eq!(recovery.settled, Some(Outcome::Unknown(id)));
+            let b = recovery.batch.unwrap();
+            let _ = s.finish(c, clock(), b.key, Frame::Rejected, 0).unwrap();
+        }
+        assert!(!s.adopted());
+        assert_eq!(drain(&mut s), (vec![Outcome::Unknown(id)], 1));
+        assert_eq!(drain(&mut s), (vec![], 0));
+    }
+}
+#[test]
+fn no_frame_rejection_releases_budget_before_next_offer() {
+    let (mut s, c) = install(Path::Immediate, &oversize());
+    select(&mut s, c, 1, "a.pdf");
+    let t = pick(&mut s, c, 2);
+    let name = format!("{}.pdf", "a".repeat(251));
+    let d = s
+        .turn(
+            c,
+            clock(),
+            Event::Picked(t, PickResult::Files(&[candidate(&name)])),
+        )
+        .unwrap();
+    assert!(d.batch.is_none());
+    assert!(matches!(
+        d.delta.observation,
+        Some(Observation::Selection(
+            _,
+            Selection::Failed(Refusal::Protocol)
+        ))
+    ));
+    assert_eq!(drain(&mut s).1, 1);
+    select(&mut s, c, 3, "c.pdf");
+    assert_eq!(drain(&mut s).1, 1);
+    assert_eq!(s.usage().held, 1);
+}
+#[test]
+fn paired_ssr_approval_versions_and_owner_are_exact() {
+    let (src, policy, plan, approval) = fixture(UPLOAD);
+    for path in ALL {
+        let deployment = |actor| Deployment {
+            actor,
+            path,
+            slots: vec!["other".into(), "main".into()],
+            module: [1; 32],
+        };
+        assert!(
+            deployment(1)
+                .reviewed_image(&src, policy, &plan, "{}")
+                .is_err()
+        );
+        assert!(
+            deployment(0)
+                .reviewed_image(&src, policy, &plan, &approval)
+                .is_err()
+        );
+        let (pins, image) = deployment(1)
+            .reviewed_image(&src, policy, &plan, &approval)
+            .unwrap();
+        assert_eq!(pins.ir, 62);
+        assert_eq!(
+            pins.ssr(&image).unwrap(),
+            "<p>No file selected\nChoose a file</p>"
+        );
+        let (mut s, c) = Session::install(pins, &image, 5, scope()).unwrap();
+        let replay = || Gesture {
+            serial: 1,
+            trusted: false,
+            active: true,
+            adopted: true,
+        };
+        assert!(s.choose(c, clock(), replay()).is_err());
+        let b = s.mount(c, clock()).unwrap();
+        assert!(s.choose(c, clock(), replay()).is_err());
+        let _ = accepted(&mut s, c, b);
+        assert!(s.choose(c, clock(), replay()).is_err());
+        assert!(s.locals(c).unwrap().is_empty());
+        select(&mut s, c, 2, "fresh.pdf");
+        let (different, _) = package(path, [1; 32], &UPLOAD.replace("Ready", "Accepted"));
         for wrong in [
             Pins {
                 module: [2; 32],
                 ..pins
             },
             Pins {
-                shell: [3; 32],
+                image: [2; 32],
                 ..pins
             },
             Pins {
-                plan: [4; 32],
+                plan: [2; 32],
                 ..pins
             },
-            Pins { ir: 61, ..pins },
             Pins {
-                path: if path == Path::Shared {
-                    Path::WebSes
+                shell: [2; 32],
+                ..pins
+            },
+            Pins {
+                csp: [2; 32],
+                ..pins
+            },
+            Pins {
+                program: different.program,
+                ..pins
+            },
+            Pins { ir: 63, ..pins },
+            Pins {
+                path: if path == Path::WebSes {
+                    Path::Immediate
                 } else {
-                    Path::Shared
+                    Path::WebSes
                 },
                 ..pins
             },
         ] {
             assert!(Session::install(wrong, &image, 1, scope()).is_err());
+            assert!(wrong.ssr(&image).is_err());
         }
         let mut mixed = image.clone();
         mixed[4] -= 1;
@@ -136,180 +503,48 @@ fn exact_pairing_omission_and_legacy_rejection() {
             let mut runtime = actor_wasm_runtime::Runtime::new();
             let n = runtime.set_input_bytes(&image).unwrap();
             assert!(runtime.load_program_from_input(n) < 0);
-            let ordinary = view(path);
-            let n = runtime.set_input_bytes(&ordinary).unwrap();
-            assert_eq!(runtime.load_program_from_input(n), 1);
-            assert_eq!(runtime.mount_ssr(), 0);
-            let ssr = String::from_utf8_lossy(runtime.output());
-            assert!(ssr.contains("Idle"));
-            for forbidden in [
-                "local::file",
-                "upload_document",
-                "choose_file",
-                "request-",
-                "file.pdf",
-                "transfer.local",
-                "type=file",
-            ] {
-                assert!(!ssr.contains(forbidden));
-            }
-            assert!(Session::install(pins, &ordinary, 1, scope()).is_err());
         }
     }
 }
 #[test]
-fn commit_and_retirement_all_paths() {
+fn wrong_owner_failed_and_missing_ack_do_not_publish() {
     for path in ALL {
-        let (mut s, c) = install(path, 1);
-        let (mut other, foreign) = install(path, 2);
-        mount(&mut s, c);
-        mount(&mut other, foreign);
-        let a = candidate(&mut s, c, 1);
-        assert!(s.locals(c).unwrap().is_empty());
-        assert!(
-            s.finish(foreign, clock(), a.key, Frame::Accepted, a.count, 1)
-                .is_err()
-        );
-        assert!(matches!(
-            accepted(&mut s, c, a, 1).observation,
-            Some(Observation::Published(_))
-        ));
-        let leaf = s.locals(c).unwrap()[0];
-        assert_eq!(format!("{leaf:?}"), "<local>");
-        assert!(other.resolve(foreign, leaf).is_err());
-        let f = s.resolve(c, leaf).unwrap();
-        let Some(Observation::Running(t)) = s
-            .turn(c, clock(), Event::Begin("send"), "")
-            .unwrap()
-            .delta
-            .observation
-        else {
-            panic!()
-        };
-        let staged = s
-            .turn(
-                c,
-                clock(),
-                Event::Stage(
-                    t,
-                    Invocation {
-                        operation: "upload_document",
-                        file: Some(f),
-                        context: [8; 32],
-                        argument_bytes: 1,
-                    },
-                ),
-                "parked",
-            )
-            .unwrap();
-        let b = staged.batch.unwrap();
-        assert!(staged.delta.command.is_none());
-        assert!(!String::from_utf8_lossy(&b.bytes).contains("file.pdf"));
-        assert!(s.turn(c, clock(), Event::Cancel(t), "").is_err());
-        let Some(Observation::Ready(t)) = accepted(&mut s, c, b, 0).observation else {
-            panic!()
-        };
-        let (src, policy, plan, approval) = fixture();
-        let plan =
-            wodget::language::transfer::reviewed_binding(&src, policy, plan, &approval).unwrap();
-        let auth = Authority {
-            plan: plan.plan,
-            step: plan.network["upload_document"][0].fingerprint,
-            context: [8; 32],
-            request_bytes: 4,
-        };
-        let Some(Observation::Reserved(t)) = s
-            .turn(c, clock(), Event::Reserve(t, auth), "")
-            .unwrap()
-            .delta
-            .observation
-        else {
-            panic!()
-        };
-        assert!(matches!(
-            s.turn(c, clock(), Event::Issue(t, auth), "")
-                .unwrap()
-                .delta
-                .command,
-            Some(Command::Issue(_))
-        ));
-        assert!(
-            s.turn(c, clock(), Event::Issue(t, auth), "")
-                .unwrap()
-                .delta
-                .command
-                .is_none()
-        );
-        let b = candidate(&mut s, c, 2);
-        assert!(matches!(
-            s.finish(c, clock(), b.key, Frame::Partial, 0, 0)
-                .unwrap()
-                .command,
-            Some(Command::Remount(_))
-        ));
-        assert!(s.resolve(c, leaf).is_err());
-        let mut unknown = 0;
-        while let Some(d) = s.poll(clock()).unwrap() {
-            if let Some(Observation::Retired(_, Some(Outcome::Unknown(_)))) = d.observation {
-                unknown += 1;
-            }
-            match d.command {
-                Some(Command::Dispose(f)) => {
-                    s.acknowledge_cleanup(clock(), Event::Dropped(f)).unwrap()
-                }
-                Some(Command::Abort(t)) => {
-                    s.acknowledge_cleanup(clock(), Event::Aborted(t)).unwrap()
-                }
-                _ => (),
-            }
-        }
-        assert_eq!(unknown, 1);
-    }
-}
-#[test]
-fn rejected_candidate_does_not_publish() {
-    for path in ALL {
-        let (mut s, c) = install(path, 1);
-        mount(&mut s, c);
-        let a = candidate(&mut s, c, 1);
-        let _ = accepted(&mut s, c, a, 1);
-        let leaf = s.locals(c).unwrap()[0];
-        let b = candidate(&mut s, c, 2);
-        let d = s.finish(c, clock(), b.key, Frame::Rejected, 0, 0).unwrap();
-        if path == Path::Staged {
-            assert!(matches!(d.command, Some(Command::Remount(_))));
-        } else {
-            assert!(s.resolve(c, leaf).is_ok());
-        }
-    }
-}
-
-#[test]
-fn missing_or_malformed_browser_ack_retires_without_a_release() {
-    for path in ALL {
-        for mode in 0..3 {
-            let (mut s, c) = install(path, 4);
-            mount(&mut s, c);
-            let frame = candidate(&mut s, c, 1);
+        let (p, i) = package(path, [1; 32], UPLOAD);
+        let (_, foreign) = Session::install(p, &i, 2, scope()).unwrap();
+        for mode in 0..4 {
+            let (mut s, c) = install(path, UPLOAD);
+            select(&mut s, c, 1, "a.pdf");
+            let root = s.locals(c).unwrap()[0];
+            let b = offer(&mut s, c, 2, PickResult::Files(&[candidate("b.pdf")]));
+            assert!(
+                s.finish(foreign, clock(), b.key, Frame::Accepted, b.count)
+                    .is_err()
+            );
             let d = match mode {
-                0 => s
-                    .poll(Clock {
+                0 => {
+                    s.poll(Clock {
                         monotonic: s.deadline().unwrap(),
                         unix: None,
                     })
                     .unwrap()
-                    .unwrap(),
+                    .unwrap()
+                    .delta
+                }
                 1 => s
-                    .finish(c, clock(), frame.key, Frame::Accepted, frame.count + 1, 1)
+                    .finish(c, clock(), b.key, Frame::Accepted, b.count + 1)
                     .unwrap(),
-                _ => s
-                    .finish(c, clock(), frame.key, Frame::Accepted, frame.count, 2)
-                    .unwrap(),
+                2 => s.finish(c, clock(), b.key, Frame::Partial, 0).unwrap(),
+                _ => s.finish(c, clock(), b.key, Frame::Rejected, 0).unwrap(),
             };
-            assert!(matches!(d.command, Some(Command::Remount(_))));
-            assert!(!s.adopted());
+            if mode == 3 && path != Path::Staged {
+                assert!(s.resolve(c, root).is_ok());
+                assert_eq!(s.text(c).unwrap(), "a.pdf\nReady");
+            } else {
+                assert!(matches!(d.command, Some(Command::Remount(_))));
+                assert!(!s.adopted());
+            }
             assert!(
-                s.finish(c, clock(), frame.key, Frame::Accepted, frame.count, 1)
+                s.finish(c, clock(), b.key, Frame::Accepted, b.count)
                     .is_err()
             );
         }
@@ -317,69 +552,179 @@ fn missing_or_malformed_browser_ack_retires_without_a_release() {
 }
 
 #[test]
-fn ordinary_artifacts_are_unchanged_by_pairing() {
-    use wodget::{check, parser, web};
-    let p = parser::parse(include_str!("common/projection.wodget")).unwrap();
-    let policy=check::Policy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"uses":[],"reads":[]}}}"#).unwrap();
-    let checked = check::check(&p, &policy).unwrap();
-    let baseline = web::emit(&checked);
-    let wir = view(Path::Shared);
-    for path in ALL {
-        let _ = install(path, 1);
+fn recovering_action_owns_slot_until_recovery_ack() {
+    for path in [Path::WebStatic, Path::WebSes, Path::Shared, Path::Immediate] {
+        let (mut s, c) = install(path, LOCAL);
+        select(&mut s, c, 1, "a.txt");
+        let b = s
+            .turn(c, clock(), Event::Begin("discard"))
+            .unwrap()
+            .batch
+            .unwrap();
+        let Some(Observation::Recovering(t)) = s
+            .finish(c, clock(), b.key, Frame::Rejected, 0)
+            .unwrap()
+            .observation
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            s.turn(c, clock(), Event::Begin("read_first")),
+            Err(Error::Busy)
+        ));
+        let b = s
+            .turn(c, clock(), Event::Recover(t))
+            .unwrap()
+            .batch
+            .unwrap();
+        let _ = accepted(&mut s, c, b);
+        assert!(matches!(
+            begin(&mut s, c, "read_first"),
+            Observation::Ready(_)
+        ));
     }
-    let after = web::emit(&checked);
-    assert_eq!(baseline.files, after.files);
-    assert!(after.binary_files.is_empty());
-    assert!(
-        !after
-            .files
-            .values()
-            .any(|s| s.contains("installTransfer") || s.contains("transfer.local.v1"))
-    );
-    assert_eq!(wir, view(Path::Shared));
-    println!(
-        "Ordinary fixture web bytes {}, WIR bytes {}, additional transfer assets 0",
-        after.files.values().map(String::len).sum::<usize>(),
-        wir.len()
-    );
+}
+#[test]
+fn failure_payloads_are_language_values() {
+    let src = UPLOAD
+        .replace(
+            "set message=\"Selection failed\";",
+            "set message=text(problem.code);",
+        )
+        .replace(
+            "set message=\"Upload refused\";",
+            "set message=text(problem.retry);",
+        );
+    for path in ALL {
+        let (mut s, c) = install(path, &src);
+        let b = offer(&mut s, c, 1, PickResult::Files(&[candidate("invalid.txt")]));
+        let _ = accepted(&mut s, c, b);
+        assert_eq!(s.text(c).unwrap(), "No file selected\ndenied");
+        select(&mut s, c, 2, "ok.pdf");
+        let Observation::Ready(t) = begin(&mut s, c, "send") else {
+            panic!()
+        };
+        let auth = Authority {
+            plan: [0; 32],
+            step: [0; 32],
+            context: [0; 32],
+            request_bytes: 0,
+        };
+        let Some(Observation::Settling(t)) = s
+            .turn(c, clock(), Event::Reserve(t, auth))
+            .unwrap()
+            .delta
+            .observation
+        else {
+            panic!()
+        };
+        assert_eq!(resume(&mut s, c, t), Outcome::Failed(Refusal::Denied));
+        assert_eq!(s.text(c).unwrap(), "ok.pdf\nnever");
+    }
 }
 
 #[test]
-fn shared_program_cannot_select_a_sibling_actor() {
-    use wodget::{check, parser, wasm::ir_encode};
-    let src = include_str!("common/projection.wodget").replace(
-        "actor main",
-        r#"actor other {view {<p>Sibling</p>}} actor main"#,
-    );
-    let p = parser::parse(&src).unwrap();
-    let policy=check::Policy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"other":{"uses":[],"reads":[]},"main":{"uses":[],"reads":[]}}}"#).unwrap();
-    let checked = check::check(&p, &policy).unwrap();
-    for path in [Path::Shared, Path::Immediate, Path::Staged] {
-        let wir = if path == Path::Shared {
-            ir_encode::encode_checked(&checked).unwrap()
-        } else {
-            ir_encode::encode_actor_slice_default(&checked, Some(&policy), 1).unwrap()
+fn deadlines_due_together_commit_picker_notice_then_settle_read() {
+    for path in ALL {
+        let src = LOCAL.replacen(
+            "set message=\"Cancelled\";",
+            "set message=if read_first.pending then \"Reading\" else \"Idle\";",
+            1,
+        );
+        let (mut s, c) = install(path, &src);
+        select(&mut s, c, 1, "a.txt");
+        assert!(matches!(
+            begin(&mut s, c, "read_first"),
+            Observation::Ready(_)
+        ));
+        let b = offer(&mut s, c, 2, PickResult::Cancelled);
+        let _ = accepted(&mut s, c, b);
+        assert_eq!(s.text(c).unwrap(), "Reading\n");
+        let _ = pick(&mut s, c, 3);
+        let now = Clock {
+            monotonic: 100,
+            unix: Some(1099),
         };
-        for actor in [0, 1] {
-            let spec = Deployment {
-                path,
-                actor,
-                slots: vec!["other".into(), "main".into()],
-                module: [1; 32],
-                neutral: true,
+        let b = s.poll(now).unwrap().unwrap().batch.unwrap();
+        let _ = s.finish(c, now, b.key, Frame::Accepted, b.count).unwrap();
+        assert_eq!(s.text(c).unwrap(), "Selection failed\n");
+        let Some(Observation::Settling(t)) = s.poll(now).unwrap().unwrap().delta.observation else {
+            panic!()
+        };
+        let r = s.turn(c, now, Event::Resume(t)).unwrap();
+        assert!(matches!(r.settled, Some(Outcome::Failed(_))));
+        let b = r.batch.unwrap();
+        let _ = s.finish(c, now, b.key, Frame::Accepted, b.count).unwrap();
+        assert_eq!(s.text(c).unwrap(), "Read failed\n");
+    }
+}
+#[test]
+fn malformed_current_reply_settles_without_waiting_for_timeout() {
+    let oversized = "a".repeat(65537);
+    for src in [LOCAL, UPLOAD] {
+        for wrong_type in [false, true] {
+            let upload = src == UPLOAD;
+            let (mut s, c) = install(Path::Immediate, src);
+            select(&mut s, c, 1, if upload { "a.pdf" } else { "a.txt" });
+            let stale = pick(&mut s, c, 2);
+            let b = s
+                .turn(c, clock(), Event::Dismiss(stale))
+                .unwrap()
+                .batch
+                .unwrap();
+            let _ = accepted(&mut s, c, b);
+            let t = issue(&mut s, c, src);
+            let response = || match (upload, wrong_type) {
+                (true, false) => Response::UploadId(&oversized),
+                (false, false) => Response::Read(&oversized),
+                (true, true) => Response::Read("body"),
+                (false, true) => Response::UploadId("id"),
             };
-            let (src, policy, plan, approval) = fixture();
-            let result = spec.reviewed_image(&src, policy, plan, &approval, &wir);
-            if actor == 0 {
-                assert!(result.is_err());
-                continue;
+            let usage = s.usage();
+            assert!(
+                s.reply(c, clock(), stale, 200, response())
+                    .unwrap()
+                    .delta
+                    .observation
+                    .is_none()
+            );
+            assert_eq!(s.usage(), usage);
+            let Some(Observation::Settling(t)) = s
+                .reply(c, clock(), t, 200, response())
+                .unwrap()
+                .delta
+                .observation
+            else {
+                panic!()
+            };
+            let outcome = resume(&mut s, c, t);
+            if upload {
+                assert!(matches!(outcome, Outcome::Unknown(_)));
+            } else {
+                assert_eq!(outcome, Outcome::Failed(Refusal::Protocol));
             }
-            let (pins, image) = result.unwrap();
-            let (mut s, c) = Session::install(pins, &image, 5, scope()).unwrap();
-            mount(&mut s, c);
-            let b = candidate(&mut s, c, 1);
-            let _ = accepted(&mut s, c, b, 1);
-            assert_eq!(s.locals(c).unwrap().len(), 1);
+            assert_eq!((s.usage().reads, s.usage().bodies), (0, 0));
+            assert!(matches!(
+                begin(&mut s, c, if upload { "send" } else { "read_first" }),
+                Observation::Ready(_)
+            ));
         }
+    }
+}
+#[test]
+fn oversized_initial_projection_never_packages_or_reaches_ssr() {
+    let src = UPLOAD.replace("Choose a file", &"a".repeat(1024)).replace(
+        "<p role=\"status\">{message}</p>",
+        &"<p>{message}</p>".repeat(257),
+    );
+    let (src, policy, plan, approval) = fixture(&src);
+    for path in ALL {
+        let spec = Deployment {
+            actor: 0,
+            path,
+            slots: vec!["main".into()],
+            module: [1; 32],
+        };
+        assert!(spec.reviewed_image(&src, policy, &plan, &approval).is_err());
     }
 }

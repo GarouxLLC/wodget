@@ -15,10 +15,13 @@ noninterference claim.
 ## Core compiler and policy boundary
 
 - **T1.4 runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
-  checks pinned image, actor, shell and helper identities before adoption.
-  Provisional local values stay outside portable view frames. Matching,
-  single-use publication gates both candidate retention and segment release.
-  Tests exercise synthetic metadata and local projections. Generic transfer
+  lowers reviewed actions and text expressions into a pinned Rust program.
+  The trusted bootstrap checks the CSP profile and loads the shell with
+  integrity enforcement. The helper checks the program, owner, IR, plan,
+  renderer and module pairing. Local values stay outside portable frames.
+  Single-use acknowledgements gate candidate retention and segment release.
+  Recovery and retirement preserve host evidence. Closing stops admission
+  while bounded cleanup continues. Synthetic inputs only. General transfer
   emission, physical IO and provider authorization remain disabled.
 
 - **T1.3 transfer decisions.** The [pure broker](t1-transfer-lifecycle.md#rust-decision-interface)

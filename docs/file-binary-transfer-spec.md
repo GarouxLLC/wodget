@@ -5,8 +5,8 @@ define language and runtime work. Provider integrations and the
 [Wodget reference application](document-reference-application.md) supply
 release evidence. T1.1a and the [T1.2 design checker](t1-transfer-review.md)
 are non-emitting. T1.3 adds the [deterministic decision core](t1-transfer-lifecycle.md#rust-decision-interface).
-T1.4 pairs a [private helper and view](t1-runtime-handshake.md) on the
-opt-in handshake path. Shipping authority, file IO, version changes and browser
+T1.4 executes the [reviewed transfer profile](t1-runtime-handshake.md)
+with synthetic facts. Shipping authority, file IO, catalog changes and browser
 acceptance below remain pending. The local D3 prototype is separate.
 
 ## T1 · Surface and authority

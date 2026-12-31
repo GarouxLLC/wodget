@@ -2,7 +2,7 @@
 mod browser_driver;
 mod common;
 
-use common::{ALL, package};
+use common::*;
 use std::{
     collections::BTreeMap,
     fs,
@@ -17,6 +17,15 @@ use transfer_runtime::*;
 #[test]
 #[ignore = "explicit Chromium suite. Build transfer-runtime.wasm first"]
 fn browser_handshake() {
+    // Separate the SES policy and stay within the driver's per-page input cap.
+    let (ses, static_policy) = ALL.split_at(1);
+    run(ses);
+    for group in static_policy.chunks(2) {
+        run(group);
+    }
+}
+fn run(paths: &[Path]) {
+    let ses = paths == [Path::WebSes];
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = here.join("../../test-output").join(format!(
         "handshake-{}",
@@ -31,16 +40,36 @@ fn browser_handshake() {
     let module = digest(&bytes);
     let mut files = BTreeMap::new();
     let mut pins = vec![];
-    for (i, path) in ALL.into_iter().chain(ALL).enumerate() {
-        let (p, image) = if i < ALL.len() {
-            package(path, module)
-        } else {
-            local_package(path, module)
-        };
-        pins.push(serde_json::json!({"path":path,"module":module,"image":p.image,"shell":p.shell,"plan":p.plan,"ir":p.ir,
-            "epoch":i+1,"instance":1,"generation":1,"session":1,"revision":1,"namespace":i+1}));
-        files.insert(format!("/image{i}"), ("application/octet-stream", image));
+    for &path in paths {
+        for (case, src) in [
+            ("upload", UPLOAD.to_string()),
+            ("local", LOCAL.into()),
+            ("hooks", LOCAL.into()),
+            ("alias", aliases()),
+            ("large", oversize()),
+        ] {
+            if case == "large" && path != Path::Immediate {
+                continue;
+            }
+            let i = pins.len();
+            let (p, image) = package(path, module, &src);
+            let ssr = p.ssr(&image).unwrap();
+            pins.push(serde_json::json!({"case":case,"ssr":ssr,"pins":{"path":path,"module":module,"image":p.image,"shell":p.shell,"plan":p.plan,"ir":p.ir,"program":p.program,"csp":p.csp,
+            "epoch":i+1,"instance":1,"generation":1,"session":1,"revision":1,"namespace":i+1}}));
+            files.insert(format!("/image{i}"), ("application/octet-stream", image));
+        }
     }
+    files.insert(
+        "/bootstrap.mjs".into(),
+        ("text/javascript", LOADER.as_bytes().to_vec()),
+    );
+    files.insert(
+        "/stale.mjs".into(),
+        (
+            "text/javascript",
+            include_bytes!("common/stale.mjs").to_vec(),
+        ),
+    );
     files.insert(
         "/pins".to_string(),
         ("application/json", serde_json::to_vec(&pins).unwrap()),
@@ -48,7 +77,23 @@ fn browser_handshake() {
     files.insert("/helper".to_string(), ("application/wasm", bytes));
     files.insert(
         "/".to_string(),
-        ("text/html", include_bytes!("common/browser.html").to_vec()),
+        (
+            "text/html",
+            include_str!("common/browser.html")
+                .replace(
+                    "CSP_POLICY",
+                    csp(if ses { Path::WebSes } else { Path::WebStatic }),
+                )
+                .replace(
+                    "SES_SCRIPT",
+                    if ses {
+                        include_str!("common/ses.html")
+                    } else {
+                        ""
+                    },
+                )
+                .into_bytes(),
+        ),
     );
     files.insert(
         "/test.mjs".to_string(),
@@ -71,7 +116,7 @@ fn browser_handshake() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
-        for incoming in listener.incoming().take(80) {
+        for incoming in listener.incoming().take(160) {
             let Ok(mut s) = incoming else { break };
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let mut reader = BufReader::new(&s);
@@ -144,24 +189,4 @@ fn browser_handshake() {
     let dom = result.unwrap();
     fs::write(root.join("result.html"), &dom).unwrap();
     assert!(dom.contains("data-test-result=\"pass\""), "{dom}");
-}
-
-fn local_package(path: Path, module: [u8; 32]) -> (Pins, Vec<u8>) {
-    use wodget::{language::transfer, parser};
-    let src = parser::parse(include_str!("../../../docs/t1-local.wodget.txt")).unwrap();
-    let policy = include_str!("../../../docs/t1-local.policy.json");
-    let local: serde_json::Value =
-        serde_json::from_str(include_str!("../../../docs/t1-local.example.json")).unwrap();
-    let plan = serde_json::json!({"schema_version":3,"local":local,"network":{}}).to_string();
-    let approval =
-        serde_json::to_string(&transfer::requirements(&src, policy, &plan).unwrap()).unwrap();
-    Deployment {
-        path,
-        module,
-        actor: 0,
-        slots: vec!["main".into()],
-        neutral: false,
-    }
-    .reviewed_image(&src, policy, &plan, &approval, &common::view(path))
-    .unwrap()
 }

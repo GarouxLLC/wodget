@@ -3,7 +3,11 @@
 use transfer_core::*;
 #[cfg(target_arch = "wasm32")]
 mod abi;
+mod author;
+#[cfg(not(target_arch = "wasm32"))]
+mod lower;
 mod package;
+use author::{State, Suspension, Value};
 mod view;
 
 pub use package::*;
@@ -49,22 +53,51 @@ pub struct Batch {
     pub key: Key,
     pub bytes: Vec<u8>,
     pub count: u32,
+    pub text: String,
 }
+
 enum Pending {
     Mount,
     Selection(Ticket, Vec<File>),
-    Segment(Ticket),
+    Notice,
+    Segment(Ticket, Option<Suspension>),
+}
+struct CandidateFrame {
+    key: Key,
+    count: u32,
+    kind: Pending,
+    state: State,
 }
 pub struct Turn {
     pub delta: Delta,
     pub batch: Option<Batch>,
+    /// Trusted observer evidence retained even when staging consumes Resumed.
+    pub settled: Option<Outcome>,
+}
+impl Turn {
+    fn plain(delta: Delta) -> Self {
+        Self {
+            delta,
+            batch: None,
+            settled: None,
+        }
+    }
+}
+pub enum Response<'a> {
+    Read(&'a str),
+    UploadId(&'a str),
 }
 pub struct Session {
+    program: author::Program,
+    state: State,
+    executing: bool,
+    saved: Option<Suspension>,
+    response: Option<Value>,
     core: Broker,
     caller: Caller,
     view: Option<view::Renderer>,
     serial: u64,
-    pending: Option<(Key, u32, Pending)>,
+    pending: Option<CandidateFrame>,
     live: bool,
     expires: u64,
     roots: Vec<Local>,
@@ -78,6 +111,7 @@ impl Session {
             placement,
             binding,
             renderer,
+            program,
         } = pins.decode(image)?;
         let mut core = Broker::new(epoch, binding.mount).map_err(Error::Refused)?;
         let owner = core.bind(scope, binding).map_err(Error::Refused)?;
@@ -92,6 +126,11 @@ impl Session {
         };
         Ok((
             Self {
+                state: program.init()?,
+                program,
+                executing: false,
+                saved: None,
+                response: None,
                 core,
                 caller,
                 view,
@@ -122,7 +161,7 @@ impl Session {
         if self.serial != 0 {
             return Err(Error::Stale);
         }
-        self.prepare(Pending::Mount, None, now)
+        self.prepare(Pending::Mount, self.state.clone(), now)
     }
     pub fn locals(&self, c: Caller) -> Result<&[Local]> {
         self.check(c)?;
@@ -135,86 +174,303 @@ impl Session {
         }
         Ok(f)
     }
-    fn prepare(&mut self, p: Pending, action: Option<&str>, now: Clock) -> Result<Batch> {
+
+    pub fn text(&self, c: Caller) -> Result<String> {
+        self.check(c)?;
+        self.program
+            .project(&self.state, self.saved.as_ref().map(|v| v.action.as_str()))
+    }
+    pub fn invocation(&self, c: Caller) -> Result<Invocation<'_>> {
+        self.check(c)?;
+        self.saved
+            .as_ref()
+            .map(Suspension::invocation)
+            .ok_or(Error::Stale)
+    }
+    pub fn usage(&self) -> Usage {
+        self.core.usage(None)
+    }
+    fn prepare(&mut self, kind: Pending, state: State, now: Clock) -> Result<Batch> {
         let serial = self
             .serial
             .checked_add(1)
             .filter(|n| *n < (1 << 53))
             .ok_or(Error::Closed)?;
+        let waiting = match &kind {
+            Pending::Segment(_, s) => s.as_ref(),
+            _ => self.saved.as_ref(),
+        };
+        let text = self
+            .program
+            .project(&state, waiting.map(|v| v.action.as_str()))?;
+
         let (bytes, count) = match &mut self.view {
-            Some(v) => v.prepare(action)?,
-            None => (vec![], 1), // one synchronous, journaled Web application
+            Some(v) => v.prepare(&text, matches!(kind, Pending::Mount))?,
+            None => (vec![], 1),
         };
         self.serial = serial;
-        self.expires = now
-            .monotonic
-            .saturating_add(120)
-            .min(self.core.deadline_seconds().unwrap_or(u64::MAX));
+        // Terminal notices own no broker permit. A second overdue timer
+        // must not invalidate an immediate notice acknowledgement.
+        self.expires = now.monotonic.saturating_add(120);
+        if !matches!(kind, Pending::Notice) {
+            self.expires = self
+                .expires
+                .min(self.core.deadline_seconds().unwrap_or(u64::MAX));
+        }
         let key = Key {
             caller: self.caller,
             serial,
         };
-        self.pending = Some((key, count, p));
-        Ok(Batch { key, count, bytes })
+        self.pending = Some(CandidateFrame {
+            key,
+            count,
+            kind,
+            state,
+        });
+        Ok(Batch {
+            key,
+            count,
+            bytes,
+            text,
+        })
     }
-    /// A host-only action selects a checked portable projection. Actor data
-    /// cannot submit a DOM acknowledgement, choose a caller, or forge a leaf.
-    pub fn turn(&mut self, c: Caller, now: Clock, e: Event<'_>, projection: &str) -> Result<Turn> {
+    fn apply(&mut self, now: Clock, event: Event<'_>) -> Result<Delta> {
+        let d = self
+            .core
+            .apply(now, self.caller.owner, event)
+            .map_err(Error::Refused)?;
+        self.observe(&d);
+        Ok(d)
+    }
+    /// Picker arguments are taken from the checked activation expression.
+    pub fn choose(&mut self, c: Caller, now: Clock, gesture: Gesture) -> Result<Turn> {
+        self.check(c)?;
+        let op = self.program.picker.clone();
+        self.turn(
+            c,
+            now,
+            Event::Pick {
+                operation: &op,
+                gesture,
+                multiple: self.program.multiple,
+            },
+        )
+    }
+    /// Only host facts and named checked clicks enter. The interpreter alone
+    /// supplies Stage, Finish, Deliver and Commit.
+    pub fn turn(&mut self, c: Caller, now: Clock, e: Event<'_>) -> Result<Turn> {
         self.check(c)?;
         if !self.live || self.pending.is_some() {
             return Err(Error::Busy);
         }
-        if matches!(e, Event::Commit(..) | Event::Deliver(..) | Event::Retire) {
-            return Err(Error::Stale);
+        match e {
+            Event::Pick { .. } => self.program.enabled(
+                &self.program.disabled,
+                &self.state,
+                self.saved.as_ref().map(|v| v.action.as_str()),
+            )?,
+            Event::Begin(name) => {
+                if self.executing {
+                    return Err(Error::Busy);
+                }
+                self.program.enabled(
+                    self.program.clicks.get(name).ok_or(Error::Stale)?,
+                    &self.state,
+                    None,
+                )?;
+            }
+            Event::Picked(..)
+            | Event::Dismiss(_)
+            | Event::Resume(_)
+            | Event::Cancel(_)
+            | Event::Reserve(..)
+            | Event::Issue(..)
+            | Event::Fault(_)
+            | Event::Recover(_)
+            | Event::Reply(_, Reply::Rejected | Reply::Lost | Reply::Malformed) => (),
+            _ => return Err(Error::Stale),
         }
-        let delta = self.core.apply(now, c.owner, e).map_err(Error::Refused)?;
-        self.observe(&delta);
-        let pending = match &delta.observation {
-            Some(Observation::Selection(t, Selection::Candidate(rows))) => {
-                Pending::Selection(*t, rows.iter().map(|r| r.file).collect())
-            }
-            Some(Observation::AwaitingCommit(t) | Observation::Recovery(t, _)) => {
-                Pending::Segment(*t)
-            }
-            _ => return Ok(Turn { delta, batch: None }),
+        let action = if let Event::Begin(name) = e {
+            Some(name)
+        } else {
+            None
         };
-        match self.prepare(pending, Some(projection), now) {
+        let delta = self.apply(now, e)?;
+        self.drive(now, delta, action)
+    }
+    /// Synthetic T1.4 success adapter. Derive evidence from the actual typed
+    /// response, and never attach it to a stale or unrelated ticket.
+    pub fn reply(
+        &mut self,
+        c: Caller,
+        now: Clock,
+        t: Ticket,
+        status: u16,
+        response: Response<'_>,
+    ) -> Result<Turn> {
+        self.check(c)?;
+        if !self.live || self.pending.is_some() {
+            return Err(Error::Busy);
+        }
+        let saved = self.saved.as_ref().ok_or(Error::Stale)?;
+        let read = self.program.read.as_ref() == Some(&saved.operation);
+        let (value, bytes, evidence) = match response {
+            Response::Read(v) if read && v.len() <= 65536 => (
+                Value::Text(v.into()),
+                v.len() as u32,
+                Evidence::Text {
+                    utf8: v.len() as u32,
+                    utf16: v.encode_utf16().count() as u32,
+                },
+            ),
+            Response::UploadId(v) if !read && v.len() <= 32768 => (
+                Value::Record(State::from([("id".into(), Value::Text(v.into()))])),
+                serde_json::json!({"id":v}).to_string().len() as u32,
+                Evidence::Portable,
+            ),
+            _ => return self.turn(c, now, Event::Reply(t, Reply::Malformed)),
+        };
+        let d = self.apply(
+            now,
+            Event::Reply(
+                t,
+                Reply::Success {
+                    status,
+                    bytes,
+                    evidence,
+                },
+            ),
+        )?;
+        if matches!(d.observation, Some(Observation::Settling(_))) {
+            self.response = Some(value);
+        }
+        Ok(Turn::plain(d))
+    }
+    fn drive(&mut self, now: Clock, mut delta: Delta, action: Option<&str>) -> Result<Turn> {
+        let mut state = self.state.clone();
+        let mut settled = None;
+        let pending = match &delta.observation {
+            Some(Observation::Selection(t, out)) => {
+                if self
+                    .program
+                    .select(
+                        &mut state,
+                        out,
+                        self.saved.as_ref().map(|v| v.action.as_str()),
+                    )
+                    .is_err()
+                {
+                    return self.reject(now, delta, settled);
+                }
+                match out {
+                    Selection::Candidate(rows) => Pending::Selection(
+                        *t,
+                        rows.iter()
+                            .map(|r| r.file)
+                            .filter(|f| state.values().any(|v| v.holds(*f)))
+                            .collect(),
+                    ),
+                    _ => Pending::Notice,
+                }
+            }
+            Some(Observation::Running(t) | Observation::Resumed(t, _)) => {
+                let t = *t;
+                let result = if let Some(Observation::Resumed(_, out)) = delta.observation {
+                    settled = Some(out);
+                    self.saved.take().ok_or(Error::Stale).and_then(|s| {
+                        self.program
+                            .resume(&mut state, s, out, self.response.take())
+                    })
+                } else {
+                    self.program
+                        .start(&mut state, action.ok_or(Error::Stale)?, State::new(), None)
+                };
+                let Ok(saved) = result else {
+                    return self.fault(now, t, settled);
+                };
+                let event = match &saved {
+                    Some(s) => Event::Stage(t, s.invocation()),
+                    None => Event::Finish(t),
+                };
+                let Ok(d) = self.apply(now, event) else {
+                    return self.fault(now, t, settled);
+                };
+                delta = d;
+                let Some(Observation::AwaitingCommit(k)) = delta.observation else {
+                    return Ok(Turn {
+                        delta,
+                        batch: None,
+                        settled,
+                    });
+                };
+                Pending::Segment(k, saved)
+            }
+            Some(Observation::Recovery(t, last)) => {
+                settled = *last;
+                Pending::Segment(*t, None)
+            }
+            _ => return Ok(Turn::plain(delta)),
+        };
+        match self.prepare(pending, state, now) {
             Ok(batch) => Ok(Turn {
                 delta,
                 batch: Some(batch),
+                settled,
             }),
-            Err(Error::Closed) => {
-                let delta = self.retire(now)?;
-                Ok(Turn { delta, batch: None })
-            }
-            Err(_) => {
-                let event = match delta.observation {
-                    Some(Observation::Selection(t, _)) => Event::Deliver(t, Frame::Rejected, &[]),
-                    Some(Observation::AwaitingCommit(t) | Observation::Recovery(t, _)) => {
-                        Event::Commit(t, Frame::Rejected)
-                    }
-                    _ => unreachable!(),
-                };
-                let delta = self
-                    .core
-                    .apply(now, c.owner, event)
-                    .map_err(Error::Refused)?;
-                self.observe(&delta);
-                Ok(Turn { delta, batch: None })
-            }
+            Err(Error::Closed) => Ok(Turn {
+                delta: self.retire(now)?,
+                batch: None,
+                settled,
+            }),
+            Err(_) => self.reject(now, delta, settled),
         }
     }
+    fn fault(&mut self, now: Clock, t: Ticket, settled: Option<Outcome>) -> Result<Turn> {
+        let delta = self
+            .apply(now, Event::Fault(t))
+            .or_else(|_| self.retire(now))?;
+        Ok(Turn {
+            delta,
+            batch: None,
+            settled,
+        })
+    }
+    fn reject(&mut self, now: Clock, d: Delta, settled: Option<Outcome>) -> Result<Turn> {
+        let event = match d.observation {
+            Some(Observation::Selection(t, Selection::Candidate(_))) => {
+                Event::Deliver(t, Frame::Rejected, &[])
+            }
+            Some(Observation::AwaitingCommit(t) | Observation::Recovery(t, _)) => {
+                Event::Commit(t, Frame::Rejected)
+            }
+            _ => return Ok(Turn::plain(d)),
+        };
+        let delta = self.apply(now, event).or_else(|_| self.retire(now))?;
+        Ok(Turn {
+            delta,
+            batch: None,
+            settled,
+        })
+    }
     fn observe(&mut self, d: &Delta) {
+        match d.observation {
+            Some(Observation::Running(_)) => self.executing = true,
+            Some(Observation::Finished(_) | Observation::Retired(..)) => self.executing = false,
+            _ => (),
+        }
         if matches!(d.command, Some(Command::Remount(_))) {
             self.close();
         }
-        self.prune();
-    }
-    fn prune(&mut self) {
+        if matches!(
+            d.observation,
+            Some(Observation::Recovering(_) | Observation::Finished(_) | Observation::Retired(..))
+        ) {
+            self.saved = None;
+            self.response = None;
+        }
         self.roots
             .retain(|Local::File(f)| self.core.live(self.caller.owner, *f));
     }
-    /// retained is a bitmask over this exact candidate batch, never old roots.
     pub fn finish(
         &mut self,
         c: Caller,
@@ -222,34 +478,27 @@ impl Session {
         key: Key,
         frame: Frame,
         applied: u32,
-        retained: u8,
     ) -> Result<Delta> {
         self.check(c)?;
-        let (_, count, p) = self
-            .pending
-            .take_if(|(k, _, _)| *k == key)
-            .ok_or(Error::Stale)?;
-        let n = match &p {
-            Pending::Selection(_, files) => files.len(),
-            _ => 0,
-        };
+        let CandidateFrame {
+            count, kind, state, ..
+        } = self.pending.take_if(|v| v.key == key).ok_or(Error::Stale)?;
         let invalid = now.monotonic >= self.expires
-            || usize::from(retained) >> n != 0
             || match frame {
                 Frame::Accepted => applied != count,
-                Frame::Rejected => applied != 0 || retained != 0,
+                Frame::Rejected => applied != 0,
                 Frame::Partial => true,
             };
         let accepted = frame == Frame::Accepted && !invalid;
-        let ok = self
-            .view
-            .as_mut()
-            .is_none_or(|v| v.finish(accepted, applied));
-        if invalid || !ok {
+        if invalid
+            || !self
+                .view
+                .as_mut()
+                .is_none_or(|v| v.finish(accepted, applied))
+        {
             return self.retire(now);
         }
-        let mut next = vec![];
-        let event = match p {
+        let delta = match kind {
             Pending::Mount => {
                 if accepted {
                     self.live = true;
@@ -258,27 +507,33 @@ impl Session {
                 }
                 return Ok(Delta::default());
             }
+            Pending::Notice => Delta::default(),
             Pending::Selection(t, files) => {
-                for (idx, f) in files.into_iter().enumerate() {
-                    if retained & (1 << idx) != 0 {
-                        next.push(f);
+                let Ok(d) = self.apply(now, Event::Deliver(t, frame, &files)) else {
+                    return self.retire(now);
+                };
+                if accepted {
+                    if !matches!(d.observation, Some(Observation::Published(_))) {
+                        return self.retire(now);
                     }
+                    self.roots = files.into_iter().map(Local::File).collect();
                 }
-                Event::Deliver(t, frame, &next)
+                d
             }
-            Pending::Segment(t) => Event::Commit(t, frame),
+            Pending::Segment(t, saved) => {
+                let Ok(d) = self.apply(now, Event::Commit(t, frame)) else {
+                    return self.retire(now);
+                };
+                if accepted && !self.closed {
+                    self.saved = saved;
+                }
+                d
+            }
         };
-        // Once the host applied a frame, a refused publication can no
-        // longer be rolled back as if the DOM were untouched.
-        let d = match self.core.apply(now, c.owner, event) {
-            Ok(d) => d,
-            Err(_) => return self.retire(now),
-        };
-        if matches!(d.observation, Some(Observation::Published(_))) {
-            self.roots = next.into_iter().map(Local::File).collect();
+        if accepted && !self.closed {
+            self.state = state;
         }
-        self.observe(&d);
-        Ok(d)
+        Ok(delta)
     }
     fn retire(&mut self, now: Clock) -> Result<Delta> {
         let d = self
@@ -295,10 +550,10 @@ impl Session {
             self.core.deadline_seconds()
         }
     }
-    pub fn poll(&mut self, now: Clock) -> Result<Option<Delta>> {
+    pub fn poll(&mut self, now: Clock) -> Result<Option<Turn>> {
         if self.pending.is_some() {
             if now.monotonic >= self.expires {
-                return self.retire(now).map(Some);
+                return self.retire(now).map(Turn::plain).map(Some);
             }
             return Err(Error::Busy);
         }
@@ -306,7 +561,7 @@ impl Session {
         if let Some(ref d) = d {
             self.observe(d);
         }
-        Ok(d)
+        d.map(|d| self.drive(now, d, None)).transpose()
     }
     pub fn acknowledge_cleanup(&mut self, now: Clock, e: Event<'_>) -> Result<()> {
         if !matches!(e, Event::Dropped(_) | Event::Aborted(_)) {
@@ -320,8 +575,12 @@ impl Session {
     }
     pub fn close(&mut self) {
         self.closed = true;
+        self.executing = false;
         self.live = false;
         self.roots.clear();
+        self.state.clear();
+        self.saved = None;
+        self.response = None;
         self.pending = None;
         self.view = None;
         self.core.close();

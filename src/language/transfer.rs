@@ -9,7 +9,9 @@ mod flow;
 mod ports;
 mod selection;
 mod transport;
-pub use admission::{Requirements, check, requirements, reviewed_binding};
+pub use admission::{
+    Requirements, ReviewedProgram, check, requirements, reviewed_binding, reviewed_program,
+};
 pub use transfer_core as model;
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,4 +1,4 @@
-import {installTransfer} from "./shell.mjs";
+import {bootstrap} from "./bootstrap.mjs";
 const root=document.querySelector("main"),button=root.querySelector("button"),out=root.querySelector("section");
 const data=document.documentElement.dataset;
 const assert=(x,m="assert")=>{if(!x)throw Error(m);};
@@ -15,7 +15,7 @@ function click(){
   });
 }
 // Fixture-only consumer for the projection's closed p/text vocabulary.
-function applyFrame(bytes,count,staged,nodes){
+function applyFrame(bytes,count,staged,nodes,target){
   const d=new DataView(bytes.buffer);
   let i=0;
   const u8=()=>d.getUint8(i++),u16=()=>{i+=2;return d.getUint16(i-2,true);},u32=()=>{i+=4;return d.getUint32(i-4,true);};
@@ -26,7 +26,7 @@ function applyFrame(bytes,count,staged,nodes){
     let end;
     if(staged){const size=u32();end=i+size;assert(u32()===j);}
     const id=u32();
-    if(tag===0){u32();str();nodes.set(id,out);}
+    if(tag===0){u32();str();nodes.set(id,target);}
     else if(tag===1){assert(str()==="p");u8();nodes.set(id,document.createElement("p"));}
     else if(tag===2)nodes.set(id,document.createTextNode(str()));
     else if(tag===3)nodes.get(id).data=str();
@@ -36,117 +36,179 @@ function applyFrame(bytes,count,staged,nodes){
   }
   return count;
 }
+
 async function main(){
-  lockdown();
+  if(typeof lockdown==="function")lockdown();
   const plans=await (await fetch("/pins")).json(),module=await (await fetch("/helper")).arrayBuffer();
-  const completed=[];
-  for(const [i,pins] of plans.entries()){
-    document.querySelector("pre").textContent=pins.path;
+  const pdf={name:"example.pdf",media:"application/pdf",bytes:4};
+  const note={name:"example.txt",media:"text/plain",bytes:4};
+  for(const [i,{pins,ssr,case:mode}] of plans.entries()){
+    const label=document.querySelector("pre");
+    label.textContent=pins.path+" "+mode;
     const image=await (await fetch("/image"+i)).arrayBuffer();
-    const nodes=new Map();
-    let leaf, file, reject=false, partial=false;
+    const nodes=new Map(),observed=[];
+    let reject=false,partial=false,mount=true,throwHooks=false;
     const render={
-      projection:state => state.status,
-      prepare(value,count,state){
+      observe(r){observed.push(r);if(throwHooks)throw Error("observer");},
+      prepare(value,count){
         if(reject)throw Error("before apply");
-        return {
-          retained:state.mask ?? (state.file?1:0),
-          apply(){
-            if(partial)throw Error("after entry");
-            if(typeof value==="string"){out.textContent=value;return 1;}
-            return applyFrame(value,count,pins.path==="Staged",nodes);
-          },
-          commit(){if(state.file)leaf=state.file;}
-        };
+        return {commit(){if(throwHooks)throw Error("commit");},apply(){
+          if(partial)throw Error("during apply");
+          const target=mount?document.createElement("section"):out;
+          if(typeof value==="string"){
+            const p=document.createElement("p");p.textContent=value;target.replaceChildren(p);
+          }else applyFrame(value,count,pins.path==="Staged",nodes,target);
+          if(mount){
+            mount=false;
+            const adopted=out.isEqualNode(target);
+            for(const [k,node] of nodes){
+              if(node===target)nodes.set(k,out);
+              else if(adopted)nodes.set(k,node.nodeType===3?out.firstChild.firstChild:out.firstChild);
+            }
+            if(!adopted)out.replaceChildren(...target.childNodes);
+          }
+          return count;
+        }};
       }
     };
-    let mismatch=false;
-    try{await installTransfer({...pins,ir:61},module,image,root,render);}catch{mismatch=true;}
-    assert(mismatch);
-    document.querySelector("pre").textContent+=" install";
-    const host=await installTransfer(pins,module,image,root,render);
+    const load=(p,url)=>bootstrap(p,module,image,root,render,url);
+    const refused=async(p,url)=>{
+      try{await load(p,url);}catch{return;}
+      throw Error("unexpected install");
+    };
+    if(i===0){
+      const meta=document.querySelector("meta[http-equiv]");
+      const next=meta.nextSibling;
+      document.body.append(meta);
+      await refused(pins);
+      document.head.append(meta);
+      await refused(pins);
+      document.head.insertBefore(meta,next);
+      await refused({...pins,shell:[]}, "/stale.mjs");
+      await refused(pins,"/stale.mjs");
+      assert(!globalThis.staleRan,"stale shell evaluated");
+      await refused({...pins,csp:Array(32).fill(0)});
+      await refused({...pins,ir:63});
+      await refused({...pins,program:Array(32).fill(1)});
+    }
+    out.innerHTML=ssr;
+    const prior=out.textContent;
+    const host=await load(pins);
     rejects(()=>host.begin("send"));
-    out.replaceChildren();
-    document.querySelector("pre").textContent+=" mount";
-    host.mount(()=>({status:"Idle"}));
-    assert(out.textContent==="Idle","mount "+out.textContent);
-    rejects(()=>host.choose(new Event("click"),"choose_file",false));
-    const local=i>=plans.length/2;
+    const replay=new Event("click");
+    rejects(()=>host.choose(replay));
+    if(mode==="local")out.textContent="wrong server tree";
+    const first=out.firstChild;
+    await new Promise((resolve,reject)=>{
+      button.addEventListener("click",e=>{
+        try{
+          rejects(()=>host.choose(e));
+          host.mount();
+          rejects(()=>host.choose(e));
+          resolve();
+        }catch(error){reject(error);}
+      },{once:true});click();
+    });
+    assert((out.firstChild===first)===(mode!=="local"),"adopt or fallback");
+    assert(out.textContent===prior,"mount "+out.textContent.slice(0,80));
+    rejects(()=>host.choose(replay));
     const choose=()=>new Promise((resolve,reject)=>{
       button.addEventListener("click",e=>{
         try{
-          const offer=host.choose(e,local?"choose_notes":"choose_file",local);
-          rejects(()=>host.choose(e,"choose_file",false));
+          const offer=host.choose(e);
+          rejects(()=>host.choose(e));
           resolve(offer);
-        }catch(e){reject(e);}
+        }catch(error){reject(error);}
       },{once:true});
       click();
     });
-    document.querySelector("pre").textContent+=" choose";
-    const offer=await choose();
-    if(local){
-      let a,b;
-      const note={name:"same.txt",media:"text/plain",bytes:4};
-      const published=offer([note,note],"picked",rows=>{
-        [a,b]=rows.map(r=>r.file);
-        assert(a!==b && Object.keys(rows[0]).sort().join(",")==="file,name");
-        return {mask:3,status:"Selected"};
-      });
-      assert(published.status==="published");
-      const stage=(action,port,f)=>host.stage(host.begin(action),port,f,Array(32).fill(2),0,"parked",()=>({status:"Waiting"}));
-      const finish=(done,outcome)=>{
-        const run=host.resume(done);
-        assert(run.outcome===outcome);
-        assert(host.finish(run,"recovered",()=>({status:"Recovered"})).status==="finished");
-      };
-      finish(stage("discard","release_note",a),"Returned");
-      finish(stage("read_first","read_note",a),"Failed");
-      const ready=stage("read_first","read_note",b);
-      assert(ready.status==="ready");
-      finish(host.cancel(ready),"Cancelled");
+    const pick=async rows=>(await choose())(rows);
+    const disposed=()=>observed.filter(r=>r.status==="disposed").length;
+    const recorded=(phase,tag)=>observed.some(r=>r.phase===phase&&r.evidence?.tag===tag);
+    label.textContent+=" select";
+    if(mode==="large"){
+      assert((await pick([pdf])).status==="published");
+      const before=out.textContent;
+      assert((await pick([{...pdf,name:"a".repeat(251)+".pdf"}])).status==="failed");
+      assert(disposed()===1&&out.textContent===before,"no-frame cleanup");
+      assert((await pick([pdf])).status==="published");
       host.close();
-      completed.push(pins.path+"-local");
+      assert(disposed()===3);
       continue;
     }
-    const selected=offer([{name:"example.pdf",media:"application/pdf",bytes:4}],"picked",rows=>{
-      file=rows[0].file;
-      assert(rows[0].name==="example.pdf" && rows[0].media_type==="application/pdf" && rows[0].size===4);
-      assert(!("selection_id" in rows[0]) && !("bytes" in rows[0]));
-      return {file,status:"Selected"};
-    });
-    assert(selected.status==="published" && leaf===file && out.textContent==="Selected","delivery "+JSON.stringify(selected));
-    rejects(()=>offer([],"picked",()=>({})));
-    rejects(()=>JSON.stringify(leaf));
-    assert(Object.isFrozen(leaf));
-    const context=Array(32).fill(8);
-    const run=host.begin("send");
-    const stage=(ticket,f)=>host.stage(ticket,"upload_document",f,context,1,"parked",()=>({status:"Waiting"}));
-    rejects(()=>stage(run,{}));
-    const ready=stage(run,leaf);
-    assert(ready.status==="ready" && out.textContent==="Waiting","stage");
-    const done=host.cancel(ready);
-    assert(done.status==="settling");
-    const resumed=host.resume(done);
-    assert(resumed.outcome==="Cancelled");
-    assert(host.finish(resumed,"recovered",()=>({status:"Recovered"})).status==="finished");
-    assert(out.textContent==="Recovered");
-    const fresh=host.begin("send");
-    rejects(()=>host.cancel(ready));
-    rejects(()=>stage(run,leaf));
-    rejects(()=>stage({...fresh},leaf));
-    reject=true;
-    const failed=stage(fresh,leaf);
-    if(pins.path==="Staged")assert(failed.status==="retired");
-    else{
-      assert(failed.status==="recovering" && out.textContent==="Recovered");
-      reject=false;partial=true;
-      assert(host.recover(failed,"recovered",()=>({status:"Recovered"})).status==="retired");
+    if(mode==="alias"){
+      assert((await pick([note])).status==="published");
+      assert((await pick([note])).status==="published");
+      assert(disposed()===1);
+      const stale=host.resume(host.begin("previous"));
+      assert(stale.evidence.tag==="Failed"&&out.textContent==="Stale\n");
+      assert(host.resume(host.begin("discard")).evidence.tag==="Returned");
+      assert(host.begin("read_first").status==="ready");
+      host.close();
+      assert(disposed()===2);
+      continue;
     }
+    if(mode==="hooks"){
+      assert((await pick([note,note])).status==="published");
+      const release=host.begin("discard");
+      throwHooks=true;
+      rejects(()=>host.resume(release));
+      assert(recorded("resumed","Returned"),"post-ack hook lost evidence");
+      assert(disposed()===2,"observer interrupted disposal");
+      throwHooks=false;
+      host.close();
+      assert(disposed()===2);
+      continue;
+    }
+    if(mode==="local"){
+      assert((await pick([note,note])).status==="published");
+      const ready=host.begin("read_first");
+      rejects(()=>host.cancel({...ready}));
+      const done=host.cancel(ready);
+      rejects(()=>host.cancel(ready));
+      assert(host.resume(done).status==="finished"&&out.textContent==="Cancelled\n");
+      const release=host.begin("discard");
+      assert(release.status==="settling");
+      reject=true;
+      const failed=host.resume(release);
+      assert(recorded("resumed","Returned"));
+      if(pins.path!=="Staged"){
+        assert(failed.status==="recovering");
+        assert(host.recover(failed).status==="retired");
+        assert(recorded("recovery","Returned"));
+      }
+      assert(recorded("retired","Returned"),"lost release");
+      host.close();
+      assert(disposed()===2);
+      continue;
+    }
+    const offer=await choose();
+    assert(offer([pdf]).status==="published"&&out.textContent==="example.pdf\nReady","delivery");
+    rejects(()=>offer([]));
+    assert((await pick([])).status==="cancelled"&&out.textContent.endsWith("Selection cancelled"));
+    for(const rows of [Array(9).fill(pdf),[{...pdf,name:"\ud800"}],[{...pdf,media:"\udfff"}],[{...pdf,name:"a".repeat(70000)}],[note]]){
+      assert((await pick(rows)).status==="failed"&&out.textContent==="example.pdf\nSelection failed","invalid offer");
+    }
+    assert((await pick([pdf])).status==="published");
+    assert(disposed()===1);
+    const ready=host.begin("send");
+    assert(ready.status==="ready");
+    const done=host.cancel(ready);
+    assert(host.resume(done).status==="finished"&&out.textContent==="example.pdf\nUpload cancelled");
+    const final=host.cancel(host.begin("send"));
+    reject=true;
+    const failed=host.resume(final);
+    if(pins.path!=="Staged"){
+      assert(failed.status==="recovering");
+      reject=false;partial=true;
+      assert(host.recover(failed).status==="retired");
+      assert(recorded("recovery","Cancelled"));
+    }
+    assert(recorded("retired","Cancelled"),"lost cancellation");
     rejects(()=>host.begin("send"));
     host.close();
-    completed.push(pins.path);
+    assert(disposed()===2);
   }
-  document.querySelector("pre").textContent=completed.join(" ");
   data.testResult="pass";
 }
 main().catch(fail);

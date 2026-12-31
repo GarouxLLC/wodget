@@ -1,0 +1,42 @@
+{
+  "isolated.wir": [
+    357,
+    "ad6e1bfe01b9d18de28b27a7f56320e5e9abfa983b14b1d42fd0cb7a6534fcf5"
+  ],
+  "shared.wir": [
+    315,
+    "7ff24c43fcfc3ab863ddcc0c85cf8961b83f25f6018e728ddc081e1aa56c9fec"
+  ],
+  "web/app.css": [
+    818,
+    "88436100f739fab6be7fe63fb8b2dfc507bd20194284b66f32af5d49c13e6072"
+  ],
+  "web/app.js": [
+    215141,
+    "ea8d9cfa5fc7bf9dc970dc95a2fa85359af8f67bd5a22476249a8354db09a49b"
+  ],
+  "web/ast.json": [
+    6362,
+    "f92bc9a80cfeac1f2d6c398d92d511055e116bce03c52f8e4b3e74c3c7fa8827"
+  ],
+  "web/features.json": [
+    116,
+    "5750597f0c4d3284ff90a1206a8d498e761cae44a941fdeda22b82aac8dafc10"
+  ],
+  "web/flow-contract.evidence.json": [
+    132,
+    "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5"
+  ],
+  "web/index.html": [
+    658,
+    "b22aad103d2c4c48236480018071439bfbd72880283099ddaea3b92136c424b4"
+  ],
+  "web/ir.json": [
+    8597,
+    "855223f050809e9159e3d52d76c88e4e03784adc4fcc1f63777bb2835b439c12"
+  ],
+  "web/ses.js": [
+    237664,
+    "2ac48b2cda4e2e466a49a4acc7aab0288567e0c10ce96c0970ef1cadd0cec566"
+  ]
+}
