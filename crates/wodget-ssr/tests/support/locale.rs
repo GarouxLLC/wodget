@@ -17,6 +17,44 @@ fn static_web(source: &str, policy: &str) -> Routes {
 }
 
 #[test]
+#[ignore = "requires Chromium"]
+fn locale_edits_and_transaction_rollback() {
+    let source = include_str!("../../../../fixtures/language/workflows/locale-edits.wodget");
+    let mut browser = BrowserSession::launch();
+    let modes = MODES
+        .into_iter()
+        .flat_map(|m| [(Some(m), false), (Some(m), true)]);
+    for (mode, ssr) in [(None, false), (None, true)].into_iter().chain(modes) {
+        let static_target = mode.is_none() && ssr;
+        let ssr = ssr && !static_target;
+        eprintln!("locale edits {mode:?} ssr={ssr} static={static_target}");
+        for failure in ["", "invalid", "oversized"] {
+            // Isolate the fraction bound from the custom output byte limit.
+            let settings = if failure == "invalid" {
+                Settings::Default
+            } else {
+                Settings::ShortText
+            };
+            let server = StaticServer::start(if static_target {
+                settings.limits().run(|| static_web(source, POLICY))
+            } else {
+                routes(source, POLICY, mode, ssr, settings)
+            });
+            let args = json!({"hydrated":ssr, "wasm":mode.is_some(), "failure":failure});
+            eprintln!("edit scenario {args}");
+            browser.navigate(&format!("{}/", server.base_url));
+            assert_eq!(
+                browser
+                    .cdp
+                    .eval_promise(&format!("{}({args})", include_str!("locale-edits.js")))
+                    .unwrap(),
+                true
+            );
+        }
+    }
+}
+
+#[test]
 fn parse_only_zone_names_and_wire_versions() {
     use actor_wasm_runtime::{
         ir_bin::{WIR_FORMATTING_VERSION, decode_program},

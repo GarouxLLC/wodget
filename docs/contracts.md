@@ -1714,8 +1714,13 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     (`CurrencyCode`, pinned code set) and 9 (`Zone`, a vector of admitted
     names plus implicit UTC and fixed offsets). In v13 field bindings carry
     an optional scalar name after the property. Invalid edits preserve the
-    last admitted model. Parse-only uses omit transition data. Shared WIR
-    uses v13 for these schemas. `$currency` carries the fraction bound.
+    last admitted model. The actor returns bit 2 (mask 4) for a rejected
+    binding. The shell blocks submission until the draft is corrected or
+    replaced. An explicit handler sees the model after the binding attempt.
+    Parse-only uses omit transition data. Shared WIR uses v13 for these
+    schemas. `$currency` carries the fraction and output byte bounds.
+    Invalid precision, oversized currency output and rejected nominal text
+    results abort the action.
     Earlier versions retain their original scalar meanings.
     Rebuild runtime and WIR together. See [C4](c4-locale-scope.md).
     `manifest.runtime.actor_modules`

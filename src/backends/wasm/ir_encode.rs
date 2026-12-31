@@ -498,7 +498,11 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     unreachable!("typed arithmetic")
                 };
                 w.str(&format!("$exact:{name}:{alias}"))?;
-            } else if matches!(name.as_str(), "replace" | "trim_start" | "trim_end") {
+            } else if matches!(name.as_str(), "replace" | "trim_start" | "trim_end")
+                || (matches!(name.as_str(), "trim" | "lower_ascii" | "upper_ascii")
+                    && ctx.program.native_profile
+                    && matches!(&expr.ty, ast::Type::Record(n) if nominal_formatting_type(n)))
+            {
                 let (key, default, alias) = match &expr.ty {
                     ast::Type::Record(n) => (
                         "named_text_bytes",
@@ -529,7 +533,11 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     .get("formatting_fraction")
                     .copied()
                     .unwrap_or(crate::limits::DEFAULT.formatting_fraction);
-                w.str(&format!("$currency:{limit}"))?;
+                let bytes = limits
+                    .get("text_bytes")
+                    .copied()
+                    .unwrap_or(crate::limits::DEFAULT.text_bytes);
+                w.str(&format!("$currency:{limit}:{bytes}"))?;
             } else {
                 if name.starts_with("$date_zone:")
                     || name.starts_with("$instant_zone:")

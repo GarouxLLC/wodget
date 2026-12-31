@@ -44,8 +44,10 @@ manifest. Mount and hydration leave an enclosing host document alone.
   includes only configured names. UTC and fixed offsets are intrinsic.
   A program that only constructs or splits zones omits transitions.
   A failed dynamic parse returns an absent option. Invalid bound edits
-  leave actor state unchanged. The actor's internal JSON schema validator
-  uses the same scalar normalization. The UIX checker still rejects direct
+  preserve the bound model and block form submission until corrected or
+  replaced. Explicit input handlers see the last accepted value. The
+  actor's internal JSON schema validator uses the same scalar normalization.
+  The UIX checker still rejects direct
   `decode_json::<Zone>` and `decode_json::<CurrencyCode>`. Legacy user
   types retain their own schemas.
 - The compiler selects v13 across an isolated bundle if any slice needs
@@ -62,7 +64,7 @@ manifest. Mount and hydration leave an enclosing host document alone.
 
 The Windows release build of `actor_wasm_runtime.wasm` for
 `wasm32-wasip1` grew from 700,573 bytes at PR #42 (`af8ebeb7a3ba`) to
-706,025 bytes (`66037c52f0e0`), an increase of 5,452 bytes (0.78%).
+707,378 bytes (`25f0fbdb6eeb`), an increase of 6,805 bytes (0.97%).
 The shared runtime carries the pinned codes even for apps without formatting.
 No additional browser runtime script is needed.
 
@@ -70,9 +72,14 @@ The regression matrix covers Web/SES, static Web and fresh, server-rendered
 and hydrated shared, immediate and staged WASM. It checks both language
 selections at 320 CSS pixels, including accessible names, keyboard focus
 and tab order, layout of an isolated amount, dynamic precision, invalid and
-valid edits, and adoption without fallback. These Chromium observations
-are limited to the fixture. Speech, other browsers and human review remain
-separate work.
+valid edits, and adoption without fallback. The [edit workflow](../fixtures/language/workflows/locale-edits.wodget)
+covers draft submission, binding and handler order, nominal text transforms,
+typed joins, dynamic precision and a 16-byte currency output limit.
+For failed currency renders, the WASM check runs a subsequent action to
+confirm rollback. The Web check only asserts that the displayed values stay
+unchanged. A follow-up action after an oversized Web render did not update
+the page in a local run. These Chromium observations are limited to the
+fixtures. Speech, other browsers and human review remain separate work.
 
 ## Baseline at PR #42
 

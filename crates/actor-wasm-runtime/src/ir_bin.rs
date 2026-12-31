@@ -78,6 +78,8 @@ pub const LIFE_ACTOR: u8 = 1;
 pub const POLICY_PREVENT_DEFAULT: u8 = 1 << 0;
 pub const POLICY_STOP_PROPAGATION: u8 = 1 << 1;
 pub const POLICY_INPUT_BINDING: u8 = 1 << 2;
+/// Return flag on actor_dispatch_event. Bits 0 and 1 are the event policy.
+pub const EVENT_INVALID_DRAFT: u8 = 1 << 2;
 pub const POLICY_SUBMIT: u8 = 1 << 3;
 pub const POLICY_TEXTKEYDOWN: u8 = 1 << 4;
 pub const POLICY_ACTIVATION: u8 = 1 << 5;

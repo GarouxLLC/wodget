@@ -115,6 +115,12 @@ fn policy_shape(value: &serde_json::Value) -> Result<(), Diagnostic> {
             ),
         ));
     }
+    if value.get("document").is_some_and(|doc| !doc.is_object()) {
+        return Err(err(
+            "POLICY",
+            "document must be an object with language and direction",
+        ));
+    }
     match removed_policy_member(value) {
         Some(member) => Err(err(
             crate::removed::CODE,

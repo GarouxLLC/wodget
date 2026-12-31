@@ -66,6 +66,8 @@ fn document_selection_is_validated_and_independent_of_formatting() {
         assert!(Policy::from_json(&policy.to_string()).is_err(), "{tag}");
     }
     for document in [
+        json!(["ar", "rtl"]),
+        json!(null),
         json!({"language":"en"}),
         json!({"direction":"ltr"}),
         json!({"language":"en","direction":"auto"}),
@@ -73,6 +75,8 @@ fn document_selection_is_validated_and_independent_of_formatting() {
     ] {
         policy["document"] = document;
         assert!(Policy::from_json(&policy.to_string()).is_err());
+        assert!(Policy::from_value(policy.clone()).is_err());
+        assert!(serde_json::from_value::<Policy>(policy.clone()).is_err());
     }
 }
 

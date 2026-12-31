@@ -102,6 +102,7 @@ enum Settings {
     Raised,
     Complete,
     Reduced,
+    ShortText,
 }
 
 const SETTINGS: [Settings; 4] = [
@@ -118,6 +119,8 @@ impl Settings {
             limits.set("list_items", 1001).unwrap();
             limits.set("text_bytes", 4097).unwrap();
             limits.set("named_text_bytes", 400001).unwrap();
+        } else if self == Self::ShortText {
+            limits.set("text_bytes", 16).unwrap();
         } else if self == Self::Reduced {
             limits.set("value_nodes", 32).unwrap();
             limits.set("value_depth", 1).unwrap();
@@ -146,7 +149,7 @@ fn cases(settings: Settings) -> Vec<Case> {
             Settings::Default => None,
             Settings::Raised => case.raised.take(),
             Settings::Complete => case.complete.take(),
-            Settings::Reduced => unreachable!(),
+            Settings::Reduced | Settings::ShortText => unreachable!(),
         };
         if let Some(outcome) = expected {
             case.expect = outcome;

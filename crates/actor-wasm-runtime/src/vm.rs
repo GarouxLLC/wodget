@@ -2292,8 +2292,19 @@ impl Vm {
             )?);
         }
 
-        if let Some(limit) = name.strip_prefix("$currency:") {
-            return format_currency(&vals, limit.parse::<u8>().map_err(|_| "invalid_input")?);
+        if let Some(bounds) = name.strip_prefix("$currency:") {
+            let (limit, bytes) = match bounds.split_once(':') {
+                Some((limit, bytes)) => (
+                    limit,
+                    bytes.parse::<u32>().map_err(|_| "VALUE_REJECTED")? as usize,
+                ),
+                None => (bounds, MAX_TEXT_BYTES),
+            };
+            return format_currency(
+                &vals,
+                limit.parse::<u8>().map_err(|_| "VALUE_REJECTED")?,
+                bytes,
+            );
         }
         if let Some(scalar_name) = name.strip_prefix("$parse:") {
             let Some(raw) = vals.first().and_then(Value::as_str) else {
@@ -2320,7 +2331,7 @@ impl Vm {
                 return spec
                     .normalize_for(&joined, self.program.value_profile)
                     .map(Value::Text)
-                    .ok_or_else(|| "joined scalar rejected".to_owned());
+                    .ok_or_else(|| "VALUE_REJECTED".to_owned());
             }
             return Ok(Value::Text(joined));
         }
@@ -6833,8 +6844,9 @@ fn format_decimal_str(
     Ok(out)
 }
 
-fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
-    const INVALID: &str = "invalid_input";
+fn format_currency(vals: &[Value], limit: u8, max_bytes: usize) -> Result<Value, String> {
+    // Conversion failure is fatal to the turn, including during view rendering.
+    const INVALID: &str = "VALUE_REJECTED";
     let [Value::Text(raw), Value::Text(code), opts] = vals else {
         return Err(INVALID.into());
     };
@@ -6875,10 +6887,11 @@ fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
     } else {
         format!("{code} ")
     };
-    Ok(Value::Text(format!(
-        "{sign}{prefix}{}{frac}",
-        group_digits(whole, "grouped")
-    )))
+    let result = format!("{sign}{prefix}{}{frac}", group_digits(whole, "grouped"));
+    if result.len() > max_bytes {
+        return Err(INVALID.into());
+    }
+    Ok(Value::Text(result))
 }
 
 #[test]
@@ -6919,6 +6932,7 @@ fn currency_requires_well_formed_options_and_rounds_exact_digits() {
                 ]),
             ],
             4,
+            MAX_TEXT_BYTES,
         )
     };
     let default = Value::variant("currency_default", Value::Null);
@@ -7112,7 +7126,7 @@ fn eval_format_builtin(
             Ok(Value::Text(s))
         }
         // Legacy WIR did not carry a custom fraction bound.
-        "format_currency" => format_currency(vals, 20),
+        "format_currency" => format_currency(vals, 20, MAX_TEXT_BYTES),
         "format_bytes" => {
             let n = vals
                 .first()
