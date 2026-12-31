@@ -162,6 +162,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/actor-wasm-runtime/src/vm/pure.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/vm/pure.rs"
+        )),
+    ),
+    (
         "crates/fetch-boundary-checked/Cargo.lock",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -5291,6 +5299,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/source_files.rs"
+        )),
+    ),
+    (
+        "src/values/functional.js",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/values/functional.js"
         )),
     ),
     (

@@ -24,14 +24,15 @@ result budget for flatten. The WIR reader retains the plain operation spelling.
 
 ## F2 syntax trials
 
-**Advance shallow record updates and expression-local bindings to language design.**
+**Shallow record updates and expression-local bindings are implemented.**
+See [current semantics and examples](functional-language.md#local-expressions).
 Leave the other three forms out of the first release proposal. The executable
 [trial](../tests/language_prototypes.rs) is test-only. It extracts the actual
 [Deal](../fixtures/language/workflows/app.wodget) and
 [Card](../examples/crm-board/app.wodget) declarations, rewrites ten expressions
 and compiles both sets of ordinary Wodget functions through Web and WASM.
-Run `cargo test --locked --test language_prototypes`. No released keyword,
-operator, formatter or completion is added for these five candidates.
+Run `cargo test --locked --test language_prototypes` for the original comparison
+and `cargo test --locked --test functional_language` for the selected syntax.
 
 The table shows the proposed single-line formatter output. Each cell is a
 separate function body. `row` denotes a typed parameter, `rows` a list,
@@ -62,8 +63,8 @@ parser should generalize them and map errors to the original source.
   introduces a binding. `let(x)` stays a call. Infer from the initializer
   without the new name in scope, evaluate once and expose its immutable
   value only in the body. Reject shadowing at the binder and ambiguous
-  initializers at the initializer. Use the existing typed let construction
-  in a future implementation. The trial uses a closed helper with one
+  initializers at the initializer. The implementation uses the existing
+  typed let construction. The trial uses a closed helper with one
   text parameter so duplicated uses cannot rerun the initializer.
 - **Named callback.** Resolve a bare function only in an expected callback
   position. Infer parameter and return types from the collection and

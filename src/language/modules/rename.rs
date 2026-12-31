@@ -134,7 +134,9 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             }
         }
         Record(n, fields) | Patch(n, fields) => {
-            name(n, Kind::Type, env)?;
+            if n != "$with" {
+                name(n, Kind::Type, env)?;
+            }
             for (_, v) in fields {
                 expression(v, env)?;
             }
@@ -186,7 +188,15 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             }
             expression(body, env)?;
         }
-        Transform { items, body, .. } => {
+        Transform {
+            name, items, body, ..
+        } => {
+            if env.contains_key(name) {
+                return Err(error(
+                    "TYPE",
+                    format!("{name} resolves to a declaration and cannot take an inline callback"),
+                ));
+            }
             expression(items, env)?;
             expression(body, env)?;
         }

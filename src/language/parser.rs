@@ -3009,6 +3009,38 @@ impl Parser {
         let span = Span::parsed(token.line, token.column, token.start, token.end);
         let mut type_arguments = Vec::new();
         let kind = match self.peek() {
+            // A lexical binder has the same source scope as a single callback.
+            // The internal tags cannot be spelled by an author. The resolver
+            // eliminates both before collection IR or backend selection.
+            Kind::Ident(s)
+                if s == "let"
+                    && matches!(
+                        self.tokens.get(self.at + 1).map(|t| &t.kind),
+                        Some(Kind::Ident(_))
+                    )
+                    && matches!(
+                        self.tokens.get(self.at + 2).map(|t| &t.kind),
+                        Some(Kind::Symbol('='))
+                    )
+                    && !matches!(
+                        self.tokens.get(self.at + 3).map(|t| &t.kind),
+                        Some(Kind::Symbol('>'))
+                    ) =>
+            {
+                self.take();
+                let binder = self.span();
+                let binding = self.ident()?;
+                self.symbol('=')?;
+                let items = Box::new(self.expr(depth + 1)?);
+                self.keyword("in")?;
+                ExprKind::Transform {
+                    name: "$let".into(),
+                    syntax_spans: vec![binder],
+                    items,
+                    binding,
+                    body: Box::new(self.expr(depth + 1)?),
+                }
+            }
             Kind::Ident(s) if s == "patch" => {
                 self.take();
                 let name = self.ident()?;
@@ -3265,6 +3297,7 @@ impl Parser {
                                     origins: vec![],
                                     kind: ExprKind::Transform {
                                         name,
+                                        syntax_spans: vec![],
                                         items: Box::new(args.remove(0)),
                                         binding,
                                         body: Box::new(body),
@@ -3321,13 +3354,58 @@ impl Parser {
     fn postfix(&mut self, depth: usize) -> Result<Expr, Diagnostic> {
         let mut value = self.atom(depth)?;
         let mut count = 0;
-        while matches!(self.peek(), Kind::Symbol('.' | '[')) {
+        while matches!(self.peek(), Kind::Symbol('.' | '['))
+            || (matches!(self.peek(),Kind::Ident(n) if n=="with")
+                && matches!(
+                    self.tokens.get(self.at + 1).map(|t| &t.kind),
+                    Some(Kind::Symbol('{'))
+                ))
+        {
             count += 1;
             if count > crate::limits::expression_postfix_depth() {
                 return Err(self.error("field path exceeds 16"));
             }
             let span = value.span;
-            let kind = if self.eat('.') {
+            let kind = if matches!(self.peek(),Kind::Ident(n) if n=="with") {
+                let start = self.span();
+                self.take();
+                self.symbol('{')?;
+                let mut fields = Vec::new();
+                let mut syntax_spans = vec![];
+                let mut seen = std::collections::BTreeSet::new();
+                loop {
+                    let at = self.span();
+                    syntax_spans.push(at);
+                    let field = self.ident()?;
+                    if !seen.insert(field.clone()) {
+                        return Err(Diagnostic::new(
+                            "DUPLICATE",
+                            "duplicate replacement",
+                            at.line,
+                            at.column,
+                        )
+                        .at_span(at));
+                    }
+                    self.symbol(':')?;
+                    fields.push((field, self.expr(depth + 1)?));
+                    if self.eat('}') {
+                        break;
+                    }
+                    self.symbol(',')?;
+                }
+                ExprKind::Transform {
+                    name: "$with".into(),
+                    syntax_spans,
+                    items: Box::new(value),
+                    binding: "$base".into(),
+                    body: Box::new(Expr {
+                        kind: ExprKind::Record("$with".into(), fields),
+                        span: start.through(self.end()),
+                        origins: vec![],
+                        type_arguments: vec![],
+                    }),
+                }
+            } else if self.eat('.') {
                 let field = self.ident()?;
                 ExprKind::Field(Box::new(value), field)
             } else {

@@ -146,10 +146,12 @@ pub(super) fn charge(nodes: &[Node], work: &mut usize) -> Result<(), Diagnostic>
                 }
                 ExprKind::Transform {
                     name,
+                    syntax_spans,
                     items,
                     binding,
                     body,
                 } => {
+                    cost(work, syntax_spans.len())?;
                     cost(work, (name.len() + binding.len()).div_ceil(64))?;
                     pending.extend([Part::Expr(items), Part::Expr(body)]);
                 }

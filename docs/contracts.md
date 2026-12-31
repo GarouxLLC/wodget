@@ -2011,6 +2011,17 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     `EffectIntent::Timer`); it is **C1 test evidence only**, not a
     whole-runtime or whole-browser proof.
 
+## FUNCTIONAL-PURE-CORE
+
+The compiler resolves immutable expression locals, shallow nominal record
+copies, inline collection callbacks and checked scalar operations. Copies
+evaluate the base once and preserve untouched field dependencies. Flow
+lowering accounts for callback data, option presence, group membership and
+output length. Web and WASM enforce ordered evaluation, typed result budgets
+and explicit overflow behavior. No new clock, network or storage authority is
+introduced. The [language rules](functional-language.md) and the Rust and
+Chromium tests give C1 evidence only. Cross-browser qualification is separate.
+
 ## STD-OFFLINE-RESOLUTION
 
 The WASM embed compiler resolves a bounded manifest and entry prelude against

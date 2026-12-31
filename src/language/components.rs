@@ -75,12 +75,19 @@ pub(super) fn expression(e: &Expr, env: &Substitutions) -> Expr {
         }
         Transform {
             name,
+            syntax_spans,
             items,
             binding,
             body,
         } => {
             let mut nested = env.clone();
-            let alias = format!("$sub{}_{}", e.span.symbol_key(), binding);
+            // A copy has no author-visible binder. Preserve the resolver's
+            // implicit base across component substitution and nested copies.
+            let alias = if name == "$with" {
+                binding.clone()
+            } else {
+                format!("$sub{}_{}", e.span.symbol_key(), binding)
+            };
             nested.insert(
                 binding.clone(),
                 Expr {
@@ -92,6 +99,7 @@ pub(super) fn expression(e: &Expr, env: &Substitutions) -> Expr {
             );
             Transform {
                 name: name.clone(),
+                syntax_spans: syntax_spans.clone(),
                 items: Box::new(expression(items, env)),
                 binding: alias,
                 body: Box::new(expression(body, &nested)),

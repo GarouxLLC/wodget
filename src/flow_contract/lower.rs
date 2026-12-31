@@ -2000,14 +2000,52 @@ impl Lower<'_> {
                 // An element that is itself an absent option is found as
                 // "not found": both are the same absent value at run time.
                 let optional = matches!(&items.ty, Type::List(element) if matches!(**element, Type::Option(_)));
+                let option_input = matches!(name.as_str(), "map_option" | "and_then");
                 let items = self.eval(actor, env, items);
                 let mut inner = env.clone();
                 let binding_sym = self.sym(binding);
-                inner
-                    .locals
-                    .insert(binding_sym, with(&items, &[Step::Select(Seg::Each)]));
+                inner.locals.insert(
+                    binding_sym,
+                    with(
+                        &items,
+                        &[Step::Select(if option_input {
+                            variant("some")
+                        } else {
+                            Seg::Each
+                        })],
+                    ),
+                );
                 let body = self.eval(actor, &inner, body);
                 match name.as_str() {
+                    "map_option" => join(
+                        with(&body, &[Step::Wrap(variant("some"))]),
+                        with(&items, &[Step::Whole, Step::Control]),
+                    ),
+                    "and_then" => join(body, with(&items, &[Step::Whole, Step::Control])),
+                    "flat_map" | "filter_map" => {
+                        let payload = if name == "flat_map" {
+                            Seg::Each
+                        } else {
+                            variant("some")
+                        };
+                        join(
+                            join(
+                                with(&items, &[Step::Whole]),
+                                with(&body, &[Step::Select(payload), Step::Wrap(Seg::Each)]),
+                            ),
+                            with(&body, &[Step::Whole, Step::Control]),
+                        )
+                    }
+                    "group_by" => join(
+                        join(
+                            with(&items, &[Step::Wrap(field("items")), Step::Wrap(Seg::Each)]),
+                            with(&body, &[Step::Wrap(field("key")), Step::Wrap(Seg::Each)]),
+                        ),
+                        join(
+                            with(&items, &[Step::Whole]),
+                            with(&body, &[Step::Flatten, Step::Control]),
+                        ),
+                    ),
                     "find" if optional => join(
                         join(
                             join(

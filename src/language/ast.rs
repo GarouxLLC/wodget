@@ -840,6 +840,9 @@ pub enum ExprKind {
     },
     Transform {
         name: String,
+        /// Source binder for a local, or the written replacement keys for a copy.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        syntax_spans: Vec<Span>,
         items: Box<Expr>,
         binding: String,
         body: Box<Expr>,

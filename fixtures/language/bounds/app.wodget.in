@@ -2,6 +2,14 @@ app "Collection boundaries" {
   layout workspace;
   type Big = text { max_utf8_bytes:10000; max_utf16_units:10000; };
   type Payload = json;
+  type Amount = decimal { precision: 6; scale: 2; };
+  type WideAmount = decimal { precision: 48; scale: 2; };
+  type ShortName = text { max_utf8_bytes: 32; max_utf16_units: 3; };
+  type Quantity = integer { bits: 8; signed: true; };
+  type Day = date;
+  type Moment = instant;
+  record Sale { id: number; stage: text; }
+  record Group { key: bool; items: list<number>; }
   actor main {
     state xs: list<number> = [10,20,30];
     state none_left: list<number> = [];
@@ -13,6 +21,20 @@ app "Collection boundaries" {
     state wire_at: Payload = "@WIRE_AT@";
     state wire_over: Payload = "@WIRE_OVER@";
     state n: number = 0;
+    state sale: Sale = { id: 7, stage: "Open" };
+    state present: option<number> = 3;
+    state absent: option<number> = null;
+    state price: Amount = "19.50";
+    state huge: WideAmount = "10000000000000000000000000000000000000000.01";
+    state first_day: Day = "0001-01-01";
+    state last_day: Day = "9999-12-31";
+    state short_name: ShortName = "aa";
+    state before_epoch: Moment = "1969-12-31T23:59:59.750Z";
+    state after_epoch: Moment = "1970-01-01T00:00:00.250Z";
+    state fee: Amount = "0.75";
+    state quantity: Quantity = "3";
+    state jan: Day = "2024-01-31";
+    state midnight: Moment = "2024-03-01T00:00:00.123456789Z";
     state result: text = "ready";
     state checks: number = 0;
     state snapshot: text = "";

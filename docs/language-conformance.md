@@ -6,6 +6,15 @@ local tests starting from `6456ac6`. They cover removing hydrated rows in 6C
 and reporting rejected events in the browser. L4 applies the same expectations
 to Web/SES and every actor mode.
 
+## F2, F3 and P1
+
+The [50 additional cases](../fixtures/language/bounds/functional.json)
+extend the 78 earlier cases to 128 each for default, raised and complete
+values. Reduced limits use their own fixture. The [invoice terms app](../fixtures/language/functional/app.wodget)
+exercises the price and reference inputs, calendar buttons and expiry interval
+across the same seven Chromium configurations. The [language guide](functional-language.md)
+specifies absence, overflow, evaluation order and the deferred trials.
+
 ## L2 · Sales desk
 
 Run [the app](../fixtures/language/workflows/app.wodget) with its
@@ -16,9 +25,9 @@ are local. A reload restores the original fixture.
 
 | Workflow | Acceptance trace | Cost or gap visible in the current source |
 | --- | --- | --- |
-| CRM list | Search for `cED`, win Cedar, clear search. Aster stays open, Birch stays won and Cedar retains its identity and new stage. | `lower_ascii` only covers ASCII. Trying `lower` gave `TYPE` with “unknown function or invalid arguments” and no suggested spelling or Unicode guidance. Changing one field requires rebuilding every field in `advance`. The [board](../examples/crm-board/app.wodget#L15) has ten fields. |
+| CRM list | Search for `cED`, win Cedar, clear search. Aster stays open, Birch stays won and Cedar retains its identity and new stage. | `let` computes the ASCII search needle once. `advance` and the [board](../examples/crm-board/app.wodget) use `with` to keep untouched fields. Search still covers ASCII case changes only. |
 | Date and money | Save leap day 2028 and USD 19.50. Try 2027-02-29, then 19.999 with a valid date. Preserve the raw draft and previous receipt through both failed saves. Correct to March 1 and USD 20.25, then save. | A named date constructor and a decimal parser return options. They lose the reason for failure. Nested matches keep invalid edits out of the receipt. Display uses canonical text with a literal currency code. Localized formatting, arithmetic, rounding and persistence need separate cases. |
-| Grouped report | Open and Won counts move from 2/1 to 1/2 in first-seen order. Check the numeric labels, SVG bar widths and complete Markdown before and after the move. | `distinct_by` followed by one filter per stage costs an extra scan per key. The chart scale is fixed for three records. Markdown is generated as text for copying, with fixed stage names. Arbitrary Markdown parsing, escaping untrusted labels and a rendered preview belong to the confined document work. |
+| Grouped report | Open and Won counts move from 2/1 to 1/2 in first-seen order. Check the numeric labels, SVG bar widths and complete Markdown before and after the move. | `group_by` evaluates the stage once per row. The chart scale is fixed for three records. Markdown is generated as text for copying, with fixed stage names. Arbitrary Markdown parsing, escaping untrusted labels and a rendered preview belong to the confined document work. |
 
 ### L3.3 · Workflow checks
 

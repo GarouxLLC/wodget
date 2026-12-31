@@ -135,6 +135,12 @@ fn cases(settings: Settings) -> Vec<Case> {
         .unwrap();
     }
     let mut cases: Vec<Case> = serde_json::from_str(CASES).unwrap();
+    cases.extend(
+        serde_json::from_str::<Vec<Case>>(include_str!(
+            "../../../fixtures/language/bounds/functional.json"
+        ))
+        .unwrap(),
+    );
     for case in &mut cases {
         let expected = match settings {
             Settings::Default => None,
@@ -312,6 +318,29 @@ fn web(source: &str, policy: &str, settings: Settings) -> BTreeMap<String, Strin
 fn reads(expr: &Expr, names: &mut BTreeSet<String>) {
     match expr {
         Expr::Literal(_) | Expr::SrcLocal { .. } => (),
+        Expr::Unary { val, .. } | Expr::Field { base: val, .. } => reads(val, names),
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                reads(value, names)
+            }
+        }
+        Expr::If { cond, yes, no } => {
+            reads(cond, names);
+            reads(yes, names);
+            reads(no, names)
+        }
+        Expr::Let { bindings, body } => {
+            for (_, value) in bindings {
+                reads(value, names)
+            }
+            reads(body, names)
+        }
+        Expr::Match { value, arms, .. } => {
+            reads(value, names);
+            for arm in arms {
+                reads(&arm.body, names)
+            }
+        }
         Expr::Transform { items, body, .. } => {
             reads(items, names);
             reads(body, names);

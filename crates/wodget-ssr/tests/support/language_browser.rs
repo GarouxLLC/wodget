@@ -362,6 +362,35 @@ fn sales_workflows() {
 
 #[test]
 #[ignore = "requires Chromium and both release runtime pairs"]
+fn invoice_terms() {
+    let app = include_str!("../../../../fixtures/language/functional/app.wodget");
+    let policy = include_str!("../../../../fixtures/language/functional/policy.json");
+    let mut browser = BrowserSession::launch();
+    let modes = MODES
+        .into_iter()
+        .flat_map(|mode| [(Some(mode), false), (Some(mode), true)]);
+    for (mode, ssr) in std::iter::once((None, false)).chain(modes) {
+        let server = StaticServer::start(routes(app, policy, mode, ssr, Settings::Default));
+        for path in if ssr { vec!["/static", "/"] } else { vec!["/"] } {
+            let values = observe(
+                &mut browser,
+                &format!("{}{path}", server.base_url),
+                None,
+                mode.is_some(),
+                ssr,
+                path == "/static",
+            );
+            assert_eq!(
+                values,
+                json!(["57.75", "INV-123/US", "2024-01-31", "3600"]),
+                "{mode:?} {ssr} {path}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Chromium and both release runtime pairs"]
 fn wasm_render_rejection_rolls_back_even_after_error_history_fills() {
     // A render failure after two writes exercises the actor's transactional
     // event boundary independently of the six pending language rules.

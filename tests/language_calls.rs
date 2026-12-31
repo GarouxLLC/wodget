@@ -49,7 +49,6 @@ fn mcp_and_editor_agree_on_names_signatures_and_profiles() {
         "document_range_valid",
         "key_anchor",
         "range_anchor",
-        "group_by",
         "unique_by",
     ] {
         assert!(!calls.iter().any(|row| row["name"] == retired), "{retired}");
@@ -192,6 +191,11 @@ fn every_inline_callback_parses_links_checks_formats_and_emits() {
             "any" | "all" => ("xs, x => x > 0", "bool"),
             "find" => ("xs, x => x > 0", "option<number>"),
             "map_indexed" => ("xs, (x, i) => x + i", "list<number>"),
+            "filter_map" => ("xs, x => item_at(xs,x)", "list<number>"),
+            "flat_map" => ("xs, x => [x,x]", "list<number>"),
+            "group_by" => ("xs, x => x", "list<Bucket>"),
+            "map_option" => ("item_at(xs,0), x => x+1", "option<number>"),
+            "and_then" => ("item_at(xs,0), x => item_at(xs,x)", "option<number>"),
             "zip_with" => ("xs, xs, (x, y) => x + y", "list<number>"),
             "fold" => ("xs, 0, (a, x) => a + x", "number"),
             _ => panic!("missing callback case for {name}"),
@@ -206,17 +210,17 @@ fn every_inline_callback_parses_links_checks_formats_and_emits() {
         let id = format!("case_{name}");
         derives.push_str(&format!("derive {id}:{result}={name}({args});\n"));
         let display = match result {
-            "list<number>" => format!("length({id})"),
+            "list<number>" | "list<Bucket>" => format!("length({id})"),
             "option<number>" => format!("value_or({id}, 0)"),
             _ => id,
         };
         view.push_str(&format!("<p>{{text({display})}}</p>"));
         count += 1;
     }
-    assert_eq!(count, 13);
+    assert_eq!(count, 18);
     let src = format!(
         r#"app "Callbacks" {{ import {{ numbers }} from "./lib.wodget";
-        layout workspace; actor demo {{
+        layout workspace; record Bucket {{ key: number; items: list<number>; }} actor demo {{
         derive xs:list<number>=numbers(); {derives} view {{ {view} }} }} }}"#
     );
     let formatted = formatter::format(&src).unwrap();
@@ -228,7 +232,11 @@ fn every_inline_callback_parses_links_checks_formats_and_emits() {
     ]
     .into();
     let linked = modules::link("app.wodget", &files).unwrap();
-    let policy = Policy::from_json(POLICY).unwrap();
+    let policy = Policy::from_json(&POLICY.replace(
+        "\"data\"",
+        r#""records":{"Bucket":{"key":"number","items":{"list":"number"}}},"data""#,
+    ))
+    .unwrap();
     for profile in [Profile::Legacy, Profile::Uix1] {
         let checked = linked.check_profile(&policy, profile).unwrap();
         assert!(web::emit(&checked).files.contains_key("app.js"));
@@ -294,7 +302,7 @@ fn invalid_calls_and_subtraction_have_actionable_diagnostics() {
     let policy = Policy::from_json(POLICY).unwrap();
     for (expr, code, hint) in [
         (
-            "flat_map(xs,x=>[x])",
+            "scan(xs,x=>[x])",
             "PARSE",
             "does not support inline callbacks",
         ),

@@ -4,9 +4,14 @@
 
 For WASM embeds, [offline standard packages](../functional-package-decisions.md#p2-offline-standard-packages)
 explains how to select `use std/markdown;` in the entry app, pin the package
-in a manifest and grant a specific query to an actor. The
-[syntax trials](../functional-package-decisions.md#f2-syntax-trials) are experimental
-test inputs. Continue to use explicit record constructors and lambdas in apps.
+in a manifest and grant a specific query to an actor.
+
+Use `let needle = lower_ascii(query) in ...` for an expression-local value
+and `row with { stage: "Won" }` for a shallow copy. See the
+[functional language guide](../functional-language.md) for scope, checked
+money and calendar operations, bounded text, option chaining, list expansion
+and stable grouping. Named callback shorthand, pipelines and destructuring
+remain [trials](../functional-package-decisions.md#f2-syntax-trials).
 
 For a first introduction, start with [Hello World](hello-world.md) and the
 [language tour](language-tour.md). This chapter explains the detailed abstractions.

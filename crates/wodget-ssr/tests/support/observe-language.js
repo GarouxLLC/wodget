@@ -10,7 +10,7 @@
       await new Promise(resolve => setTimeout(resolve, 15));
     }
   };
-  await wait("initial view", () => find(cases ? ".result" : ".matches"));
+  await wait("initial view", () => find(cases ? ".result" : ".matches, .net"));
   if (!staticPage) await wait("ready", () => document.documentElement.dataset.ready === "true");
   if (!cases && allMains() !== 1) throw Error("Expected a single main landmark");
   function allMains() { return document.querySelectorAll('main,[role="main"]').length; }
@@ -70,6 +70,21 @@
     return rejected;
   }
 
+  if (!cases && find(".net")) {
+    const initial = [text(".net"),text(".reference"),text(".selected"),text(".expires")];
+    if (staticPage) return initial;
+    await interact("month", () => find(".next-month").click(), () => text(".selected") === "2024-02-29");
+    await interact("day", () => find(".tomorrow").click(), () => text(".selected") === "2024-03-01");
+    const set = (selector, value, done) => interact(selector, () => {
+      const field = find(selector);
+      field.value = value;
+      field.dispatchEvent(new Event("input", {bubbles:true}));
+    }, done);
+    await set(".price","invalid",()=>text(".net")==="Invalid total");
+    await set(".price","0.25",()=>text(".net")==="0.00");
+    await set(".ref","invalid",()=>text(".reference")==="Invalid reference");
+    return initial;
+  }
   if (cases) {
     const result = () => text(".result");
     if (staticPage) return result();
