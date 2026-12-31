@@ -27,10 +27,9 @@ fn browser_handshake() {
 #[test]
 #[ignore = "explicit Chromium native picker suite"]
 fn native_selection() {
-    let (ses, others) = ALL.split_at(1);
-    run(ses, true);
-    for group in others.chunks(2) {
-        run(group, true);
+    // Each path must receive its own streamed document before adoption.
+    for path in ALL {
+        run(&[path], true);
     }
 }
 fn run(paths: &[Path], native: bool) {
@@ -71,6 +70,25 @@ fn run(paths: &[Path], native: bool) {
                 ("large", oversize()),
             ]
         };
+        let mut cases = cases;
+        if native && path == Path::WebStatic {
+            let source = include_str!("../../../docs/t2-selection.wodget.txt");
+            cases.push((
+                "clear",
+                source.replace(
+                    "Cancelled=>{ set message=",
+                    "Cancelled=>{ set rows=[]; set message=",
+                ),
+            ));
+            cases.push((
+                "disabled",
+                source.replace(" activate:click", r#" disabled="true" activate:click"#),
+            ));
+            cases.push((
+                "disabled-remove",
+                source.replace(" on:click={remove", r#" disabled="true" on:click={remove"#),
+            ));
+        }
         for (case, src) in cases {
             if case == "large" && path != Path::Immediate {
                 continue;
@@ -138,6 +156,14 @@ fn run(paths: &[Path], native: bool) {
             "text/html",
             include_str!("common/browser.html")
                 .replace(
+                    "STREAM_SCRIPT",
+                    if native {
+                        include_str!("common/stream.html")
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
                     "SSR_CONTENT",
                     if native {
                         pins[0]["ssr"].as_str().unwrap()
@@ -178,13 +204,26 @@ fn run(paths: &[Path], native: bool) {
             include_bytes!("../../../vendor/ses-2.3.0.umd.min.js").to_vec(),
         ),
     );
+    files.insert(
+        "/stream.js".into(),
+        (
+            "text/javascript",
+            include_bytes!("common/stream.js").to_vec(),
+        ),
+    );
+    files.insert("/stream-complete".into(), ("text/plain", b"ok".to_vec()));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let files = std::sync::Arc::new(files);
+    let (ready, wait) = std::sync::mpsc::sync_channel(1);
+    let wait = std::sync::Mutex::new(wait);
+    let wait = std::sync::Arc::new(wait);
     std::thread::spawn(move || {
         for incoming in listener.incoming().take(160) {
             let Ok(mut s) = incoming else { break };
             let files = files.clone();
+            let ready = ready.clone();
+            let wait = wait.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut reader = BufReader::new(&s);
@@ -198,6 +237,9 @@ fn run(paths: &[Path], native: bool) {
                         break;
                     }
                 }
+                if key == "/stream-complete" {
+                    let _ = ready.try_send(());
+                }
                 if let Some((mime, body)) = files.get(key) {
                     let _ = write!(
                         s,
@@ -205,13 +247,19 @@ fn run(paths: &[Path], native: bool) {
                         body.len()
                     );
                     if native && key == "/" {
-                        // Stream the inert shell and SSR first. No live control
-                        // can be created until the adopting module runs.
-                        let end = body.windows(7).position(|w| w == b"</main>").unwrap() + 7;
+                        // Hold the HTML stream open until CDP has delivered
+                        // both trusted inputs against the unadopted document.
+                        let end = body.windows(5).position(|w| w == b"<pre>").unwrap();
                         let _ = s.write_all(&body[..end]);
                         let _ = s.flush();
-                        std::thread::sleep(Duration::from_millis(15));
-                        let _ = s.write_all(&body[end..]);
+                        if wait
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(20))
+                            .is_ok()
+                        {
+                            let _ = s.write_all(&body[end..]);
+                        }
                     } else {
                         let _ = s.write_all(body);
                     }
@@ -297,6 +345,8 @@ fn run(paths: &[Path], native: bool) {
                 matches!(
                     path,
                     "" | "picker.css"
+                        | "stream.js"
+                        | "stream-complete"
                         | "test.mjs"
                         | "selection.mjs"
                         | "bootstrap.mjs"

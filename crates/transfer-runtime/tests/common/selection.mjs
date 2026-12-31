@@ -1,7 +1,16 @@
 // Local-only CDP fixture. The driver supplies fixed synthetic files after a
 // real Page.fileChooserOpened event. No file content reaches this harness.
 export async function selection({plans,module,root,out,bootstrap,applyFrame,assert,rejects,data}){
-  root.querySelector("button").remove();
+  assert(data.streamInputs==="pass","keyboard and pointer during streaming");
+  const placeholder=root.querySelector("button");
+  const reports=[],rejections=[];
+  window.addEventListener("unhandledrejection",event=>rejections.push(event.reason));
+  window.addEventListener("error",event=>{
+    if(event.message.includes("TRANSFER_OBSERVER")){
+      reports.push(event.message);
+      event.preventDefault();
+    }
+  });
   const log=document.querySelector("pre");
   const measurements=[];
   const wait=async (predicate,reason,limit=3500)=>{
@@ -15,14 +24,24 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
     data.testKey=key;
     await wait(()=>!data.testKey,"key delivery");
   };
-  for(const [i,{pins,ssr,case:mode}] of plans.entries()){
+  for(const [i,{pins,case:mode}] of plans.entries()){
     log.textContent=pins.path+" "+mode;
     const image=await (await fetch("/image"+i)).arrayBuffer();
     const nodes=new Map(),events=[],times=[];
-    let mounting=true;
+    const observedUI=[];
+    let mounting=true,throwObserver=false,rejectFrame=false;
     const render={
-      observe:r=>events.push(r),
+      observe(r){
+        events.push(r);
+        if(throwObserver&&["settling","finished"].includes(r.status)){
+          observedUI.push([r.status,rows().length,status.textContent,
+            document.activeElement===rows()[0]?.querySelector("button")]);
+          if(r.status==="settling")throw 0;
+          return Promise.reject(Error("note.txt"));
+        }
+      },
       prepare(value,count){
+        if(rejectFrame){rejectFrame=false;throw Error("synthetic frame rejection");}
         return {apply(){
           const target=mounting?document.createElement("section"):out;
           if(typeof value==="string"){
@@ -42,16 +61,37 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
         }};
       }
     };
-    if(mode==="rows"&&i!==0)out.innerHTML=ssr;
-    if(mode==="single")out.replaceChildren();
+    if(mode!=="rows")out.replaceChildren();
     if(mode==="fallback")out.textContent="stale";
     const first=out.firstChild;
     const host=await bootstrap(pins,module,image,root,render);
     const replay=new MouseEvent("click",{bubbles:true});
     rejects(()=>host.choose(replay));
+    if(mode==="rows"||mode==="fallback"){
+      // Pause adoption after installation, while a trusted gesture is live.
+      // The stale server button has no native binding and cannot queue one.
+      root.prepend(placeholder);
+      const early=[];
+      const record=event=>{
+        if(!event.isTrusted)return;
+        rejects(()=>host.choose(event));
+        early.push(event.detail?"pointer":"key");
+      };
+      placeholder.addEventListener("click",record);
+      placeholder.focus();
+      await key("Enter");
+      const rect=placeholder.getBoundingClientRect();
+      data.testClick=JSON.stringify([rect.x+4,rect.y+4]);
+      await wait(()=>!data.testClick,"early pointer");
+      placeholder.removeEventListener("click",record);
+      assert(early.join()==="key,pointer"&&!root.querySelector("input,.wodget-picker"),"trusted pre-adoption");
+      placeholder.remove();
+    }
     assert(!root.querySelector("input,button"),"SSR activated");
     host.mount();
     assert((out.firstChild===first)===(mode==="rows"),"adoption");
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert(!root.querySelector("input")&&!events.some(e=>e.status==="open"),"queued early activation");
     const group=root.querySelector(".wodget-picker");
     const [button,dismiss]=group.querySelectorAll("button");
     const status=group.querySelector("[role=status]");
@@ -72,7 +112,7 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
     });
     button.dispatchEvent(replay);button.click();
     assert(!input(),"replay");
-    const pick=async choice=>{
+    const pick=async (choice,full=false)=>{
       log.textContent=pins.path+" "+mode+" "+choice;
       button.focus();
       const before=announcements.length;
@@ -80,11 +120,25 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
       await key("Enter");
       await wait(()=>!data.testFiles,"native chooser "+status.textContent);
       if(choice==="hold")return;
-      await wait(()=>!input()&&!button.disabled,"settle");
-      assert(document.activeElement===button,"restore focus");
+      await wait(()=>!input()&&button.disabled===full,"settle");
+      assert(document.activeElement===(full?(group.querySelector("li button:enabled")??status):button),"restore focus");
       assert(announcements.length===before+2,"one pending and one terminal announcement");
     };
-    if(mode==="single"){
+    if(mode==="disabled"){
+      assert(button.disabled,"disabled picker");
+    }else if(mode==="disabled-remove"){
+      await pick("peak",true);
+      assert(rows()[0].querySelector("button").disabled&&document.activeElement===status&&
+          status.textContent.includes("Restart this session"),"disabled remove at capacity");
+    }else if(mode==="clear"){
+      await pick("two");
+      const stale=rows()[0].querySelector("button");
+      await pick("hold");
+      dismiss.focus();await key("Enter");
+      assert(rows().length===0&&!stale.isConnected&&out.textContent==="Selection cancelled","committed list cleared");
+      await pick("one");
+      assert(rows().length===1,"replacement after cancellation");
+    }else if(mode==="single"){
       await pick("pdf");
       assert(rows().length===1&&out.textContent.includes("test.pdf")&&!rows()[0].querySelector("button"),"single");
     }else if(mode==="fallback"){
@@ -112,13 +166,31 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
       const selection=()=>events.filter(r=>r.status==="published").at(-1);
       const oldControl=rows()[0].querySelector("button");
       assert(selection().heldBytes===12);
+      await pick("hold");
+      assert(rows().every(row=>row.querySelector("button").disabled),"removal during pending replacement");
+      dismiss.focus();await key("Enter");
+      assert(rows().length===2&&rows().every(row=>!row.querySelector("button").disabled),"removal after dismissal");
       await pick("two");
       assert(!oldControl.isConnected && rows().length===2,"reselection");
       await pick("same");
       assert(rows().length===2&&rows()[0].querySelector("button").ariaLabel!==rows()[1].querySelector("button").ariaLabel,"duplicate names");
+      const hint=group.querySelector("p");
+      assert(hint.textContent.includes("up to 2 files")&&hint.textContent.includes("131064 bytes available"),"remaining budget");
+      if(pins.path==="WebStatic"){
+        rejectFrame=true;
+        rows()[1].querySelector("button").focus();await key("Enter");
+        assert(rows().length===2&&status.textContent.includes("did not finish")&&events.some(e=>e.status==="recovering"),"release recovery");
+      }
+      const beforeReports=reports.length;
+      throwObserver=true;
       const remove=rows()[1].querySelector("button");
       remove.focus();await key("Enter");
       assert(rows().length===1&&out.textContent==="File removed"&&document.activeElement===rows()[0].querySelector("button"),"remove");
+      throwObserver=false;
+      assert(observedUI.length===2&&observedUI.every(([,count,message,focused])=>
+        count===1&&message==="File removed. 1 selected."&&focused),"observation before UI reconciliation");
+      assert(reports.length===beforeReports+2&&reports.every(message=>!message.includes("note.txt"))&&
+        rejections.length===0&&events.some(r=>r.status==="finished"&&r.evidence?.tag==="Returned"),"observer interrupted settlement");
       await pick("exact");
       for(const bad of ["over","mixed","peak"]){
         await pick(bad);
@@ -128,12 +200,16 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
       assert(button.getAttribute("aria-invalid")===null&&rows().length===1,"retry");
       rows()[0].querySelector("button").focus();await key("Enter");
       assert(rows().length===0&&document.activeElement===button,"remove last");
+      await pick("peak",true);
+      assert(button.disabled&&hint.textContent.includes("Remove a file"),"full budget");
+      await key("Enter");
+      assert(rows().length===1&&!button.disabled&&hint.textContent.includes("65536 bytes available"),"capacity restored after drop");
     }
     assert(times.length===events.filter(r=>r.status==="open").length,"synchronous input");
     watcher.disconnect();
     host.close();
     assert(!input()&&!root.querySelector("button"),"teardown");
-    assert(events.filter(r=>r.status==="disposed").length===(mode==="rows"?8:mode==="single"?1:0),"physical disposal");
+    assert(events.filter(r=>r.status==="disposed").length===(mode==="rows"?10:mode==="clear"?3:mode==="disabled-remove"?2:mode==="single"?1:0),"physical disposal");
     assert(events.every(r=>!("selected" in r)&&!JSON.stringify(r).includes("note.txt")),"private observer");
     measurements.push([pins.path,mode,times.map(t=>+t.toFixed(2)),Math.max(...events.map(r=>r.heldBytes??0))]);
   }

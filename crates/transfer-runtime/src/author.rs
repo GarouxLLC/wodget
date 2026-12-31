@@ -68,6 +68,7 @@ pub(crate) struct Suspension {
     pub operation: String,
     pub file: File,
     pub arguments: Vec<u8>,
+    pub removal: Option<File>,
     name: String,
     stack: ScopeStack,
 }
@@ -273,10 +274,19 @@ impl Program {
         Ok(text)
     }
     pub fn enabled(&self, guard: &Option<Expr>, s: &State, pending: Option<&str>) -> Result<()> {
+        self.enabled_with_locals(guard, s, &State::new(), pending)
+    }
+    pub fn enabled_with_locals(
+        &self,
+        guard: &Option<Expr>,
+        s: &State,
+        locals: &State,
+        pending: Option<&str>,
+    ) -> Result<()> {
         if let Some(x) = guard
             && x.eval(
                 s,
-                &State::new(),
+                locals,
                 Active {
                     current: pending,
                     parked: None,
@@ -338,7 +348,18 @@ impl Program {
         };
         let env = &mut saved.stack.last_mut().ok_or(Error::Render)?.1;
         env.insert(saved.name, Value::Tagged(tag, Box::new(value)));
-        run(s, &saved.action, saved.stack, None)
+        // A keyed click consumes its single release when the first segment
+        // commits. Never allow the continuation to stage another invocation.
+        if let Some(file) = saved.removal
+            && (saved.file != file || self.release.as_ref() != Some(&saved.operation))
+        {
+            return Err(Error::Stale);
+        }
+        let next = run(s, &saved.action, saved.stack, None)?;
+        if saved.removal.is_some() && next.is_some() {
+            return Err(Error::Stale);
+        }
+        Ok(next)
     }
 }
 fn run(
@@ -372,6 +393,7 @@ fn run(
                     operation,
                     file,
                     arguments,
+                    removal: None,
                     name,
                     stack,
                 }));

@@ -67,12 +67,12 @@ enum Input {
 struct Host {
     runtime: Session,
     caller: Caller,
-    picker: Option<Ticket>,
     // The browser mirrors this order. A transient disposal index never
     // identifies a file to an actor or authorizes any operation.
     held: Vec<File>,
     dropping: Option<File>,
     action: Option<Ticket>,
+    removing: bool,
     cursor: u64,
     pending: Option<Key>,
 }
@@ -150,8 +150,12 @@ impl Host {
                 rt.acknowledge_cleanup(now, Event::Dropped(f))?;
                 Turn::plain(Delta::default())
             }
-            Input::Dismiss => rt.turn(c, now, Event::Dismiss(self.picker.ok_or(Error::Stale)?))?,
-            Input::Remove { id } => rt.remove(c, now, &id)?,
+            Input::Dismiss => rt.turn(c, now, Event::Dismiss(rt.picker.ok_or(Error::Stale)?))?,
+            Input::Remove { id } => {
+                let next = rt.remove(c, now, &id)?;
+                self.removing = true;
+                next
+            }
             Input::Offer { mut rows } => {
                 if native {
                     for row in rows.iter_mut().take(8) {
@@ -171,7 +175,7 @@ impl Host {
                     c,
                     now,
                     Event::Picked(
-                        self.picker.ok_or(Error::Stale)?,
+                        rt.picker.ok_or(Error::Stale)?,
                         PickResult::Files(&candidates),
                     ),
                 )?
@@ -179,7 +183,7 @@ impl Host {
             Input::Fail => rt.turn(
                 c,
                 now,
-                Event::Picked(self.picker.ok_or(Error::Stale)?, PickResult::Failed),
+                Event::Picked(rt.picker.ok_or(Error::Stale)?, PickResult::Failed),
             )?,
             Input::Begin { action } => {
                 if self.action.is_some() {
@@ -199,11 +203,9 @@ impl Host {
         let mut cursor = None;
         let mut drop_index = None;
         let mut admitted = 0;
+        let mut follow = None;
         let mut status = match delta.command {
-            Some(Command::Open(t)) => {
-                self.picker = Some(t);
-                "open"
-            }
+            Some(Command::Open(_)) => "open",
             Some(Command::Dispose(f)) => {
                 if native {
                     if let Some(i) = self.held.iter().position(|v| *v == f) {
@@ -220,29 +222,23 @@ impl Host {
                 rt.acknowledge_cleanup(now, Event::Aborted(t))?;
                 "aborted"
             }
-            Some(Command::Remount(_) | Command::ClosePicker(_)) => {
-                self.picker = None;
-                "retired"
-            }
+            Some(Command::Remount(_) | Command::ClosePicker(_)) => "retired",
             Some(Command::RenderRecovery(_) | Command::RestoreFocus(_)) | None => "quiet",
             _ => return Err(Error::Closed),
         };
         if let Some(obs) = delta.observation {
             status = match obs {
-                Observation::Selection(_, out) => {
-                    self.picker = None;
-                    match out {
-                        Selection::Candidate(rows) => {
-                            if native {
-                                admitted = rows.len();
-                                self.held.extend(rows.into_iter().map(|r| r.file));
-                            }
-                            "candidate"
+                Observation::Selection(_, out) => match out {
+                    Selection::Candidate(rows) => {
+                        if native {
+                            admitted = rows.len();
+                            self.held.extend(rows.into_iter().map(|r| r.file));
                         }
-                        Selection::Failed(_) => "failed",
-                        Selection::Cancelled => "cancelled",
+                        "candidate"
                     }
-                }
+                    Selection::Failed(_) => "failed",
+                    Selection::Cancelled => "cancelled",
+                },
                 Observation::Published(_) => "published",
                 Observation::Finished(_) => {
                     self.action = None;
@@ -257,8 +253,18 @@ impl Host {
                     let (t, label) = match o {
                         Observation::AwaitingCommit(t) => (t, "awaiting"),
                         Observation::Ready(t) => (t, "ready"),
-                        Observation::Settling(t) => (t, "settling"),
-                        Observation::Recovering(t) => (t, "recovering"),
+                        Observation::Settling(t) => {
+                            if self.removing {
+                                follow = Some("Resume");
+                            }
+                            (t, "settling")
+                        }
+                        Observation::Recovering(t) => {
+                            if self.removing {
+                                follow = Some("Recover");
+                            }
+                            (t, "recovering")
+                        }
                         Observation::Recovery(t, last) => {
                             settled = last;
                             (t, "recovery")
@@ -281,22 +287,22 @@ impl Host {
                 "status": if rt.view.is_none() { Some(b.text) } else { None }
             })
         });
-        let config = (mounting && native).then_some(&rt.program.picker_ui);
-        let rows = if native && rt.adopted() && !rt.closed {
+        if self.action.is_none() || rt.closed {
+            self.removing = false;
+        }
+        let config = (mounting && native).then(|| {
+            let ui = &rt.program.picker_ui;
+            json!({"label": ui.label, "multiple": ui.multiple, "media": ui.media,
+                   "remove": ui.remove.is_some()})
+        });
+        let rows = if native && rt.adopted() {
             rt.selected(c)?
         } else {
             vec![]
         };
-        let allowed = rt.adopted()
-            && rt
-                .program
-                .enabled(
-                    &rt.program.disabled,
-                    &rt.state,
-                    rt.saved.as_ref().map(|s| s.action.as_str()),
-                )
-                .is_ok();
+        let allowed = rt.adopted() && rt.picker_enabled().is_ok();
         serde_json::to_vec(&json!({
+            "follow": follow, "capacity": rt.capacity(),
             "config": config, "selected": rows, "enabled": allowed,
             "dropIndex": drop_index, "admitted": admitted, "heldBytes": rt.usage().bytes,
             "status": status, "frame": frame, "cursor": cursor, "deadline": rt.deadline(),
@@ -365,10 +371,10 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
     b.host = Some(Host {
         runtime,
         caller,
-        picker: None,
         held: vec![],
         dropping: None,
         action: None,
+        removing: false,
         pending: None,
         cursor: 0,
     });

@@ -22,7 +22,12 @@ noninterference claim.
   the complete batch or preserve the prior generation. End pending
   selection on cancellation, dismissal, timeout or teardown. Acknowledge
   disposal after removing the physical reference. Grant no read, upload,
-  save or server authority through selection alone.
+  save or server authority through selection alone. Bind static and dynamic
+  disabled guards to both rendering and dispatch. Allow one release per
+  keyed activation, bound to the chosen file. Complete mandatory transitions
+  before observer callbacks. Reconcile controls with the committed keyed
+  list and live registry, and compute replacement capacity including any
+  outstanding physical drops. Pre-adoption gestures cannot be replayed.
 
 - **T1.4 runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
   lowers reviewed actions and text expressions into a pinned Rust program.

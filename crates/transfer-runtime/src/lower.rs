@@ -100,6 +100,38 @@ fn block(xs: &[ir::Statement]) -> Result<Vec<Op>> {
         })
         .collect()
 }
+// The transfer renderer synthesizes its controls. Never silently discard
+// authored availability restrictions when replacing the original element.
+fn button_guard(
+    attributes: &std::collections::BTreeMap<String, String>,
+    dynamic: &std::collections::BTreeMap<String, ir::Expr>,
+) -> Result<Option<Expr>> {
+    if !attributes.iter().all(|(k, v)| match k.as_str() {
+        "type" => v == "button",
+        "disabled" => !dynamic.contains_key(k) && matches!(v.as_str(), "true" | "false"),
+        _ => false,
+    }) || dynamic.keys().any(|k| k != "disabled")
+    {
+        return Err(Error::Pairing);
+    }
+    if let Some(value) = attributes.get("disabled") {
+        Ok(Some(Expr::Bool(value == "true")))
+    } else {
+        dynamic.get("disabled").map(expr).transpose()
+    }
+}
+
+// The permission set deduplicates operation names. Count actual sites along
+// a path, adding sequential statements and taking the longest match arm.
+fn await_bound(ops: &[Op]) -> usize {
+    ops.iter()
+        .map(|op| match op {
+            Op::Await(..) => 1,
+            Op::Set(..) => 0,
+            Op::Match(_, arms) => arms.iter().map(|a| await_bound(&a.2)).max().unwrap_or(0),
+        })
+        .sum()
+}
 fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> {
     for n in nodes {
         match n {
@@ -126,6 +158,7 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                 let [
                     ir::Node::Element {
                         tag,
+                        attributes,
                         events,
                         dynamic,
                         binding: None,
@@ -150,7 +183,6 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                     || tag != "button"
                     || events.len() != 1
                     || event.activation.is_some()
-                    || !dynamic.is_empty()
                     || p.picker_ui.remove.is_some()
                 {
                     return Err(Error::Pairing);
@@ -159,11 +191,14 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                     action: event.action.clone(),
                     parameter: String::new(),
                     state,
+                    key: name.clone(),
+                    disabled: button_guard(attributes, dynamic)?,
                 });
             }
             ir::Node::Fragment { children, .. } => visit(children, p, save)?,
             ir::Node::Element {
                 tag,
+                attributes,
                 events,
                 children,
                 dynamic,
@@ -173,7 +208,7 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                 && events.len() == 1
                 && dynamic.keys().all(|k| k == "disabled") =>
             {
-                let guard = dynamic.get("disabled").map(expr).transpose()?;
+                let guard = button_guard(attributes, dynamic)?;
                 for (kind, event) in events {
                     if let Some(a) = &event.activation {
                         if a.operation == p.picker && p.handler.is_empty() {
@@ -211,12 +246,17 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
             }
             ir::Node::Element {
                 tag,
+                attributes,
                 events,
                 children,
                 dynamic,
                 binding: None,
                 ..
-            } if matches!(tag.as_str(), "p" | "div") && events.is_empty() && dynamic.is_empty() => {
+            } if matches!(tag.as_str(), "p" | "div")
+                && events.is_empty()
+                && dynamic.is_empty()
+                && attributes.iter().all(|(k, v)| k == "role" && v == "status") =>
+            {
                 visit(children, p, save)?
             }
             ir::Node::Text { value }
@@ -238,6 +278,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
         schema: r.schema_version,
         picker_ui: picker::Config {
             native: true,
+            file_field: picker.file_field.clone(),
             label: String::new(),
             multiple: picker.multiple,
             media: picker.media_types.clone(),
@@ -279,6 +320,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
         {
             return Err(Error::Pairing);
         }
+        let ops = block(&a.body)?;
         if let Some(remove) = &mut p.picker_ui.remove
             && remove.action == a.name
         {
@@ -290,6 +332,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
             };
             if param.ty != ast::Type::Text
                 || !picker.row_ids
+                || await_bound(&ops) != 1
                 || p.clicks.contains_key(&a.name)
                 || !matches!(b.actions.get(&a.name).map(Vec::as_slice),Some([op]) if op==release)
             {
@@ -297,7 +340,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
             }
             remove.parameter = param.name.clone();
         }
-        p.actions.insert(a.name.clone(), block(&a.body)?);
+        p.actions.insert(a.name.clone(), ops);
     }
     if p.parameter.is_empty() || p.text.is_empty() {
         return Err(Error::Pairing);

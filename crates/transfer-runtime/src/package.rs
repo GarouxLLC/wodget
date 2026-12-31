@@ -4,7 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub const ABI: u32 = 3;
+pub const ABI: u32 = 4;
 pub const LOADER: &str = include_str!("../assets/bootstrap.mjs");
 pub(crate) const PROJECTION: &str = include_str!("../assets/projection.js");
 pub fn csp(path: Path) -> &'static str {

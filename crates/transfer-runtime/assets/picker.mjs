@@ -15,20 +15,19 @@
     };
     const prefix = "wodget-selection-" + ++sequence;
     const choose = make("button", config.label);
-    const hint = make("p", (config.multiple ? "Choose up to " + config.max_files + " files" : "Choose one file") +
-      " (" + config.media.join(", ") + "). Each file must contain 1 to " + config.max_file +
-      " bytes. Up to " + config.max_bytes + " bytes including the previous selection.");
+    const hint = make("p");
     const cancel = make("button", "Cancel selection");
     const list = make("ul");
     const status = make("p");
     hint.id = prefix + "-hint";
     status.id = prefix + "-status";
+    status.tabIndex = -1;
     status.setAttribute("role", "status");
     status.setAttribute("aria-atomic", "true");
     choose.setAttribute("aria-describedby", hint.id + " " + status.id);
     list.setAttribute("aria-label", "Selected files");
     cancel.hidden = true;
-    let active = null, closed = false;
+    let active = null, closed = false, removingIndex = null;
     function announce(text, error = false) {
       if (error) {
         choose.setAttribute("aria-invalid", "true");
@@ -49,6 +48,11 @@
       cancel.hidden = true;
       choose.disabled = false;
     }
+    function focusAvailable(preferred) {
+      const target = preferred && !preferred.disabled ? preferred :
+        list.querySelector("button:enabled") ?? (choose.disabled ? status : choose);
+      target.focus();
+    }
     function rows(items) {
       const nodes = items.map((item, index) => {
         const li = document.createElement("li");
@@ -61,20 +65,16 @@
           const button = document.createElement("button");
           button.type = "button";
           button.textContent = "Remove";
+          button.disabled = !item.remove_enabled;
           button.setAttribute("aria-label", "Remove " + label + ", file " + (index + 1));
           button.addEventListener("click", event => {
-            if (!event.isTrusted || active || closed || !list.contains(button)) return;
-            const step = remove(item.selection_id);
-            if (!step.live) return;
-            if (step.status === "finished" && step.evidence?.tag === "Returned") {
-              rows(step.selected);
-              announce("File removed. " + step.selected.length + " selected.");
-            } else {
-              rows(step.selected);
-              announce("Removal did not finish. Check your selection.", true);
+            if (!event.isTrusted || active || closed || button.disabled || !list.contains(button)) return;
+            removingIndex = index;
+            try {
+              remove(item.selection_id);
+            } finally {
+              removingIndex = null;
             }
-            const next = list.children[Math.min(index, list.children.length - 1)];
-            (next?.querySelector("button") ?? choose).focus();
           });
           li.append(button);
         }
@@ -82,27 +82,53 @@
       });
       list.replaceChildren(...nodes);
     }
-    function update(result) {
-      if (!result.live || closed) return;
-      if (result.status === "open") {
+    function update(snapshot, notices) {
+      if (!snapshot.live || closed) return;
+      const {files, bytes, per_file} = snapshot.capacity;
+      const items = snapshot.selected;
+      const outcome = notices.find(n =>
+        ["open", "published", "cancelled", "failed", "rejected"].includes(n.status))?.status;
+      // Use the committed projection even for failed and cancelled handlers.
+      // Disposal affects capacity, so use the final poll after acknowledgement.
+      rows(items);
+      const canRemove = items.some(item => item.remove_enabled);
+      if (!files) {
+        hint.textContent = "No capacity for another selection. " +
+          (canRemove ? "Remove a file to choose again." : "Restart this session to choose again.");
+      } else {
+        hint.textContent = (config.multiple ? "Choose up to " + files + (files === 1 ? " file" : " files") : "Choose one file") +
+          " (" + config.media.join(", ") + "). Each file must contain 1 to " + per_file +
+          " bytes. Up to " + bytes + " bytes available for this selection." +
+          (canRemove ? " Remove files to free capacity." : "");
+      }
+      if (outcome === "open") {
         choose.disabled = true;
         cancel.hidden = false;
         announce("Waiting for file selection. Cancel to try again.");
         return;
       }
-      if (["published", "cancelled", "failed", "rejected"].includes(result.status)) {
-        reset();
-        if (result.status === "published") {
-          rows(result.selected);
-          announce(result.selected.length + (result.selected.length === 1 ? " file selected." : " files selected."));
-        } else if (result.status === "cancelled") {
-          announce("Selection cancelled. Previous selection kept.");
+      if (outcome) reset();
+      choose.disabled = !!active || !snapshot.enabled;
+      if (removingIndex !== null) {
+        if (notices.some(n => n.status === "finished" && n.evidence?.tag === "Returned")) {
+          announce("File removed. " + items.length + " selected.");
         } else {
-          announce("Selection failed. Check the file requirements and try again.", true);
+          announce("Removal did not finish. Check your selection.", true);
         }
-        choose.focus();
+        const next = list.children[Math.min(removingIndex, list.children.length - 1)];
+        focusAvailable(next?.querySelector("button") ?? choose);
+        return;
       }
-      choose.disabled = !!active || !result.enabled;
+      if (!outcome) return;
+      if (outcome === "published") {
+        announce(items.length + (items.length === 1 ? " file selected." : " files selected.") +
+          (files ? "" : " " + hint.textContent));
+      } else if (outcome === "cancelled") {
+        announce("Selection cancelled. " + items.length + " selected.");
+      } else {
+        announce("Selection failed. Check the file requirements and try again.", true);
+      }
+      focusAvailable(choose);
     }
     function activate(event) {
       if (active || closed || !event.isTrusted || choose.parentNode !== group ||

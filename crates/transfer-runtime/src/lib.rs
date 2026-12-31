@@ -9,7 +9,7 @@ mod lower;
 mod package;
 mod picker;
 use author::{State, Suspension, Value};
-pub use picker::{Selected, display_name};
+pub use picker::{Capacity, Selected, display_name};
 mod view;
 
 pub use package::*;
@@ -93,6 +93,7 @@ pub struct Session {
     program: author::Program,
     state: State,
     executing: bool,
+    picker: Option<Ticket>,
     saved: Option<Suspension>,
     response: Option<Value>,
     core: Broker,
@@ -132,6 +133,7 @@ impl Session {
                 state: program.init()?,
                 program,
                 executing: false,
+                picker: None,
                 saved: None,
                 response: None,
                 core,
@@ -268,11 +270,7 @@ impl Session {
             return Err(Error::Busy);
         }
         match e {
-            Event::Pick { .. } => self.program.enabled(
-                &self.program.disabled,
-                &self.state,
-                self.saved.as_ref().map(|v| v.action.as_str()),
-            )?,
+            Event::Pick { .. } => self.picker_enabled()?,
             Event::Begin(name) => {
                 if self.executing {
                     return Err(Error::Busy);
@@ -393,11 +391,15 @@ impl Session {
                     })
                 } else {
                     let (name, env, expected) = action.ok_or(Error::Stale)?;
-                    let next = self.program.start(&mut state, name, env, None);
-                    if let Some(file) = expected
-                        && !matches!(&next,Ok(Some(op)) if op.file==file && Some(&op.operation)==self.program.release.as_ref())
-                    {
-                        return self.fault(now, t, settled);
+                    let mut next = self.program.start(&mut state, name, env, None);
+                    if let Some(file) = expected {
+                        let Ok(Some(op)) = &mut next else {
+                            return self.fault(now, t, settled);
+                        };
+                        if op.file != file || Some(&op.operation) != self.program.release.as_ref() {
+                            return self.fault(now, t, settled);
+                        }
+                        op.removal = Some(file);
                     }
                     next
                 };
@@ -469,6 +471,13 @@ impl Session {
         })
     }
     fn observe(&mut self, d: &Delta) {
+        if let Some(Command::Open(ticket)) = d.command {
+            self.picker = Some(ticket);
+        } else if matches!(d.command, Some(Command::ClosePicker(_)))
+            || matches!(d.observation, Some(Observation::Selection(..)))
+        {
+            self.picker = None;
+        }
         match d.observation {
             Some(Observation::Running(_)) => self.executing = true,
             Some(Observation::Finished(_) | Observation::Retired(..)) => self.executing = false,
@@ -595,6 +604,7 @@ impl Session {
     }
     pub fn close(&mut self) {
         self.closed = true;
+        self.picker = None;
         self.executing = false;
         self.live = false;
         self.roots.clear();

@@ -19,6 +19,8 @@
         "src/backends/web/activation.rs",
         "src/language/transfer/ports.rs",
         "crates/transfer-runtime/src/picker.rs",
+        "crates/transfer-runtime/src/author.rs",
+        "crates/transfer-runtime/src/package.rs",
         "crates/transfer-runtime/src/abi.rs",
         "crates/transfer-runtime/src/lower.rs",
         "crates/transfer-runtime/src/lib.rs",
@@ -31,6 +33,9 @@
         "crates/transfer-runtime/tests/picker.rs",
         "crates/transfer-runtime/tests/browser.rs",
         "crates/transfer-runtime/tests/common/selection.mjs",
+        "crates/transfer-runtime/tests/common/browser.html",
+        "crates/transfer-runtime/tests/common/stream.html",
+        "crates/transfer-runtime/tests/common/stream.js",
         "tests/support/browser_driver.rs"
       ]
     },

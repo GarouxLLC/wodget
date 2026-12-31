@@ -21,7 +21,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   pins = JSON.parse(decode.decode(init));
   await Promise.all([pinned(module,pins.module),pinned(image,pins.image)]);
   const {instance:{exports:w}} = await WebAssembly.instantiate(module,{});
-  if (w.transfer_version() !== 3) deny();
+  if (w.transfer_version() !== 4) deny();
   function write(bytes, rest) {
     const n = bytes.length + (rest?.length || 0);
     const p = w.transfer_buffer(n);
@@ -116,7 +116,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   function drain() {
     for (;;) {
       const next = send({op:"Poll"});
-      if (!next.frame && next.status === "quiet" && !next.evidence) return;
+      if (!next.frame && next.status === "quiet" && !next.evidence) return next;
       if (config && next.status === "disposed") {
         if (next.dropIndex !== null) {
           if (next.dropIndex >= files.length) deny();
@@ -127,29 +127,45 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
       notices.push(apply(next));
     }
   }
+  function reportObserverFailure() {
+    globalThis.reportError?.(Error("TRANSFER_OBSERVER"));
+  }
   function finishTurn() {
+    let failure, failed = false;
     try {
-      drain();
+      // Reconcile once from the final state, after all physical drops.
+      const snapshot = drain();
+      if (!closed) ui?.update(snapshot, notices);
     } finally {
-      let failure;
-      for (const notice of notices.splice(0)) {
-        try {
-          ui?.update(notice);
-          // Keep names and other row metadata out of automatic diagnostics.
-          if (config) {
-            const {selected, config: settings, ...summary} = notice;
-            if (steps.has(notice)) steps.set(summary, steps.get(notice));
-            render.observe?.(summary);
-          } else render.observe?.(notice);
+      try {
+        if (closed) {
+          ui?.destroy();
+          files.length = 0;
         }
-        catch (error) { failure ??= error; }
+        for (const notice of notices.splice(0)) {
+          try {
+            if (config) {
+              const {selected, config: settings, capacity, follow, ...summary} = notice;
+              if (steps.has(notice)) steps.set(summary, steps.get(notice));
+              // A rejected observer promise must never expose the original
+              // exception through unhandledrejection or delay the gesture.
+              const result = render.observe?.(summary);
+              if (result != null) Promise.resolve(result).catch(reportObserverFailure);
+            } else render.observe?.(notice);
+          } catch (error) {
+            if (!failed) failure = error;
+            failed = true;
+          }
+        }
+      } finally {
+        busy = false;
       }
-      if (closed) {
-        ui?.destroy();
-        files.length = 0;
+      if (failed) {
+        if (!config) throw failure;
+        // No callback failure may strand a release, suppress a picker
+        // launch, or put user-controlled details in automatic diagnostics.
+        queueMicrotask(reportObserverFailure);
       }
-      busy = false;
-      if (failure) throw failure;
     }
   }
   function pump() {
@@ -162,8 +178,14 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     busy = true;
     try {
       drain();
-      const result = apply(send(message, step));
+      let result = apply(send(message, step));
       if (result.evidence || config) notices.push(result);
+      // Rust requests each remaining frame for a keyed action. No external
+      // observer runs between the release commit and its continuation.
+      while (result.follow) {
+        result = apply(send({op:result.follow}, result));
+        notices.push(result);
+      }
       return result;
     } finally {
       finishTurn();
@@ -219,10 +241,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   }
   function remove(id) {
     if (picking || !live) deny();
-    let step = turn({op:"Remove", id});
-    if (step.status === "settling") step = turn({op:"Resume"}, step);
-    if (step.status === "recovering") turn({op:"Recover"}, step);
-    return step;
+    return turn({op:"Remove", id});
   }
   return Object.freeze({
     mount() {
@@ -231,7 +250,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
         try {
           if (config) {
             ui = nativePicker(root, config, open, remove, close);
-            ui.update(result);
+            ui.update(result, []);
           }
           adoptedAt = performance.now();
         } catch (error) {

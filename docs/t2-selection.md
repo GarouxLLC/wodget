@@ -36,7 +36,7 @@ entry or provider transport is enabled by this opt-in route.
    effect checks. The ordinary file input and generic host adapter remain
    unavailable to authors.
 2. The paired program binds the native or simulation mode, label, guard,
-   limits and optional keyed action. ABI 3 requires a matching helper and
+   limits and optional keyed action. ABI 4 requires a matching helper and
    shell. The native path offers no synthetic delivery callback. Create
    controls only after live adoption. Require an original trusted click
    on the bound button, active transient activation, a connected owner,
@@ -70,13 +70,43 @@ entry or provider transport is enabled by this opt-in route.
    revokes all aliases. The continuation updates the list. Deleting one
    duplicate name cannot redirect the next release to a different row.
 
+## Reopened T2 acceptance criteria
+
+- **T2.1** Count the maximum sequential awaits on each possible removal
+  path, including continuations and nested matches. A set of permission
+  names alone loses repeated invocations. Check the actual file and
+  operation before staging, carry the binding through resume and forbid
+  further suspension. Evaluate disabled conditions against committed
+  state and the current row key. Unsupported control attributes fail
+  packaging. The outstanding picker ticket disables keyed removal during
+  replacement. Dismissal and expiry recompute the guards from actor state.
+- **T2.2** Rust directs settlement and recovery. Finish the frames, drain
+  disposal and reconcile the UI, including status and focus, before
+  notifying native observers. Report a thrown value or rejected observer
+  promise as `TRANSFER_OBSERVER` without embedding the original error.
+  Never await an observer during activation. Intersect
+  the ordered list from the checked view with the accepted inventory.
+  Exclude stale, duplicate and mismatched keys. A cancellation handler
+  may clear the visible list. That assignment does not grant a release
+  operation or free the existing generation's charge.
+- **T2.3** Subtract all held files and bytes, including retiring files,
+  before presenting count, per-file and aggregate limits. A nonempty
+  file needs at least one byte. At zero capacity, disable selection and
+  direct focus to an enabled removal or the status region. If the app
+  offers no usable removal, the host must start a new session to reclaim
+  the retained selection. Each backend gets a fresh page. The streaming
+  fixture withholds the end of the response until the browser reports
+  trusted keyboard and pointer input.
+  Repeat those inputs after installation before adoption and fallback.
+  Require a new gesture to open the live picker.
+
 ## Evidence and remaining limits
 
 Run the focused tests after the helper build above.
 
 ```text
 cargo test --locked --manifest-path crates/transfer-runtime/Cargo.toml --test picker --test handshake --test legacy
-cargo test --locked --manifest-path crates/transfer-runtime/Cargo.toml --test browser -- --ignored --nocapture
+cargo test --locked --manifest-path crates/transfer-runtime/Cargo.toml --test browser -- --ignored --nocapture --test-threads=1
 ```
 
 The Chromium suite intercepts the browser file chooser using CDP. The Rust
@@ -98,19 +128,19 @@ image, page, harness and optional SES runtime.
 
 | Asset | Bytes |
 | --- | ---: |
-| WASM helper | 1,624,377 |
-| Combined browser shell including picker | 16,347 |
+| WASM helper | 1,635,750 |
+| Combined browser shell including picker | 18,345 |
 | Bootstrap | 1,722 |
 | Picker stylesheet | 492 |
 
-Across 61 trusted keyboard activations on all five paths, synchronous click
-handling took **1.4 ms median**, **3.7 ms p95** and **7.2 ms maximum**
+Across 75 trusted keyboard activations on all five paths, synchronous click
+handling took **1.0 ms median**, **2.8 ms p95** and **4.4 ms maximum**
 (nearest rank). The fixture times from the capture listener to the listener
 after the picker handler, including synchronous opening, DOM work and test
 assertions. It excludes startup, user wait and subsequent delivery. These
 figures describe one local run and do not isolate WASM crossing cost.
 
-The largest browser-reported retained charge was 65,540 bytes. The native
+The largest browser-reported retained charge was 131,072 bytes. The native
 Rust case reaches exactly 131,072 bytes with the previous and provisional
 selections both held, then tests rollback and replacement. These charges
 represent file lengths and do not measure browser memory allocation.

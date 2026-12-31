@@ -226,3 +226,207 @@ fn simulation_and_native_images_are_not_interchangeable() {
     assert!(native.ssr(&simulated).is_err());
     assert!(sim.ssr(&image).is_err());
 }
+
+fn variant(source: &str) -> (Session, Caller) {
+    let ast = parser::parse(source).unwrap();
+    let fixture =
+        serde_json::to_string(&transfer::requirements(&ast, POLICY, PLAN).unwrap()).unwrap();
+    setup_with(Path::WebStatic, source, &fixture)
+}
+fn gesture(serial: u64) -> Gesture {
+    Gesture {
+        serial,
+        trusted: true,
+        active: true,
+        adopted: true,
+    }
+}
+
+#[test]
+fn repeated_release_site_cannot_hide_behind_the_same_permission() {
+    let source = SOURCE.replace(
+        "set rows=filter",
+        r#"match(find(rows, r=>r.selection_id!=id)) {
+        None=>{ set message="No other file"; }
+        Some(other)=>{
+            await settled second=release_note(other.file);
+            match(second) {
+                Returned(ok)=>{set message="Removed";}
+                Failed(e)=>{set message="Failed";}
+                Cancelled=>{set message="Cancelled";}
+                Unknown(receipt2)=>{set message="Check";}
+            }
+        }
+    }
+    set rows=filter"#,
+    );
+    let ast = parser::parse(&source).unwrap();
+    let approval = include_str!("../../../docs/t2-selection.fixture.json");
+    // The operation set alone is identical. The executable subset must
+    // reject the second invocation, even under this matching report.
+    transfer::reviewed_program(&ast, POLICY, PLAN, approval).unwrap();
+    let d = Deployment {
+        path: Path::WebStatic,
+        module: [1; 32],
+        actor: 0,
+        slots: vec!["main".into()],
+    };
+    let error = d
+        .reviewed_image(&ast, POLICY, PLAN, approval)
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "TRANSFER_PAIRING");
+}
+
+#[test]
+fn static_dynamic_and_keyed_guards_apply_to_actual_invocations() {
+    for flag in [r#""true""#, "{true}"] {
+        let (mut s, c) = variant(&SOURCE.replace(
+            " activate:click",
+            &format!(" disabled={flag} activate:click"),
+        ));
+        assert!(matches!(s.choose(c, now(), gesture(1)), Err(Error::Busy)));
+        let (mut s, c) = variant(&SOURCE.replace(
+            " on:click={remove",
+            &format!(" disabled={flag} on:click={{remove"),
+        ));
+        let b = offer(&mut s, c, 1, &[4]);
+        let _ = finish(&mut s, c, b);
+        let row = s.selected(c).unwrap().pop().unwrap();
+        assert!(!row.remove_enabled);
+        assert!(matches!(
+            s.remove(c, now(), &row.selection_id.unwrap()),
+            Err(Error::Busy)
+        ));
+        assert_eq!(s.usage().held, 1);
+    }
+    let (mut s, c) = variant(
+        &SOURCE
+            .replace(" activate:click", r#" disabled="false" activate:click"#)
+            .replace(
+                " on:click={remove",
+                r#" disabled={id=="row-4-1"} on:click={remove"#,
+            ),
+    );
+    let b = offer(&mut s, c, 1, &[4, 4]);
+    let _ = finish(&mut s, c, b);
+    let rows = s.selected(c).unwrap();
+    assert!(!rows[0].remove_enabled && rows[1].remove_enabled);
+    assert!(
+        s.remove(c, now(), rows[0].selection_id.as_ref().unwrap())
+            .is_err()
+    );
+    assert!(
+        s.remove(c, now(), rows[1].selection_id.as_ref().unwrap())
+            .unwrap()
+            .batch
+            .is_some()
+    );
+}
+
+#[test]
+fn row_projection_follows_committed_state_even_without_replacement() {
+    for (arm, sizes) in [("Cancelled", &[][..]), ("Failed(problem)", &[0][..])] {
+        let source = SOURCE.replace(
+            &format!("{arm}=>{{ set message="),
+            &format!("{arm}=>{{ set rows=[]; set message="),
+        );
+        let (mut s, c) = variant(&source);
+        let b = offer(&mut s, c, 1, &[12, 13]);
+        let _ = finish(&mut s, c, b);
+        let rows = s.selected(c).unwrap();
+        let b = offer(&mut s, c, 2, sizes);
+        let _ = s.finish(c, now(), b.key, Frame::Rejected, 0).unwrap();
+        assert_eq!(rows, s.selected(c).unwrap());
+        let b = offer(&mut s, c, 3, sizes);
+        let _ = finish(&mut s, c, b);
+        assert!(s.selected(c).unwrap().is_empty());
+        assert!(
+            s.remove(c, now(), rows[0].selection_id.as_ref().unwrap())
+                .is_err()
+        );
+        // Changing a list never grants release. The old generation stays
+        // charged until committed replacement or teardown.
+        assert_eq!(s.usage().held, 2);
+        let b = offer(&mut s, c, 4, &[1]);
+        let _ = finish(&mut s, c, b);
+        assert_eq!(drain(&mut s), 2);
+        assert_eq!(s.selected(c).unwrap().len(), 1);
+    }
+    let source = SOURCE
+        .replace("state rows:", "state empty:list<Row>=[]; state rows:")
+        .replace("map(rows,", "map(empty,");
+    let (mut s, c) = variant(&source);
+    let b = offer(&mut s, c, 1, &[12, 13]);
+    let _ = finish(&mut s, c, b);
+    assert!(s.selected(c).unwrap().is_empty());
+}
+
+#[test]
+fn pending_replacement_disables_removal_until_dismissal_or_expiry() {
+    for expiry in [false, true] {
+        let (mut s, c) = setup(Path::WebStatic);
+        let b = offer(&mut s, c, 1, &[12, 13]);
+        let _ = finish(&mut s, c, b);
+        let rows = s.selected(c).unwrap();
+        let Some(Command::Open(ticket)) = s.choose(c, now(), gesture(2)).unwrap().delta.command
+        else {
+            panic!()
+        };
+        assert!(s.selected(c).unwrap().iter().all(|row| !row.remove_enabled));
+        assert!(matches!(
+            s.remove(c, now(), rows[0].selection_id.as_ref().unwrap()),
+            Err(Error::Busy)
+        ));
+        let mut time = now();
+        let turn = if expiry {
+            time.monotonic = s.deadline().unwrap();
+            s.poll(time).unwrap().unwrap()
+        } else {
+            s.turn(c, time, Event::Dismiss(ticket)).unwrap()
+        };
+        let b = turn.batch.unwrap();
+        let _ = s.finish(c, time, b.key, Frame::Accepted, b.count).unwrap();
+        assert_eq!(s.selected(c).unwrap(), rows);
+    }
+}
+
+#[test]
+fn remaining_capacity_counts_retiring_files_and_peak_bytes() {
+    for sizes in [&[65536, 65536][..], &[1, 1, 1, 1][..]] {
+        let (mut s, c) = setup(Path::Shared);
+        let b = offer(&mut s, c, 1, sizes);
+        let _ = finish(&mut s, c, b);
+        assert_eq!(s.capacity().files, 0);
+        assert!(matches!(s.choose(c, now(), gesture(2)), Err(Error::Busy)));
+        let id = s.selected(c).unwrap()[0].selection_id.clone().unwrap();
+        let b = s.remove(c, now(), &id).unwrap().batch.unwrap();
+        let Some(Observation::Settling(ticket)) = finish(&mut s, c, b).observation else {
+            panic!()
+        };
+        let b = s
+            .turn(c, now(), Event::Resume(ticket))
+            .unwrap()
+            .batch
+            .unwrap();
+        let _ = finish(&mut s, c, b);
+        assert_eq!(s.capacity().files, 0);
+        assert_eq!(drain(&mut s), 1);
+        assert_eq!(s.capacity().files, 5 - sizes.len() as u32);
+        assert_eq!(
+            s.capacity().bytes,
+            131072 - sizes[1..].iter().sum::<u64>() as u32
+        );
+    }
+    let (mut s, c) = setup(Path::WebStatic);
+    let b = offer(&mut s, c, 1, &[65536, 65535]);
+    let _ = finish(&mut s, c, b);
+    assert_eq!(
+        s.capacity(),
+        Capacity {
+            files: 1,
+            bytes: 1,
+            per_file: 1
+        }
+    );
+}

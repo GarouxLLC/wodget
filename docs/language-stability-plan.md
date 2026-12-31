@@ -261,11 +261,22 @@ See the [implementation spec](file-binary-transfer-spec.md) and
     static Web, shared and immediate VM and staged 6C. Check paired SSR,
     adoption, fallback and replay denial. Compare disabled-feature artifacts
     with an independently built pre-handshake baseline.
-- [x] **T2 · Accessible selection.** The [opt-in picker](t2-selection.md)
-  supports single and multiple files, approved metadata, optional stable
-  row IDs, cancellation, replacement and explicit release. The local
-  Chromium suite exercises keyboard access, SSR adoption and fallback on
-  all five execution paths. Human and cross-browser acceptance remain open.
+- [x] **T2 · Accessible selection.** Reopened after review of `8374ae7`
+  and closed after independent review and regression testing of the
+  [opt-in picker](t2-selection.md) on all five paths in Chromium.
+  Human and cross-browser acceptance remain open.
+  - [x] **T2.1 · Compiler and execution integrity (1, 2).** Limit a keyed
+    removal to one release of the clicked file through settlement. Preserve
+    static and dynamic disabled conditions in rendering and execution.
+    Reject unsupported control semantics during packaging.
+  - [x] **T2.2 · Settlement and reconciliation (3, 4).** Complete release,
+    recovery, disposal and UI reconciliation before external observation.
+    Derive keyed controls from committed rows and live identities. Exercise
+    throwing observers, cancellation, stale aliases and rollback.
+  - [x] **T2.3 · Accessibility and browser conformance (5, 6).** Present
+    remaining count and byte capacity, including recovery at full capacity.
+    Exercise trusted pointer and keyboard input during streaming and delayed
+    adoption, then require a fresh gesture after adoption or fallback.
 - [ ] **T3 · Binary transport.** Mediate an explicit upload from one file
   to an approved destination. Support bounded provider protocols, including
   direct HTTP and delegated PUT. Keep descriptors private throughout.
