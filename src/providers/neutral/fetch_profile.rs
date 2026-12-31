@@ -770,6 +770,8 @@ mod tests {
                 "src/backends/web/mod.rs",
                 "src/backends/web/embed.rs",
                 "src/backends/web/javascript.rs",
+                "src/backends/web/formatting.rs",
+                "src/backends/web/formatting.js",
                 "src/backends/web/bootstrap.rs",
                 "src/backends/web/dom.rs",
                 "src/backends/web/patch.rs",

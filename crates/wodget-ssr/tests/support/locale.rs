@@ -40,7 +40,7 @@ fn locale_edits_and_transaction_rollback() {
             } else {
                 routes(source, POLICY, mode, ssr, settings)
             });
-            let args = json!({"hydrated":ssr, "wasm":mode.is_some(), "failure":failure});
+            let args = json!({"hydrated":ssr, "failure":failure});
             eprintln!("edit scenario {args}");
             browser.navigate(&format!("{}/", server.base_url));
             assert_eq!(

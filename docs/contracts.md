@@ -2216,6 +2216,15 @@ and WASM manifest carry the same selection. SSR applies it before bootstrap.
 Hosts own the enclosing language and direction of embedded output. Omitting
 the option preserves the English root and effective LTR direction.
 
+For Web/SES and static Web, a UIX-13 formatter failure during candidate
+view evaluation restores the current action's local actor and component
+writes since the previous render. Each cell keeps its first value, and a
+newer independent write takes precedence. Revisions advance on restoration.
+The rejected candidate drops queued outputs and the scheduler refreshes
+the restored view. This does not undo store writes, external effects or
+earlier committed renders. Other view faults retain the existing UIX
+recovery behavior.
+
 C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
 tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence
 only, carrying no whole-browser, whole-compiler, or formal accessibility proof

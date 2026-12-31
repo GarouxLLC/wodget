@@ -1422,6 +1422,7 @@
                                           "src/values/formatting/javascript.rs",
                                           "src/language/formatting.rs",
                                           "src/backends/web/formatting.rs",
+                                          "src/backends/web/formatting.js",
                                           "examples/uix-formatting.wodget",
                                           "examples/uix-formatting-policy.json",
                                           "tests/uix_formatting.rs",

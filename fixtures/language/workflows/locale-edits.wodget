@@ -1,6 +1,21 @@
 app "Locale edits" {
   layout workspace;
   type Amount = decimal { precision:18; scale:4; };
+  component Price {
+    state amount:Amount="2.3456";
+    state digits:number=2;
+    state clicks:number=0;
+    action reject() { set digits=3; set clicks=clicks+1; set digits=21; }
+    action advance() { set clicks=clicks+1; }
+    view {
+      <div>
+        <p class="scoped-money">{format_currency(amount,CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::digits(digits),rounding:Rounding::literal("half_up")})}</p>
+        <p class="clicks">{clicks}</p>
+        <button type="button" class="reject" on:click={reject()}>Reject</button>
+        <button type="button" class="advance" on:click={advance()}>Advance</button>
+      </div>
+    }
+  }
   actor main {
     state currency:CurrencyCode="USD";
     state region:Zone="utc";
@@ -59,6 +74,7 @@ app "Locale edits" {
         <button class="invalid" type="button" on:click={invalid()}>Invalid</button>
         <button class="oversized" type="button" on:click={oversized()}>Oversized</button>
         <button class="exact" type="button" on:click={exact()}>Exact</button>
+        <Price></Price>
       </div>
     }
   }

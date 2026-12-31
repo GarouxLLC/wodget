@@ -75,11 +75,11 @@ and tab order, layout of an isolated amount, dynamic precision, invalid and
 valid edits, and adoption without fallback. The [edit workflow](../fixtures/language/workflows/locale-edits.wodget)
 covers draft submission, binding and handler order, nominal text transforms,
 typed joins, dynamic precision and a 16-byte currency output limit.
-For failed currency renders, the WASM check runs a subsequent action to
-confirm rollback. The Web check only asserts that the displayed values stay
-unchanged. A follow-up action after an oversized Web render did not update
-the page in a local run. These Chromium observations are limited to the
-fixtures. Speech, other browsers and human review remain separate work.
+After a failed currency render, all targets must run an unrelated action,
+accept a valid precision change and recover again after another rejection.
+The component case checks two writes to the same field in one failed action.
+These Chromium observations are limited to the fixtures. Speech, other
+browsers and human review remain separate work.
 
 ## Baseline at PR #42
 

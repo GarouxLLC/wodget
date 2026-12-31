@@ -1,4 +1,4 @@
-(async ({hydrated, wasm, failure}) => {
+(async ({hydrated, failure}) => {
   const find = name => document.querySelector("." + name);
   const read = name => find(name)?.textContent.trim();
   const until = async condition => {
@@ -27,14 +27,19 @@
     expect(label, expected);
   }
   if (failure) {
+    find("change").click();
+    await check("accepted", {code:"KWD", count:"1"});
     find(failure).click();
-    const unchanged = {precision:"2", money:"KWD 1.23", count:"0"};
-    if (wasm) await check(failure, unchanged);
-    else {
-      // A failed Web render can stop further updates. Inspect its committed DOM.
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-      expect(failure, unchanged);
-    }
+    await check(failure, {code:"KWD", precision:"2", money:"KWD 1.23", count:"1"});
+    find("exact").click();
+    await check("recovered", {precision:"10", money:"KWD 1.2345000000", count:"2"});
+    find(failure).click();
+    await check("repeated rejection", {precision:"10", money:"KWD 1.2345000000", count:"2"});
+    find("reject").click();
+    find("advance").click();
+    await check("scoped recovery", {"scoped-money":"KWD 2.35", clicks:"1", count:"2"});
+    if (document.querySelector("[data-runtime-error],[data-ifc-runtime-error]"))
+      throw Error("recovery notice remained after a successful update");
     return true;
   }
   function edit(name, value) {

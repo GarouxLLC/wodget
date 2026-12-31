@@ -8,7 +8,8 @@ fn uix_formatting_compiled_source_updates_and_rejects_invalid_options_in_both_ex
     for static_mode in [false, true] {
         let program = source::SOURCE.replace(
             "set max_fraction=2;",
-            "set max_fraction=2;set amount=Amount::literal(\"24.00\");",
+            // Only update the amount. The rejected precision must already be gone.
+            "set amount=Amount::literal(\"24.00\");",
         );
         let artifacts = source::compile(&program, static_mode).unwrap();
         let expected = serde_json::to_string(&source::EXPECTED).unwrap();
@@ -29,6 +30,7 @@ fn uix_formatting_compiled_source_updates_and_rejects_invalid_options_in_both_ex
           document.querySelector('.invalid').click();
           await new Promise(r=>setTimeout(r,100));
           expect(text('decimal')==='12.00','invalid candidate retains previous view');
+          expect(!document.querySelector('[data-runtime-error],[data-ifc-runtime-error]'),'formatter recovery clears the notice without a repair action');
           document.querySelector('.recover').click();
           await wait(()=>text('decimal')==='24.00');
           expect(text('currency')==='$24.00','valid formatting recovers and commits');

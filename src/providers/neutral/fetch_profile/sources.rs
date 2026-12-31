@@ -4778,6 +4778,22 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/formatting.js",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/formatting.js"
+        )),
+    ),
+    (
+        "src/backends/web/formatting.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/formatting.rs"
+        )),
+    ),
+    (
         "src/backends/web/host.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
