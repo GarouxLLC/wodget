@@ -786,6 +786,8 @@ mod tests {
                 "src/limits.rs",
                 "src/language/check.rs",
                 "src/language/authority.rs",
+                "src/language/stdlib.rs",
+                "src/source_files.rs",
                 "src/server.rs",
                 "src/main.rs",
                 "src/flow_contract/verified_bridge.rs",

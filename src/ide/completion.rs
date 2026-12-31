@@ -45,6 +45,56 @@ pub struct CompletionItem {
     pub insert_text: Option<String>,
 }
 
+/// Syntax hints only. The compiler still requires the manifest and actor grants.
+pub(super) fn standard_queries(before: &str) -> Vec<CompletionItem> {
+    use crate::{
+        lexer::{Kind, lex},
+        providers::neutral::{contract::Type, doc_markdown},
+    };
+    if !before.ends_with("markdown.") {
+        return Vec::new();
+    }
+    let Ok(tokens) = lex(before) else {
+        return Vec::new();
+    };
+    let spelling = |i: usize| &before[tokens[i].start..tokens[i].end];
+    let n = tokens.len();
+    if n < 9
+        || [
+            spelling(0),
+            spelling(1),
+            spelling(2),
+            spelling(3),
+            spelling(4),
+            spelling(5),
+        ] != ["use", "std", "/", "markdown", ";", "app"]
+        || spelling(n - 3) != "markdown"
+        || tokens[n - 2].kind != Kind::Symbol('.')
+        || tokens[n - 2].end != before.len()
+    {
+        return Vec::new();
+    }
+    doc_markdown::contract()
+        .operations
+        .into_iter()
+        .filter_map(|(label, op)| {
+            let (Type::Named { name: input }, Type::Named { name: output }) = (op.input, op.output)
+            else {
+                return None;
+            };
+            let detail = Some(format!(
+                "std/markdown · local query {label}({input}) -> {output} · requires actor grant markdown_{label}"
+            ));
+            Some(CompletionItem {
+                label,
+                kind: CompletionKind::Capability,
+                detail,
+                insert_text: None,
+            })
+        })
+        .collect()
+}
+
 /// Computes deterministic context-aware completions at 1-based `(file, line, column)`.
 pub fn completions(
     snapshot: &WorkspaceSnapshot,
@@ -71,6 +121,10 @@ pub fn completions(
 
     let mut items = Vec::new();
     let prefix = trailing_ident_prefix(before);
+    let standard = standard_queries(&before[..before.len() - prefix.len()]);
+    if !standard.is_empty() {
+        return filter_and_sort(standard, prefix);
+    }
 
     // 2. CSS custom properties (`--...` or `var(--`).
     if prefix.starts_with("--") || before.ends_with("var(--") || before.ends_with("var(") {

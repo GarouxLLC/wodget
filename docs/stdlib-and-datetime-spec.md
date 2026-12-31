@@ -71,6 +71,11 @@ Complements Wodget's existing typed scalars and UIX-13 formatters (`format_date`
 
 ### 4.1 Zero-Boilerplate Language Integration
 
+**Implementation status.** [P2](functional-package-decisions.md#p2-offline-standard-packages)
+supports the pinned Markdown package in WASM embeds with explicit manifest
+selection and actor grants. The multi-package and time examples below are
+proposals.
+
 Today, calling a `ConfinedWasm` capability (like `doc_markdown_v1.wasm` or `sankey.wasm`) requires manually wiring a neutral provider package, approval policy, and SHA-256 digest in JSON. For **official open-source Wodget standard library packages**, the language adds ergonomic sugar:
 
 ```wodget

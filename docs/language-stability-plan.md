@@ -122,7 +122,7 @@ and P2 after L1. Package work can proceed alongside pure builtin work.
   checked subtraction and integral scaling in a line total, day and month
   arithmetic in a date picker, checked instant offsets and differences, and
   bounded prefix, suffix, trim and literal replacement in a validated form.
-- [ ] **P2 · Package resolution.** Specify `use std/...` names, collisions,
+- [x] **P2 · Package resolution.** [Offline resolution and evidence](functional-package-decisions.md#p2-offline-standard-packages). Specify `use std/...` names, collisions,
   versions, digests, offline resolution and diagnostics. Keep dependency
   selection explicit in the manifest. Importing a library must not grant
   network, storage, time or credential authority. Reject unresolved or
@@ -145,12 +145,12 @@ Use the [collections proposal](recursive-types-and-collections-spec.md) and
 L2 examples to choose syntax. Start with common transformations that keep
 functions pure and authority explicit.
 
-- [ ] **F1 · Reconcile existing operations.** Test `take`, `drop`, `distinct_by`,
+- [x] **F1 · Reconcile existing operations.** [Decisions](functional-package-decisions.md#f1-existing-operations). Test `take`, `drop`, `distinct_by`,
   `zip_with`, `fold`, `map_indexed` and `flatten` before adding equivalents.
   Preserve equal-length `zip_with`. Decide whether shortest-list `zip` is
   useful as a separate operation. Compare `unique_by` with `distinct_by`.
   Pin negative counts, unequal lists, duplicate keys and empty input.
-- [ ] **F2 · Syntax prototypes, after L2.** Start with [shallow record updates
+- [x] **F2 · Syntax prototypes, after L2.** [Trial results](functional-package-decisions.md#f2-syntax-trials). Start with [shallow record updates
   and expression-local bindings](language-inventory.md#example-syntax-to-evaluate-in-f2).
   Preserve calls like `let(x)` and distinguish record copies from `patch<T>`.
   Trial named function shorthand, pipelines and match destructuring separately.

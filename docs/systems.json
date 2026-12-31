@@ -7,6 +7,24 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "STD-OFFLINE-RESOLUTION",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/functional-package-decisions.md",
+        "src/language/stdlib.rs",
+        "src/source_files.rs",
+        "src/main.rs",
+        "src/providers/neutral/doc_markdown.rs",
+        "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
+        "crates/doc-capabilities/markdown/src/engine.rs",
+        "crates/layout-capabilities/layout-cap-abi/src/abi.rs",
+        "tests/stdlib.rs",
+        "crates/wodget-ssr/tests/support/language_browser.rs",
+        "crates/wodget-ssr/tests/support/stdlib.html"
+      ]
+    },
+    {
       "id": "IDE-LSP-MCP-TOOLING",
       "level": "C1",
       "paths": [

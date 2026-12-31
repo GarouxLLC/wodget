@@ -9,6 +9,25 @@ use lexer::Kind;
 /// Format one app or library without resolving imports or requiring a policy.
 /// Reparse and compare syntax (excluding source locations) before returning it.
 pub fn format(source: &str) -> Result<String, Diagnostic> {
+    let result = format_unit(source);
+    if matches!(&result, Err(e) if e.code == "STD_MANIFEST") {
+        let mut lowered = source.to_owned();
+        if let Some(end) = super::stdlib::lower_entry(&mut lowered)? {
+            // Preserve prelude comments verbatim. Restore only qualified tokens,
+            // never matching string literals, comments or raw view text.
+            let mut body = format_unit(&lowered[end..])?;
+            for token in lexer::lex(&body)? {
+                if matches!(&token.kind,Kind::Ident(s) if s.starts_with("markdown_")) {
+                    body.replace_range(token.start + 8..token.start + 9, ".");
+                }
+            }
+            return Ok(format!("{}\n{body}", &source[..end]));
+        }
+    }
+    result
+}
+
+fn format_unit(source: &str) -> Result<String, Diagnostic> {
     let (before, angles) = parser::parse_unit_with_angles(source)?;
     let mut out = Writer::default();
     tokens(source, &mut out, false, &angles.into_iter().collect())?;

@@ -254,6 +254,10 @@ fn run_with_args(
     } else {
         None
     };
+    let std_manifest = args
+        .iter()
+        .position(|a| a.starts_with("--std-manifest="))
+        .map(|i| PathBuf::from(&args.remove(i)["--std-manifest=".len()..]));
     let provider_package = if let Some(index) = args
         .iter()
         .position(|a| a.starts_with("--provider-package="))
@@ -311,6 +315,15 @@ fn run_with_args(
                         || command == "compile-web"
                         || command == "providers-compile"))
         });
+    if std_manifest.is_some()
+        && (!is_wasm_command
+            || args[0] == "providers-compile"
+            || !(wasm_embed || args[0] == "compile-wasm-embed")
+            || provider_package.is_some()
+            || !provider_plans.is_empty())
+    {
+        return Err("STD_TARGET: --std-manifest requires a WASM embed build without manual provider options".into());
+    }
     if target_wasm && is_experimental_providers_compile {
         return Err(
             "--target=wasm is not supported with `providers-compile --experimental`; use `--target=wasm providers-compile SOURCE POLICY PACKAGE APPROVAL OUT`"
@@ -657,7 +670,7 @@ fn run_with_args(
                 || (target_wasm && (command == "compile" || command == "compile-web")) =>
         {
             let embed = wasm_embed || command == "compile-wasm-embed";
-            let options = wodget::wasm::WasmEmitOptions {
+            let mut options = wodget::wasm::WasmEmitOptions {
                 value_profile,
                 base: application_base,
                 embed,
@@ -670,54 +683,43 @@ fn run_with_args(
                 require_wcag_aa: deferred_require_wcag_aa,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
-            let bundle = if let (Some(pkg_path), Some(app_path)) =
-                (provider_package, provider_approval)
-            {
+            let entry = std::path::Path::new(source);
+            let root = project_root.as_deref();
+            let (linked, policy, admission) = if let Some(path) = std_manifest {
+                use std::io::Read;
+                use wodget::language::stdlib;
+                let mut bytes = Vec::new();
+                fs::File::open(path)?
+                    .take(stdlib::MANIFEST_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
+                let resolved = stdlib::load(entry, root, policy, &bytes)?;
+                (resolved.linked, resolved.policy, resolved.admission)
+            } else if let (Some(pkg_path), Some(app_path)) = (provider_package, provider_approval) {
                 use wodget::providers::neutral::{admission, files};
                 let error = |e| format!("provider metadata rejected: {e:?}");
                 let policy =
                     admission::read_language_policy(&files::read(std::path::Path::new(policy))?)?;
                 let inputs = admission::Inputs::parse(&files::read(&pkg_path)?).map_err(error)?;
-                let approval =
-                    admission::parse_policy(&files::read(&app_path)?).map_err(error)?;
-                let neutral_plans = load_neutral_plans(&provider_plans)?;
-                let linked =
-                    source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-                let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
-                let contract_opts = parsed_contract
-                    .as_ref()
-                    .map(wodget::check::ContractOptions::new);
-                let neutral_options = wodget::wasm::WasmEmitOptions {
-                    neutral_plans,
-                    ..options
-                };
-                wodget::wasm::compile_wasm_neutral_linked_with_contract(
-                    &linked,
-                    &policy,
-                    profile,
-                    &inputs,
-                    &approval,
-                    contract_opts,
-                    &neutral_options,
-                )
-                .map_err(report_contract_failure)?
+                let approval = admission::parse_policy(&files::read(&app_path)?).map_err(error)?;
+                options.neutral_plans = load_neutral_plans(&provider_plans)?;
+                (source_files::load(entry, root)?, policy, Some((inputs, approval)))
             } else {
                 let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
-                let linked =
-                    source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-                let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
-                let contract_opts = parsed_contract
-                    .as_ref()
-                    .map(wodget::check::ContractOptions::new);
-                wodget::wasm::compile_wasm_linked(
-                    &linked,
-                    &policy,
-                    profile,
-                    contract_opts,
-                    &options,
-                )
-                .map_err(report_contract_failure)?
+                (source_files::load(entry, root)?, policy, None)
             };
+            let parsed_contract = load_flow_contract(flow_contract, require_flow_contract)?;
+            let contract_opts = parsed_contract.as_ref().map(wodget::check::ContractOptions::new);
+            let bundle = if let Some((inputs, approval)) = admission {
+                wodget::wasm::compile_wasm_neutral_linked_with_contract(
+                    &linked, &policy, profile, &inputs, &approval, contract_opts, &options,
+                )
+            } else {
+                wodget::wasm::compile_wasm_linked(
+                    &linked, &policy, profile, contract_opts, &options,
+                )
+            }
+            .map_err(report_contract_failure)?;
             write_and_enforce_a11y_report(
                 &bundle.a11y_ledger,
                 a11y_report.as_deref(),

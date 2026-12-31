@@ -448,7 +448,7 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
             let limits = &ctx.ir.runtime_limits;
             if matches!(
                 name.as_str(),
-                "substring" | "split" | "item_at" | "take" | "drop" | "chunk"
+                "substring" | "split" | "item_at" | "take" | "drop" | "chunk" | "flatten"
             ) {
                 let defaults = &crate::limits::DEFAULT;
                 let bound = |key: &str, default| limits.get(key).copied().unwrap_or(default);

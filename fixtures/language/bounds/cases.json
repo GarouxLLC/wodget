@@ -1,5 +1,73 @@
 [
   {
+    "id":"take_prefix", "type":"number", "expr":"fold(take(xs,2),0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs"], "limit":"take prefix", "expect":{"value":1020}
+  },
+  {
+    "id":"drop_prefix", "type":"number", "expr":"fold(drop(xs,1),0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs"], "limit":"drop prefix", "expect":{"value":2030}
+  },
+  {
+    "id":"take_empty", "type":"number", "expr":"length(take(none_left,1))",
+    "reads":["none_left"], "limit":"take empty", "expect":{"value":0}
+  },
+  {
+    "id":"drop_empty", "type":"number", "expr":"length(drop(none_left,1))",
+    "reads":["none_left"], "limit":"drop empty", "expect":{"value":0}
+  },
+  {
+    "id":"distinct_first", "type":"number", "expr":"fold(distinct_by(xs,v=>v * (30 - v)),0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs"], "limit":"distinct first", "expect":{"value":1030}
+  },
+  {
+    "id":"distinct_empty", "type":"number", "expr":"length(distinct_by(none_left,v=>v))",
+    "reads":["none_left"], "limit":"distinct empty", "expect":{"value":0}
+  },
+  {
+    "id":"zip_pairs", "type":"number", "expr":"fold(zip_with(xs,flatten(rows),(a,b)=>a - b),0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs","rows"], "limit":"zip pairs", "expect":{"value":71927}
+  },
+  {
+    "id":"zip_left_short", "type":"number", "expr":"length(zip_with(none_left,xs,(a,b)=>a + b))",
+    "reads":["none_left","xs"], "limit":"zip left short", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"zip_right_short", "type":"number", "expr":"length(zip_with(xs,none_left,(a,b)=>a + b))",
+    "reads":["xs","none_left"], "limit":"zip right short", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"zip_empty", "type":"number", "expr":"length(zip_with(none_left,none_left,(a,b)=>a + b))",
+    "reads":["none_left"], "limit":"zip empty", "expect":{"value":0}
+  },
+  {
+    "id":"fold_order", "type":"number", "expr":"fold(xs,0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs"], "limit":"fold order", "expect":{"value":102030}
+  },
+  {
+    "id":"fold_empty", "type":"number", "expr":"fold(none_left,7,(acc,v)=>acc + v)",
+    "reads":["none_left"], "limit":"fold empty", "expect":{"value":7}
+  },
+  {
+    "id":"indexed_order", "type":"number", "expr":"fold(map_indexed(xs,(v,i)=>v - i),0,(acc,v)=>acc * 100 + v)",
+    "reads":["xs"], "limit":"indexed order", "expect":{"value":101928}
+  },
+  {
+    "id":"indexed_empty", "type":"number", "expr":"length(map_indexed(none_left,(v,i)=>v - i))",
+    "reads":["none_left"], "limit":"indexed empty", "expect":{"value":0}
+  },
+  {
+    "id":"flatten_rows", "type":"number", "expr":"fold(flatten(rows),0,(acc,v)=>acc * 10 + v)",
+    "reads":["rows"], "limit":"flatten rows", "expect":{"value":313}
+  },
+  {
+    "id":"flatten_empty", "type":"number", "expr":"length(flatten(no_rows))",
+    "reads":["no_rows"], "limit":"flatten empty", "expect":{"value":0}
+  },
+  {
+    "id":"flatten_over", "type":"number", "expr":"length(flatten([split(substring(source,0,501),\"\"),split(substring(source,0,500),\"\")]))",
+    "reads":["source"], "limit":"total items after concatenation", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":1001}
+  },
+  {
     "id":"split_over", "type":"number", "expr":"length(split(source, \"\"))",
     "reads":["source"], "limit":"selected result limit", "expect":{"error":"VALUE_REJECTED"}, "raised":{"value":1001}
   },

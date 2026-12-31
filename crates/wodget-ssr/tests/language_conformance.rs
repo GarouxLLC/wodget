@@ -245,6 +245,7 @@ fn bounds_app(cases: &[Case], native: bool, settings: Settings) -> String {
         TEMPLATE.to_owned()
     };
     template
+        .replace("@NESTED@", "state rows: list<list<number>> = [[],[3,1],[],[3]]; state no_rows: list<list<number>> = [];")
         .replace("@SOURCE@", &"a".repeat(1001))
         .replace("@LARGE@", &"a".repeat(8193))
         .replace("@WIDE@", &"😀".repeat(1025))
@@ -310,7 +311,30 @@ fn web(source: &str, policy: &str, settings: Settings) -> BTreeMap<String, Strin
 // ignore new control flow, other input sources or unfamiliar instructions.
 fn reads(expr: &Expr, names: &mut BTreeSet<String>) {
     match expr {
-        Expr::Literal(_) => (),
+        Expr::Literal(_) | Expr::SrcLocal { .. } => (),
+        Expr::Transform { items, body, .. } => {
+            reads(items, names);
+            reads(body, names);
+        }
+        Expr::PairTransform {
+            items, other, body, ..
+        } => {
+            reads(items, names);
+            if let Some(other) = other {
+                reads(other, names);
+            }
+            reads(body, names);
+        }
+        Expr::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            reads(items, names);
+            reads(initial, names);
+            reads(body, names);
+        }
         Expr::SrcState { name, .. } => {
             names.insert(name.clone());
         }
@@ -319,6 +343,11 @@ fn reads(expr: &Expr, names: &mut BTreeSet<String>) {
             reads(rhs, names);
         }
         Expr::Length(e) => reads(e, names),
+        Expr::List(items) => {
+            for item in items {
+                reads(item, names);
+            }
+        }
         Expr::Call { args, .. } => {
             for arg in args {
                 reads(arg, names);

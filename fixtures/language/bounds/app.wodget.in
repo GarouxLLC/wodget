@@ -4,6 +4,8 @@ app "Collection boundaries" {
   type Payload = json;
   actor main {
     state xs: list<number> = [10,20,30];
+    state none_left: list<number> = [];
+    @NESTED@
     state word: text = "abcd";
     state source: text = "@SOURCE@";
     state large: Big = "@LARGE@";

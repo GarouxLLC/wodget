@@ -4898,6 +4898,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/language/stdlib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/language/stdlib.rs"
+        )),
+    ),
+    (
         "src/limits.rs",
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/limits.rs")),
     ),
@@ -5276,6 +5284,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
     (
         "src/server.rs",
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/server.rs")),
+    ),
+    (
+        "src/source_files.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/source_files.rs"
+        )),
     ),
     (
         "vendor/SES-LICENSE",
