@@ -130,6 +130,9 @@ clock, credential, storage or DOM imports.
    corresponding underscore prefix and contract type names. Use contiguous
    qualified names such as `markdown.parse_document` and `charts.sankey`.
    The same-width internal spelling preserves subsequent diagnostic ranges.
+   After linking, only queries referenced by the actor's resources and
+   actions retain runtime grants. Each needs both an explicit actor use
+   and a policy grant. Unused imports still undergo pin and module checks.
 3. Rehash the toolchain artifact, validate WASM, reject imports and starts,
    then require local-only query contracts with positive byte, node, depth
    and list limits no higher than the built-in ceilings. Use the ordinary
@@ -150,7 +153,7 @@ and `STD_WASM`, `STD_IMPORTS`, `STD_START`, `STD_SCHEMA`, `STD_CONFINEMENT`
 or `STD_ADMISSION` for rejected toolchain material. `STD_TARGET` rejects
 unsupported targets or mixed manual provider flags. Validation is mandatory.
 [The P3 examples](standard-package-examples.md) exercise both packages.
-Sankey is the only chart export in version 1.0.0.
+Sankey is the only chart export in version 1.0.1.
 
 ### Evidence
 

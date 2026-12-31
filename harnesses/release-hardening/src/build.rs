@@ -197,7 +197,7 @@ pub fn snapshot(
         "vendor",
         "fixtures/formatting",
         "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
-        "stdlib/charts/1.0.0/sankey_layout_v1.wasm",
+        "stdlib/charts/1.0.1/sankey_layout_v1.wasm",
         "examples/crm-app/model.json",
         "crates/actor-wasm-runtime/Cargo.toml",
         "crates/actor-wasm-runtime/Cargo.lock",
@@ -614,7 +614,7 @@ mod tests {
         snapshot(root, &tmp, &mut hashes, &[]).unwrap();
         for path in [
             "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
-            "stdlib/charts/1.0.0/sankey_layout_v1.wasm",
+            "stdlib/charts/1.0.1/sankey_layout_v1.wasm",
         ] {
             let bytes = fs::read(tmp.join(path)).unwrap();
             assert_eq!(bytes, fs::read(root.join(path)).unwrap());

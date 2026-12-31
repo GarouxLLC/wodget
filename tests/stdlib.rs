@@ -219,6 +219,79 @@ mod packages {
         web::profile::Profile,
     };
 
+    #[test]
+    fn unused_imports_and_grants_emit_no_package_payload() {
+        let chart = include_str!("../examples/sankey-wasm-layout/app.std.json");
+        let pin = |s: &str| {
+            serde_json::from_str::<serde_json::Value>(s).unwrap()["dependencies"][0].clone()
+        };
+        let manifest =
+            json!({"schema_version":1,"dependencies":[pin(MANIFEST),pin(chart)]}).to_string();
+        let entry = Path::new("fixtures/language/stdlib/unused.wodget");
+        let emit = |app: &wodget::modules::LinkedProgram, policy: &Policy| {
+            wasm::compile_wasm_linked(
+                app,
+                policy,
+                Profile::Uix1,
+                None,
+                &WasmEmitOptions {
+                    embed: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let source = include_str!("../fixtures/language/stdlib/unused.wodget")
+            .replace("use std/markdown;", "")
+            .replace("use std/charts;", "")
+            .replace("uses charts.sankey;", "");
+        let plain = wodget::modules::link(
+            "unused.wodget",
+            &std::collections::BTreeMap::from([("unused.wodget".into(), source)]),
+        )
+        .unwrap();
+        let empty = POLICY.replace("\"markdown_parse_document\"", "");
+        let baseline = emit(&plain, &Policy::from_json(&empty).unwrap());
+        for policy in [
+            empty,
+            POLICY.replace(
+                "\"markdown_parse_document\"",
+                "\"markdown_parse_document\",\"charts_sankey\"",
+            ),
+        ] {
+            let app = stdlib::load(
+                entry,
+                None,
+                Policy::from_json(&policy).unwrap(),
+                manifest.as_bytes(),
+            )
+            .unwrap();
+            assert!(app.admission.is_none());
+            assert!(app.policy.providers.is_empty() && app.policy.operations.is_empty());
+            assert!(app.policy.actors["main"].uses.is_empty());
+            assert!(app.linked.program.actors[0].uses.is_empty());
+            let actual = emit(&app.linked, &app.policy);
+            assert!(actual.manifest.routes.is_empty());
+            assert!(actual.manifest.capabilities.approved.is_empty());
+            assert_eq!(baseline.dom_shell_mjs.len(), actual.dom_shell_mjs.len());
+            assert_eq!(baseline.dom_shell_mjs, actual.dom_shell_mjs);
+            assert_eq!(baseline.total_wir_bytes(), actual.total_wir_bytes());
+            assert_eq!(baseline.app_wir, actual.app_wir);
+        }
+    }
+
+    #[test]
+    fn unused_export_is_pruned_without_removing_a_live_sibling() {
+        let policy = POLICY.replace(
+            "\"markdown_parse_document\"",
+            "\"markdown_parse_document\",\"markdown_export_document\"",
+        );
+        let app = resolve(MANIFEST, &policy).unwrap();
+        assert_eq!(app.policy.actors["main"].uses, ["markdown_parse_document"]);
+        assert_eq!(app.admission.as_ref().unwrap().1.actors["main"].len(), 1);
+        assert_eq!(bundle(&app).manifest.routes.len(), 1);
+    }
+
     fn report(app: &stdlib::Resolved, editor: bool) -> Report {
         let (source, sink) = if editor {
             ("markdown_parse_document", "markdown_export_document")

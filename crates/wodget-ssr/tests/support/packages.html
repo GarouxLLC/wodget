@@ -7,6 +7,7 @@ window.result = (async () => {
   const params = new URLSearchParams(location.search);
   const editor = params.has("editor");
   const hydrate = params.has("hydrate");
+  const replay = params.has("replay");
   let root = document.getElementById("host");
   if (hydrate) {
     const html = await (await fetch("/snapshot")).text();
@@ -33,16 +34,52 @@ window.result = (async () => {
   };
   const stats = handle.getStats();
   if (hydrate && (!stats.hydrated || stats.hydrationFallback)) throw Error("SSR replay failed");
+  function checkInitialCalls() {
+    const calls = handle.getStats().wasmCapCalls;
+    if (calls !== (replay ? 0 : 1)) throw Error(`unexpected initial package calls: ${calls}`);
+  }
   if (editor) {
     await waitFor(() => root.querySelector(".outline-item")?.textContent === "Sales report");
-    root.querySelector(".parse").click();
-    await waitFor(() => root.querySelector(".status")?.textContent.startsWith("Parsed"));
+    checkInitialCalls();
+    const click = selector => root.querySelector(selector).click();
+    const draft = () => root.querySelector(".doc-root p");
+    const exported = () => root.querySelector(".exported");
+    click(".export");
+    await waitFor(() => exported()?.textContent.includes("Local draft."));
+    draft().focus();
+    const text = draft().firstChild;
+    document.getSelection().setBaseAndExtent(text, 0, text, text.data.length);
+    const data = new DataTransfer();
+    data.setData("text/plain", "Report edited.");
+    draft().dispatchEvent(new ClipboardEvent("paste", {clipboardData:data, bubbles:true, cancelable:true}));
+    await waitFor(() => draft().textContent === "Report edited." && !exported() && !root.querySelector(".undo").disabled);
+    click(".reset");
+    await waitFor(() => root.querySelector(".keep"));
+    click(".keep");
+    await waitFor(() => !root.querySelector(".discard"));
+    if (root.querySelector(".undo").disabled) throw Error("cancel lost undo history");
+    click(".export");
+    await waitFor(() => exported()?.textContent.includes("Report edited."));
+    click(".reset");
+    await waitFor(() => root.querySelector(".discard"));
+    click(".discard");
+    await waitFor(() => !exported() && draft().textContent === "Local draft." && root.querySelector(".undo").disabled);
     root.querySelector(".export").click();
     await waitFor(() => root.querySelector(".exported"));
     return root.querySelector(".exported").textContent.trim();
   }
   const ribbons = () => root.querySelectorAll("svg path[stroke-width]");
   await waitFor(() => ribbons().length === 44);
+  checkInitialCalls();
+  const buttons = () => [...root.querySelectorAll(".ledger-row .path-cell button")];
+  const names = buttons().map(button => button.getAttribute("aria-label"));
+  if (names.length !== 44 || new Set(names).size !== 44 || names.some(name => !name)) throw Error("ambiguous flow controls");
+  buttons()[0].click();
+  await waitFor(() => root.querySelector(".ribbon-selected"));
+  const label = root.querySelector(".ribbon-selected").getAttribute("aria-label");
+  if (!names[0].startsWith(label + " (")) throw Error("wrong ribbon selected");
+  root.querySelector(".ledger-row-selected button").click();
+  await waitFor(() => !root.querySelector(".ribbon-selected"));
   const before = ribbons()[0].getAttribute("d");
   root.querySelectorAll(".scenario-btn")[1].click();
   await waitFor(() => ribbons().length === 45);

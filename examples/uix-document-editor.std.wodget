@@ -137,6 +137,8 @@ app "Visual document editor" {
     state active_block_id: text = "";
     state can_undo: bool = false;
     state can_redo: bool = false;
+    state sample: DocDocument = { blocks: [], outline: [] };
+    state confirming_reset: bool = false;
     state source_text: text = "# Sales report\n\nLocal draft.";
     state exported: text = "";
     state status: text = "Loading";
@@ -146,30 +148,36 @@ app "Visual document editor" {
     }) ready loaded;
 
     action loaded(v: ParseOutput) {
+      set sample = v.document;
       set current = v.document;
       set revision = revision + 1;
       set status = "Loaded";
     }
 
-    action import_markdown() {
-      await settled res = markdown.parse_document(ParseInput {
-        source: source_text,
-        format: "markdown",
-        references: true
-      });
-      match (res) {
-        Returned(out) => {
-          set current = out.document;
-          set revision = revision + 1;
-          set status = "Parsed " + text(length(out.document.blocks)) + " blocks";
-        }
-        Failed(e) => {}
-        Unknown(e) => {}
-        Cancelled => {}
+    action request_reset() {
+      set confirming_reset = true;
+    }
+
+    action keep_edits() {
+      set confirming_reset = false;
+    }
+
+    action reset_sample() {
+      if (confirming_reset) {
+        cancel action export_markdown;
+        cancel action apply_normalized_heading;
+        set confirming_reset = false;
+        set exported = "";
+        set current = sample;
+        set revision = revision + 1;
+        set can_undo = false;
+        set can_redo = false;
+        set status = "Sample restored";
       }
     }
 
     action export_markdown() {
+      set exported = "";
       await settled res = markdown.export_document(ExportInput {
         document: current,
         format: "markdown",
@@ -203,6 +211,10 @@ app "Visual document editor" {
       match (res) {
         Returned(out) => {
           if (out.changed) {
+            cancel action export_markdown;
+            set confirming_reset = false;
+            set exported = "";
+            set status = "Edited";
             set current = out.document;
             set revision = revision + 1;
           }
@@ -233,6 +245,11 @@ app "Visual document editor" {
           set status = "Ready (" + text(info.blocks) + " blocks)";
         }
         Changed(ch) => {
+          cancel action export_markdown;
+          cancel action apply_normalized_heading;
+          set confirming_reset = false;
+          set exported = "";
+          set status = "Edited";
           set current = ch.document;
           set sequence = ch.sequence;
         }
@@ -258,9 +275,16 @@ app "Visual document editor" {
           <button type="button" class="tool bold" on:click={send_cmd("toggle_mark", "strong")}>Bold</button>
           <button type="button" class="tool italic" on:click={send_cmd("toggle_mark", "emphasis")}>Italic</button>
           <button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>
-          <button type="button" class="tool parse" on:click={import_markdown()}>Parse Markdown</button>
+          <button type="button" class="tool reset" disabled={length(sample.blocks) == 0} on:click={request_reset()}>Reset sample</button>
           <button type="button" class="tool export" on:click={export_markdown()}>Export Markdown</button>
         </div>
+        {#if confirming_reset}
+          <div class="toolbar" role="group" aria-label="Reset sample">
+            <span>Resetting discards your edits and undo history.</span>
+            <button type="button" class="tool keep" on:click={keep_edits()}>Keep edits</button>
+            <button type="button" class="tool discard" on:click={reset_sample()}>Discard edits and reset</button>
+          </div>
+        {/if}
         <p class="status">{status}</p>
         <nav class="doc-outline" aria-label="Document outline">
           {#each current.outline as h key h.node}
@@ -274,7 +298,7 @@ app "Visual document editor" {
             value={EditorInput {
               document: current,
               revision: revision,
-              editable: true,
+              editable: length(sample.blocks) > 0,
               style: default_style(),
               command: command,
               command_seq: command_seq

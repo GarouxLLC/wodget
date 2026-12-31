@@ -7,6 +7,11 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
 
   layout sankey-wasm-studio;
 
+  style {
+    .ledger-table .ledger-row { cursor: default; }
+    .path-cell button { cursor: pointer; }
+  }
+
   record StageMeta {
     index: number;
     label: text;
@@ -1157,7 +1162,7 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
             <div>
               <h2 class="panel-title">Flow Ledger ({length(ledger_rows)} links)</h2>
               <p class="stage-meta">
-                {if active_node.id != "" then "Filtered to multi-hop closure of " + active_raw_node.label else "Click any row to highlight its cubic-Bézier ribbon on the SVG stage."}
+                {if active_node.id != "" then "Filtered to multi-hop closure of " + active_raw_node.label else "Select a source button to highlight the corresponding ribbon on the chart."}
               </p>
             </div>
 
@@ -1194,7 +1199,9 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
                       <td>
                         <div class="path-cell">
                           <span class={swatch_class(link_group(scenario.nodes, row))}></span>
-                          <button type="button" on:click={pick_link(row.id)}>{node_label(scenario.nodes, row.source)}</button>
+                          <button type="button"
+                            aria-label={node_label(scenario.nodes, row.source) + " to " + node_label(scenario.nodes, row.target) + ": " + text(row.value) + " " + scenario.unit + " (" + row.id + ")"}
+                            on:click={pick_link(row.id)}>{node_label(scenario.nodes, row.source)}</button>
                           <span class="arrow-sep">→</span>
                           <span>{node_label(scenario.nodes, row.target)}</span>
                         </div>

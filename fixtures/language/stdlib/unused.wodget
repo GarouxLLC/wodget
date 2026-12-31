@@ -1,0 +1,9 @@
+use std/markdown;
+use std/charts;
+app "Report" {
+  layout workspace;
+  actor main {
+    uses charts.sankey;
+    view { <p>Done</p> }
+  }
+}

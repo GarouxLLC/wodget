@@ -143,6 +143,23 @@ fn sankey_numerical_hygiene_edge_cases() {
 }
 
 #[test]
+fn sankey_limits_are_checked_before_narrowing_to_wasm_indices() {
+    for (iterations, stage) in [
+        (65, 0),
+        (4_294_967_297_i64, 0),
+        (1, 16),
+        (1, 4_294_967_296_i64),
+    ] {
+        let graph = format!(
+            r#"{{"width":400,"height":200,"iterations":{iterations},"nodes":[{{"id":"a","stage":{stage}}}],"links":[]}}"#
+        );
+        let (rc, out) = invoke_json(&graph, handle);
+        assert_eq!(rc, STATUS_COMPLETE_ERR);
+        assert_eq!(parse(&out).unwrap().req_str("code").unwrap(), "budget");
+    }
+}
+
+#[test]
 fn sankey_rejects_cycles_invalid_inputs_and_budgets() {
     // Cycle
     let (rc, out) = invoke_json(

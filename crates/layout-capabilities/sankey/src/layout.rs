@@ -66,10 +66,11 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
     if iterations_raw < 0 {
         return Err(CapError::invalid("iterations must be non-negative"));
     }
-    let iterations = iterations_raw as usize;
-    if iterations > MAX_ITERATIONS {
+    // Check in the ABI's integer width before narrowing to wasm32 indices.
+    if iterations_raw > MAX_ITERATIONS as i64 {
         return Err(CapError::budget("iterations exceeds max_iterations (64)"));
     }
+    let iterations = iterations_raw as usize;
 
     let nodes_json = input.req_array("nodes")?;
     if nodes_json.len() > MAX_NODES {
@@ -99,11 +100,10 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
                 None
             }
             Some(s) => {
-                let st = s as usize;
-                if st >= MAX_STAGES {
+                if s >= MAX_STAGES as i64 {
                     return Err(CapError::budget("node stage exceeds max_stages (16)"));
                 }
-                Some(st)
+                Some(s as usize)
             }
         };
         id_keys.push(id);

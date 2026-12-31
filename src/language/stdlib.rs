@@ -17,8 +17,8 @@ pub const MANIFEST_BYTES: usize = 16 * 1024;
 pub const MARKDOWN_SHA256: &str =
     "e9e2964adfb31d5ea95893e031237355db8726cb644b502ab98ef6c29f2935db";
 pub const MARKDOWN_WASM: &[u8] = include_bytes!("../../stdlib/markdown/1.0.0/doc_markdown_v1.wasm");
-pub const CHARTS_SHA256: &str = "cb10cdab1358cd75fe8a657a8b09ee486b6c2a5f4ac4556349280a277b41c8ef";
-pub const CHARTS_WASM: &[u8] = include_bytes!("../../stdlib/charts/1.0.0/sankey_layout_v1.wasm");
+pub const CHARTS_SHA256: &str = "9a0c09e75cbc793ea0bb90fc8d79dee3298b24346600b8cd66ed19a62448733e";
+pub const CHARTS_WASM: &[u8] = include_bytes!("../../stdlib/charts/1.0.1/sankey_layout_v1.wasm");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Library {
@@ -112,10 +112,14 @@ fn selection(bytes: &[u8]) -> Result<Libraries, Diagnostic> {
                 format!("duplicate {} dependency", pin.name),
             ));
         }
-        if pin.version != "1.0.0" {
+        let version = match lib {
+            Library::Markdown => "1.0.0",
+            Library::Charts => "1.0.1",
+        };
+        if pin.version != version {
             return Err(error(
                 "STD_VERSION",
-                format!("{} requires exactly 1.0.0", pin.name),
+                format!("{} requires exactly {version}", pin.name),
             ));
         }
         if pin.sha256 != lib.artifact().1 {
@@ -261,8 +265,7 @@ pub fn load(
 ) -> Result<Resolved, Diagnostic> {
     let selected = selection(manifest)?;
 
-    let mut admission = None;
-    let linked = crate::source_files::load_with_entry(
+    let mut linked = crate::source_files::load_with_entry(
         entry,
         root,
         |text| {
@@ -275,13 +278,9 @@ pub fn load(
             }
             Ok(())
         },
-        |program| {
-            if !selected.is_empty() {
-                admission = Some(bind(program, &mut policy, &selected)?);
-            }
-            Ok(())
-        },
+        |program| declare_packages(program, &mut policy, &selected),
     )?;
+    let admission = bind(&mut linked.program, &mut policy, &selected)?;
     Ok(Resolved {
         linked,
         policy,
@@ -289,23 +288,22 @@ pub fn load(
     })
 }
 
-fn bind(
+fn declare_packages(
     program: &mut ast::Program,
     policy: &mut Policy,
     selected: &Libraries,
-) -> Result<Admission, Diagnostic> {
-    if policy
-        .providers
-        .values()
-        .any(|b| b.transport == Transport::Neutral)
+) -> Result<(), Diagnostic> {
+    if !selected.is_empty()
+        && policy
+            .providers
+            .values()
+            .any(|b| b.transport == Transport::Neutral)
     {
         return Err(error(
             "STD_COLLISION",
             "manual neutral providers cannot override standard bindings",
         ));
     }
-    let rejected = |e| error("STD_ADMISSION", format!("standard binding rejected: {e:?}"));
-    let mut combined: Option<(admission::Package, crate::boundary::admission::Policy)> = None;
     for &lib in selected {
         let (bytes, digest, binding) = lib.artifact();
         if crate::artifacts::digest(bytes) != digest {
@@ -316,6 +314,77 @@ fn bind(
         }
         confined(bytes)?;
         declare(program, policy, lib, binding)?;
+    }
+    Ok(())
+}
+
+// Run after behavior expansion so nested actions and bound resources count,
+// while an import or an unused permission cannot add a runtime route.
+fn references(body: &[ast::Statement], name: &str) -> bool {
+    use ast::Statement::*;
+    body.iter().any(|statement| match statement {
+        Await { capability, .. } | Invoke { capability, .. } | InvokeUpdate { capability, .. } => {
+            capability == name
+        }
+        Invalidate { query, .. } => query == name,
+        For { body, .. } => references(body, name),
+        Match { arms, .. } => arms.iter().any(|arm| references(&arm.body, name)),
+        If { yes, no, .. } => references(yes, name) || references(no, name),
+        Emit { .. }
+        | Deliver { .. }
+        | ResourceCommand { .. }
+        | Update { .. }
+        | Set { .. }
+        | Refresh(..)
+        | Cancel(..)
+        | CancelAction(..) => false,
+    })
+}
+
+fn bind(
+    program: &mut ast::Program,
+    policy: &mut Policy,
+    selected: &Libraries,
+) -> Result<Option<Admission>, Diagnostic> {
+    let rejected = |e| error("STD_ADMISSION", format!("standard binding rejected: {e:?}"));
+    let mut combined: Option<(admission::Package, crate::boundary::admission::Policy)> = None;
+    for &lib in selected {
+        let (_, digest, _) = lib.artifact();
+        let mut used = false;
+        for export in lib.contract().operations.keys() {
+            let name = format!("{}_{}", lib.namespace(), lib.query(export));
+            let mut live = false;
+            for actor in &mut program.actors {
+                let called = actor.resources.iter().any(|r| r.operation == name)
+                    || actor.actions.iter().any(|a| references(&a.body, &name));
+                let grant = policy.actors.get_mut(&actor.name);
+                if called {
+                    if !actor.uses.contains(&name) || !grant.is_some_and(|a| a.uses.contains(&name))
+                    {
+                        return Err(error(
+                            "STD_GRANT",
+                            format!("{} must declare and be granted {name}", actor.name),
+                        ));
+                    }
+                    live = true;
+                } else {
+                    actor.uses.retain(|op| op != &name);
+                    if let Some(grant) = grant {
+                        grant.uses.retain(|op| op != &name);
+                    }
+                }
+            }
+            if live {
+                used = true;
+            } else {
+                program.operations.retain(|op| op.name != name);
+                policy.operations.remove(&name);
+                policy.providers.remove(&name);
+            }
+        }
+        if !used {
+            continue;
+        }
         let (package, approval) = match lib {
             Library::Markdown => md::package_and_approval_for_policy(policy, digest),
             Library::Charts => sankey::package_and_approval_for_policy(policy, digest),
@@ -332,9 +401,11 @@ fn bind(
             combined = Some((package, approval));
         }
     }
-    let (package, approval) = combined.expect("nonempty selection");
+    let Some((package, approval)) = combined else {
+        return Ok(None);
+    };
     let inputs = admission::Inputs::validate(package).map_err(rejected)?;
-    Ok((inputs, approval))
+    Ok(Some((inputs, approval)))
 }
 
 fn declare(
@@ -393,11 +464,16 @@ fn declare(
         .filter(|s| s.starts_with(&prefix))
         .cloned()
         .collect();
-    if requested.is_empty() {
-        return Err(error(
-            "STD_GRANT",
-            format!("policy must explicitly permit a {} query", lib.namespace()),
-        ));
+    for export in contract.operations.keys() {
+        let name = format!("{prefix}{}", lib.query(export));
+        if policy.operations.contains_key(&name)
+            || policy.capabilities.contains_key(&name)
+            || policy.providers.contains_key(&name)
+            || p.operations.iter().any(|o| o.name == name)
+            || p.functions.iter().any(|f| f.name == name)
+        {
+            return Err(collision(&name));
+        }
     }
     for name in requested {
         let export = lib
@@ -407,14 +483,6 @@ fn declare(
             .operations
             .get(export)
             .ok_or_else(|| error("STD_EXPORT", "unknown standard query in policy"))?;
-        if policy.operations.contains_key(&name)
-            || policy.capabilities.contains_key(&name)
-            || policy.providers.contains_key(&name)
-            || p.operations.iter().any(|o| o.name == name)
-            || p.functions.iter().any(|f| f.name == name)
-        {
-            return Err(collision(&name));
-        }
         let l = op.limits;
         let cap = crate::limits::DEFAULT;
         if op.kind != contract::Kind::Query

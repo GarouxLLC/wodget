@@ -131,8 +131,8 @@ and P2 after L1. Package work can proceed alongside pure builtin work.
 - [x] **P3 · First packages, after P2.** The [offline editor and Sankey
   Studio](standard-package-examples.md) use `std/markdown` and `std/charts`.
   The explicit-binding comparisons cover output, approvals, flow reports,
-  SSR replay and cold bytes. An empty selection preserves the ordinary
-  application payload. Chromium covered shared, immediate and staged WASM
+  deferred hydration, SSR replay and cold bytes. Empty selections and unused
+  imports preserve the ordinary shell and WIR. Chromium covered shared, immediate and staged WASM
   embeds. Web/SES and standalone builds reject package manifests with
   `STD_TARGET`. Only Sankey is in the initial chart catalog.
 - [ ] **P4 · Remaining catalog.** Trial `std/csv` if the L2 report requires it.

@@ -60,7 +60,8 @@
         "src/providers/neutral/local_query.rs",
         "src/providers/neutral/sankey.rs",
         "crates/layout-capabilities/sankey/src/layout.rs",
-        "stdlib/charts/1.0.0/sankey_layout_v1.wasm",
+        "stdlib/charts/1.0.1/sankey_layout_v1.wasm",
+        "crates/layout-capabilities/sankey/tests/sankey_tests.rs",
         "harnesses/release-hardening/src/build.rs",
         "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
         "crates/doc-capabilities/markdown/src/engine.rs",
@@ -68,6 +69,8 @@
         "tests/stdlib.rs",
         "tests/support/package_examples.rs",
         "fixtures/language/stdlib/combined.wodget",
+        "fixtures/language/stdlib/unused.wodget",
+        "crates/wodget-ssr/tests/support/package_wasm.rs",
         "crates/wodget-ssr/tests/support/packages.html",
         "crates/wodget-ssr/tests/support/language_browser.rs",
         "crates/wodget-ssr/tests/support/stdlib.html"

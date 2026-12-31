@@ -2033,8 +2033,11 @@ typed declarations and provider metadata. It never extends actor `uses`.
 The existing neutral admission and flow-contract checks still apply.
 The entry may select Markdown, Sankey charts or both. Package declarations
 enter only the entry's scope before module renaming. Multiple selections
-combine distinct pinned bindings and retain each actor's explicit operation
-grants. Imported libraries receive no implicit package names. The common
+combine distinct pinned bindings. After behavior expansion each resource or
+action that references a standard query requires both the actor's declaration
+and its policy grant. Unused standard grants and declarations add no runtime
+routes or approved capabilities. All selected pins are checked, even when
+unused. Imported libraries receive no implicit package names. The common
 local query builder admits only the built-in contracts and supplies no
 transport plan. Unselected modules add no application payload.
 The embedding host supplies the matching bytes at mount. Engine behavior,

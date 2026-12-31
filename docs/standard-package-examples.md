@@ -23,7 +23,7 @@ cargo run --locked -- compile-wasm-embed examples/sankey-wasm-layout/app.std.wod
 | [Sankey Studio](../examples/sankey-wasm-layout/app.std.wodget) | [Policy](../examples/sankey-wasm-layout/policy.std.json) grants only `charts_sankey`. | Six graphs from [the existing synthetic scenarios](../examples/sankey-wasm-layout/scenarios.json) are local literals. Select datasets, switch scenarios and change layout iterations without a gateway. |
 
 Serve the embed files and the selected [Markdown](../stdlib/markdown/1.0.0/README.md)
-or [Sankey](../stdlib/charts/1.0.0/README.md) module from the same local
+or [Sankey](../stdlib/charts/1.0.1/README.md) module from the same local
 origin. Register the module URL, binding ID and operation IDs in the host's
 `mount` options. The [executable host fixture](../crates/wodget-ssr/tests/support/packages.html)
 shows both registrations and how to hydrate an SSR snapshot. No network
@@ -53,14 +53,16 @@ isolates the binding choice from the original apps' network loaders.
 
 | Staged embed | Explicit app bytes | Package app bytes | WIR included | Selected WASM module |
 | --- | ---: | ---: | ---: | ---: |
-| Editor | 160,664 | 160,664 | 5,008 | 103,402 |
-| Sankey | 195,118 | 195,118 | 51,987 | 49,659 |
+| Editor | 161,302 | 161,302 | 5,646 | 103,402 |
+| Sankey | 195,362 | 195,362 | 52,153 | 49,668 |
 
 The [Rust test](../tests/stdlib.rs) counts uncompressed application files
 before attaching the common runtime pair. It excludes build reports and
 `modules.json`. The host serves the selected provider separately. An empty
 manifest preserves the ordinary workflow's emitted shell, manifest, WIR,
-binary and text files. The compiler itself contains both catalog artifacts.
+binary and text files. Unused imports and unused query grants emit no
+routes or approved capabilities and preserve the shell and WIR. The
+compiler itself contains both catalog artifacts.
 
 Approvals and flow nodes and rules matched. A deliberate prohibition on
 parsed data reaching export failed in both editor builds. The prohibition
@@ -69,7 +71,14 @@ builds. Both package examples report `applicable_conditional` for the WASM
 fetch profile, subject to W-A1 through W-A5. This is C1 test evidence.
 
 The [browser matrix](../crates/wodget-ssr/tests/support/language_browser.rs)
-ran 24 combinations across two apps, two binding styles, three shells and
-two rendering modes. It checked parsed and exported text, 44 and 45 ribbons
-before and after scenario selection, matching path geometry and successful
-hydration without fallback. Other browsers remain in the B3 workstream.
+covers 36 combinations across two apps, two binding styles, three shells and
+three startup paths. Client rendering and deferred SSR each execute the
+initial query once in Chromium. For replay, the [test host](../crates/wodget-ssr/tests/support/package_wasm.rs)
+runs the pinned module on the server with Wasmi. Hydration must succeed
+without fallback or another initial query in the browser.
+
+The editor checks cover editing, exporting, keeping edits and confirming a
+reset that clears undo history and stale output. The chart checks cover
+distinct ledger button names, selection of the corresponding ribbon,
+44 and 45 ribbons before and after scenario selection and matching path
+geometry. Other browsers remain in the B3 workstream.

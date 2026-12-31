@@ -3,8 +3,8 @@
   "dependencies": [
     {
       "name": "std/charts",
-      "version": "1.0.0",
-      "sha256": "cb10cdab1358cd75fe8a657a8b09ee486b6c2a5f4ac4556349280a277b41c8ef"
+      "version": "1.0.1",
+      "sha256": "9a0c09e75cbc793ea0bb90fc8d79dee3298b24346600b8cd66ed19a62448733e"
     }
   ]
 }
