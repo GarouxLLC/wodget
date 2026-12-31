@@ -1,0 +1,87 @@
+app "Attachment syntax trial" {
+  layout workspace;
+  record PickOptions { multiple:bool; }
+  record SelectedFile { file:local::file; name:text; size:number; media_type:text; }
+  record Prepare { file:local::file; parent:text; }
+  record Prepared { id:text; grant:local::upload_grant; }
+  record Transfer { file:local::file; grant:local::upload_grant; }
+  record Receipt { id:text; }
+  record Attachment { id:text; parent:text; }
+  record Empty {}
+  record PageRequest { parent:text; cursor:option<text>; }
+  union Lookup { ByRequest(text); ByUpload(text); ForParent(PageRequest); }
+  type Phase=enum { values:["pending","attached","rejected","absent","expired"]; };
+  record Entry { request_id:text; upload_id:option<text>; phase:Phase; attachment:option<Attachment>; }
+  record Page { entries:list<Entry>; cursor:option<text>; }
+  capability choose_files mutation(PickOptions) -> list<SelectedFile>;
+  capability prepare_attachment mutation(Prepare) -> Prepared;
+  capability send_attachment mutation(Transfer) -> Receipt;
+  capability confirm_attachment mutation(Receipt) -> Attachment;
+  capability attachment_status query(Lookup) -> Page;
+  capability cancel_attachment mutation(Receipt) -> Entry;
+  capability release_file mutation(local::file) -> Empty;
+
+  actor main {
+    uses choose_files,prepare_attachment,send_attachment,confirm_attachment,
+         attachment_status,cancel_attachment,release_file;
+    state files:list<SelectedFile>=[];
+    state locked:bool=false;
+    state message:text="Choose a PDF";
+    state request_id:text="";
+    state upload_id:text="";
+    action picked(result:outcome<list<SelectedFile>>) {
+      match(result) {
+        Returned(rows)=>{set files=rows; set message="Ready to attach";}
+        Failed(problem)=>{set message="Selection failed";}
+        Cancelled=>{set message="Selection cancelled";}
+        Unknown(receipt)=>{set message="Check selection";}
+      }
+    }
+    action attach() concurrency drop lifetime actor {
+      if(!locked) {
+        match(find(files,row=>true)) {
+          None=>{set message="Choose a PDF";}
+          Some(item)=>{
+            set locked=true;
+            set message="Preparing";
+            await settled preparation=prepare_attachment(Prepare{file:item.file,parent:"record-17"});
+            match(preparation) {
+              Failed(problem)=>{set message="Preparation refused"; set locked=false;}
+              Cancelled=>{set message="Preparation cancelled"; set locked=false;}
+              Unknown(receipt)=>{set request_id=receipt.id; set message="Check preparation status";}
+              Returned(ready)=>{
+                set upload_id=ready.id;
+                set message="Sending";
+                await settled sent=send_attachment(Transfer{file:item.file,grant:ready.grant});
+                match(sent) {
+                  Failed(problem)=>{set message="Transfer refused. Check status";}
+                  Cancelled=>{set message="Transfer cancelled. Check status";}
+                  Unknown(receipt)=>{set message="Transfer uncertain. Check status";}
+                  Returned(upload)=>{
+                    set message="Confirming";
+                    await settled confirmed=confirm_attachment(upload);
+                    match(confirmed) {
+                      Returned(attachment)=>{set message="Attached";}
+                      Failed(problem)=>{set message="Confirmation refused. Check status";}
+                      Cancelled=>{set message="Confirmation cancelled. Check status";}
+                      Unknown(receipt)=>{set message="Confirmation uncertain. Check status";}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    view {
+      <div>
+        <button type="button" disabled={locked} activate:click={choose_files(PickOptions{multiple:false})}
+                on:activation={picked(event)}>Choose PDF</button>
+        <p>{match(find(files,row=>true)){Some(item)=>item.name; None=>"No selection";}}</p>
+        <button type="button" disabled={locked} on:click={attach()}>Attach</button>
+        <p role="status">{message}</p>
+      </div>
+    }
+  }
+}

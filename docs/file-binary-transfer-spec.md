@@ -56,23 +56,28 @@ AWS account.
 
 ## T1 · Surface and authority
 
+The [T1 architecture review](t1-file-transfer-design.md) maps this proposal
+to the merged compiler and all retained runtimes. It specifies the proposed
+spelling, exact local paths, uncertain receipts, commit points and rollout
+gates. Use the [seven-role syntax trial](t1-attachment.wodget.txt) for design
+review. It cannot run on the current compiler.
+
 ### Author model
 
 Use the existing `capability`, `uses`, activation and settled mutation forms.
 The following is a design sketch. The names of operations, records and
-components are application choices. Only the two opaque type forms and the
-closed adapter contracts need compiler support. Resolve collisions with user
-types, imported aliases and the [call catalog](../src/language/calls.rs) at R1.
-Prefer contextual type forms with a version gate over new globally reserved
-words. Do not expose a generic URL, arbitrary request headers, a file path,
+components are application choices. Add two contextual types, transitive
+placement checks and closed adapter contracts. The qualified spelling
+preserves user-defined names and adds no [call](../src/language/calls.rs).
+Do not expose a generic URL, arbitrary request headers, a file path,
 browser objects, ambient filesystem access or an AWS type.
 
 ```text
 record PickOptions { multiple: bool; }
-record SelectedFile { file: file_ref; name: text; size: number; media_type: text; }
-record Prepare { file: file_ref; parent: text; }
-record Prepared { id: text; grant: upload_grant; }
-record Transfer { file: file_ref; grant: upload_grant; }
+record SelectedFile { file: local::file; name: text; size: number; media_type: text; }
+record Prepare { file: local::file; parent: text; }
+record Prepared { id: text; grant: local::upload_grant; }
+record Transfer { file: local::file; grant: local::upload_grant; }
 record Receipt { id: text; }
 record Attachment { id: text; parent: text; }
 
@@ -98,10 +103,10 @@ Possession of an ID must never authorize a transfer or attachment.
 | `upload_prepare_v1` | Prepare → Prepared | Authorized metadata request and private grant installation |
 | `file_put_v1` | Transfer → Receipt | One dispatch of the bound file to the approved endpoint |
 | `upload_confirm_v1` | Receipt → Attachment | Server verification and idempotent publication |
-| `upload_status_v1` | Public ID → pending, attached, rejected, absent or expired | Authorized read of durable state, no dispatch |
-| `upload_cancel_v1` | Public ID → cancellation status | Stop the actor's pending work, invalidate its grant and request server abandonment |
-| `file_release_v1` | file_ref → released | Retire the local reference and all grants derived from it |
-| `file_read_utf8_v1` | file_ref → bounded named text | Explicit local content disclosure |
+| `upload_status_v1` | Lookup → Page | Authorized read by request ID, upload ID or parent. Never issues a PUT. |
+| `upload_cancel_v1` | Receipt → Entry | Stop the actor's pending work, invalidate its grant and request server abandonment |
+| `file_release_v1` | local::file → Empty | Retire the local reference and all grants derived from it |
+| `file_read_utf8_v1` | local::file → bounded named text | Explicit local content disclosure |
 | `file_save_text_v1` | Safe name and bounded text → requested | User-activated local export |
 
 Status is a query. Pick and save are activation-only mutations. Preparation,
@@ -153,38 +158,10 @@ stay separate. Require an explicit versioned extension before admitting
 transfers in any provider profile. Unsupported combinations fail at compile
 or mount time with the missing capability named.
 
-The following is an illustrative operator entry, using synthetic values.
-Finalize the versioned schema and exact limits at R1. Require finite values,
-closed keys and checked arithmetic. Missing approval denies the operation.
-
-```json
-{
-  "profile": "delegated-put-v1",
-  "actor": "attachments",
-  "picker": "choose_files",
-  "prepare": "prepare_attachment",
-  "transfer": "send_attachment",
-  "confirm": "confirm_attachment",
-  "status": "attachment_status",
-  "cancel": "cancel_attachment",
-  "release": "release_file",
-  "destination": {
-    "origin": "https://objects.example.invalid",
-    "path_prefix": "/staging/",
-    "method": "PUT",
-    "headers": ["content-type", "if-none-match"]
-  },
-  "media_types": ["application/pdf"],
-  "max_files": 4,
-  "max_file_bytes": 10485760,
-  "max_selected_bytes": 20971520,
-  "max_live_grants": 4,
-  "max_concurrent_puts": 2,
-  "max_attempted_bytes": 41943040,
-  "max_grant_seconds": 300,
-  "attempt_timeout_seconds": 120
-}
-```
+Use the [synthetic operator entry](t1-delegated-put.example.json) and its
+[accounting rules](t1-file-transfer-design.md#accounting-contract). Finalize
+the versioned schema and exact limits at R1. Require finite values, closed
+keys and checked arithmetic. Missing approval denies the operation.
 
 Apply limits per actor and per mount, with an independent aggregate mount
 budget. Check file count and byte totals before exposing any selection.

@@ -21,8 +21,9 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — complete the [human accessibility review](accessibility-evidence.md#human-review-still-open)
-and settle the locale scope in C4. Use the [workflows and L4 conformance cases](language-conformance.md)
+**Next on integration** — review the [T1 language and runtime decisions](t1-file-transfer-design.md)
+for R1. C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
+in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
 for ongoing browser and security review on the same source tree. Exercise changes
 against the staged isolated path, immediate rollback and both older backends.
 Keep browser infrastructure work moving during integration. A missing browser
@@ -213,17 +214,30 @@ functions pure and authority explicit.
 
 ## T. File and binary transfer
 
-Complete T1–T11 before R2. Start T1 alongside F1, F2 and P1. Use the
+Complete T1–T11 before R2. Use the
 [implementation spec](file-binary-transfer-spec.md) and its first acceptance
 case, [A1 · Direct upload to a presigned S3 URL](file-binary-transfer-spec.md#a1--direct-upload-to-a-presigned-s3-url).
 Keep AWS signing and object storage behind provider bindings. Exercise A1
 with synthetic files and a local signer and object service. Record actual
 provider qualification separately. Keep the browser and backend hold in B.
 
+- [x] **T1 design study.** [Architecture and language review](t1-file-transfer-design.md)
+  against `cec550c`, [attachment syntax trial](t1-attachment.wodget.txt),
+  [operator example](t1-delegated-put.example.json) and
+  [compatibility tests](../tests/file_transfer_design.rs). The tests exercise
+  existing names, surrounding grammar and operation bindings. They do not
+  implement local types or authorize a transfer.
 - [ ] **T1 · Local resource types and policy.** Settle the source spelling,
   ownership, lifetime, flow rules, budgets and compatibility versions at R1.
   Admit opaque file references and upload grants only on approved local paths.
   Reject serialization, cross-actor use and implicit authority.
+  Track [implementation and exit evidence](t1-file-transfer-design.md#implementation-slices-and-stop-conditions)
+  in four slices.
+  - [ ] **T1.1** Implement the gated types, placement rules and diagnostics.
+  - [ ] **T1.2** Check typed ports, authority intersection and flow endpoints.
+  - [ ] **T1.3** Implement the Rust ownership, accounting and revocation decisions.
+  - [ ] **T1.4** Bind private delivery and commit to each runtime. Test version
+    mismatch, SSR omission and apps with no transfer feature before T2.
 - [ ] **T2 · Accessible selection.** Reuse native activation for single and
   multiple selection. Cover cancellation, metadata, validation, replacement,
   release, focus and hydration. Keep files outside actor memory.
@@ -266,7 +280,7 @@ provider qualification separately. Keep the browser and backend hold in B.
 
 ## R. Freeze and release
 
-- [ ] **R1 · Agree the cut.** After L1, L2, F1, F2, C1 and the T1 design review, publish the
+- [ ] **R1 · Agree the cut.** After L1, L2, F1, F2, C1 and the [T1 design review](t1-file-transfer-design.md#version-negotiation-proposed-for-r1), publish the
   selected feature table. Proposed minimum is the pure core, the package
   mechanism with markdown and charts, the accepted functional conveniences,
   practical flat collections, scoped CSS and actionable accessibility

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "profile": "delegated-put-v1",
+  "mount_limits": {
+    "max_pickers": 1,
+    "max_held_files": 8,
+    "max_held_bytes": 41943040,
+    "max_live_grants": 8,
+    "max_concurrent_puts": 3,
+    "max_attempted_bytes": 83886080,
+    "max_pending_controls": 8,
+    "max_pending_reservations": 16,
+    "max_dispatches": 64
+  },
+  "families": [
+    {
+      "actor": "main",
+      "purpose": "record_attachment",
+      "picker": "choose_files",
+      "prepare": "prepare_attachment",
+      "transfer": "send_attachment",
+      "confirm": "confirm_attachment",
+      "status": "attachment_status",
+      "cancel": "cancel_attachment",
+      "release": "release_file",
+      "control_routes": {
+        "prepare": "attachments.prepare",
+        "confirm": "attachments.confirm",
+        "status": "attachments.status",
+        "cancel": "attachments.cancel"
+      },
+      "destination": {
+        "origin": "https://objects.example.invalid",
+        "path_prefix": "/staging/",
+        "method": "PUT",
+        "headers": {
+          "content-type": "application/pdf",
+          "if-none-match": "*"
+        },
+        "success_statuses": [
+          200
+        ]
+      },
+      "selection": {
+        "multiple": false,
+        "media_types": [
+          "application/pdf"
+        ],
+        "send_name": false
+      },
+      "limits": {
+        "max_held_files": 4,
+        "max_held_bytes": 20971520,
+        "max_file_bytes": 10485760,
+        "max_live_grants": 4,
+        "max_concurrent_puts": 2,
+        "max_attempted_bytes": 41943040,
+        "max_pending_controls": 4,
+        "max_pending_reservations": 8,
+        "max_dispatches": 32,
+        "max_grant_seconds": 300,
+        "attempt_timeout_seconds": 120,
+        "picker_timeout_seconds": 120,
+        "control_timeout_seconds": 30
+      }
+    }
+  ]
+}
