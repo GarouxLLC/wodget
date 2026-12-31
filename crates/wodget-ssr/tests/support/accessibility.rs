@@ -69,11 +69,12 @@ fn press(browser: &mut BrowserSession, key: &str, code: u8) {
 }
 
 fn tab_to(browser: &mut BrowserSession, selector: &str) {
+    let args = json!({"focus":selector});
     for _ in 0..12 {
         press(browser, "Tab", 9);
         if browser
             .cdp
-            .eval_promise(&format!("document.activeElement.matches('{selector}')"))
+            .eval_promise(&format!("{}({args})", include_str!("accessibility.js")))
             .unwrap()
             == true
         {
@@ -165,7 +166,7 @@ fn keyboard_accessibility_and_scoped_overlay_matrix() {
         for (mode, ssr) in std::iter::once((None, false)).chain(modes) {
             eprintln!("accessibility {mode:?} ssr={ssr} scoped={scoped}");
             let server = StaticServer::start(routes(source, policy, mode, ssr, Settings::Default));
-            for snapshot in [true, false] {
+            for (snapshot, enlarged) in [(true, false), (false, false), (false, true)] {
                 if snapshot && !ssr {
                     continue;
                 }
@@ -174,7 +175,7 @@ fn keyboard_accessibility_and_scoped_overlay_matrix() {
                     server.base_url,
                     if snapshot { "static" } else { "" }
                 ));
-                let args = json!({"scoped":scoped,"hydrated":ssr&&!snapshot,"snapshot":snapshot});
+                let args = json!({"scoped":scoped,"hydrated":ssr&&!snapshot,"snapshot":snapshot,"enlarged":enlarged});
                 let res = browser
                     .cdp
                     .eval_promise(&format!("{}({args})", include_str!("accessibility.js")))
@@ -192,8 +193,9 @@ fn keyboard_accessibility_and_scoped_overlay_matrix() {
                 if snapshot {
                     continue;
                 }
-                let (selector, expected) = if scoped {
+                let expected = if scoped {
                     require_names(&mut browser, &[("button", "Approve")]);
+                    tab_to(&mut browser, ".approve");
                     browser
                         .cdp
                         .call("Emulation.setPageScaleFactor", json!({"pageScaleFactor":2}))
@@ -203,7 +205,15 @@ fn keyboard_accessibility_and_scoped_overlay_matrix() {
                         .call("Page.getLayoutMetrics", json!({}))
                         .unwrap();
                     assert_eq!(scale["cssVisualViewport"]["scale"].as_f64(), Some(2.0));
-                    (".approve", ".count")
+                    let probe = include_str!("accessibility.js");
+                    assert_eq!(
+                        browser
+                            .cdp
+                            .eval_promise(&format!(r#"{probe}({{focus:".approve"}})"#))
+                            .unwrap(),
+                        true
+                    );
+                    ".count"
                 } else {
                     require_names(
                         &mut browser,
@@ -236,9 +246,9 @@ fn keyboard_accessibility_and_scoped_overlay_matrix() {
                     require_text(&mut browser, ".total", "Won 2");
                     tab_to(&mut browser, ".due");
                     tab_to(&mut browser, ".amount");
-                    (".save", ".submissions")
+                    tab_to(&mut browser, ".save");
+                    ".submissions"
                 };
-                tab_to(&mut browser, selector);
                 press(&mut browser, "Enter", 13);
                 wait_text(&mut browser, expected, "1");
                 if scoped {

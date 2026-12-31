@@ -21,13 +21,16 @@ app "Order review" {
     state count: number = 0;
     scoped style {
       .chip { color: #ffffff; background: #701020; }
-      .panel { position: fixed; bottom: 0; left: 0; }
+      .panel-space { min-height: 3rem; }
+      .panel { position: fixed; bottom: 4px; left: 4px; }
     }
     action approve() { set count = count + 1; }
     view in panel {
-      <section class="panel">
-        <button class="chip approve" type="button" on:click={approve()}>Approve</button>
-        <span role="status" class="count">{count}</span>
+      <section class="panel-space">
+        <div class="panel">
+          <button class="chip approve" type="button" on:click={approve()}>Approve</button>
+          <span role="status" class="count">{count}</span>
+        </div>
       </section>
     }
   }

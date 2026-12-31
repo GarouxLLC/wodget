@@ -2338,8 +2338,11 @@ claim):
     sources as ordinary diagnostics. WCAG criteria and remediation guidance
     travel with source locations. Only explicit requests promote static
     findings or enforce strict CSS. LSP and MCP return reports in memory.
-    A missing ledger is a skipped check. CLI static Web compilation runs the
-    same gates before emitting files. Browser and human results stay separate.
+    Only parse errors in reachable files prevent a ledger on an otherwise
+    checked entry. Strict CSS uses linked styles even when type checking fails.
+    Skipped checks are explicit. CLI static Web compilation runs the same
+    gates before emitting files. Report and bundle paths must be disjoint.
+    Browser and human results stay separate.
   - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
     `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
     compose native `<dialog>`/Popover/`inert`, pure actor state, roving

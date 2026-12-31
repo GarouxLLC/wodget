@@ -450,6 +450,7 @@ fn diagnose_uncached(
     };
 
     let mut semantic_checks_run = false;
+    let mut strict_css_checked = false;
     let mut checks_skipped: Vec<String> = Vec::new();
 
     if entry.is_none() {
@@ -491,6 +492,19 @@ fn diagnose_uncached(
             push_dedup_diag(&mut raw_diagnostics, diag);
         }
 
+        // Strict CSS depends on linked styles and layout, independent of the
+        // policy, type checker and flow contract. Use the compiler's validator
+        // even when a later check cannot produce a Checked program.
+        if options.strict_css
+            && link_diags_clean
+            && let Some(linked) = &maybe_linked
+        {
+            strict_css_checked = true;
+            if let Err(err) = crate::css::strict::validate_program(&linked.program) {
+                push_dedup_diag(&mut raw_diagnostics, err.locate(&linked.program.sources));
+            }
+        }
+
         if policy_raw.is_none() && has_source_files && !entry_missing_from_sources {
             let mut diag = Diagnostic::new(
                 "POLICY_MISSING",
@@ -512,17 +526,20 @@ fn diagnose_uncached(
             };
             let outcome =
                 check_program_for_ide(&linked, policy, snapshot.profile(), contract_for_check);
-            if let Some(checked) = &outcome.checked {
-                if options.strict_css
-                    && let Err(err) = crate::css::strict::validate_program(&checked.program)
-                {
-                    push_dedup_diag(&mut raw_diagnostics, err.locate(&checked.program.sources));
-                }
-                if report && !any_parse_error && link_diags_clean {
-                    let mut ledger = checked.a11y_ledger().clone();
-                    ledger.finalize_for_mode(options.require_wcag_aa);
-                    a11y_report = Some(ledger);
-                }
+            // Workspace diagnostics include other apps and unfinished buffers.
+            // Only the entry's dependency graph determines ledger eligibility.
+            if report
+                && link_diags_clean
+                && let Some(checked) = &outcome.checked
+                && linked.manifest.files.iter().all(|file| {
+                    parsed_files
+                        .get(&file.path)
+                        .is_some_and(|p| p.parse_diagnostics.is_empty())
+                })
+            {
+                let mut ledger = checked.a11y_ledger().clone();
+                ledger.finalize_for_mode(options.require_wcag_aa);
+                a11y_report = Some(ledger);
             }
             semantic_checks_run = true;
             raw_diagnostics.extend(outcome.diagnostics);
@@ -558,10 +575,11 @@ fn diagnose_uncached(
         {
             continue;
         }
+        // The parser's anonymous input name is also a legal module path.
         let file = diag
             .source
             .as_deref()
-            .filter(|s| *s != "input.ifc")
+            .filter(|s| *s != "input.ifc" || source_map.contains_key(*s))
             .unwrap_or(&default_file)
             .to_owned();
         let sf = source_map.get(&file);
@@ -573,7 +591,7 @@ fn diagnose_uncached(
                 let rfile = r
                     .source
                     .as_deref()
-                    .filter(|s| *s != "input.ifc")
+                    .filter(|s| *s != "input.ifc" || source_map.contains_key(*s))
                     .unwrap_or(&file)
                     .to_owned();
                 let rsf = source_map.get(&rfile);
@@ -681,6 +699,9 @@ fn diagnose_uncached(
         .filter(|d| d.severity == IdeSeverity::Warning)
         .count();
 
+    if options.strict_css && !strict_css_checked {
+        checks_skipped.push("strict_css".to_owned());
+    }
     if report && a11y_report.is_none() {
         checks_skipped.push("a11y_report".to_owned());
     }

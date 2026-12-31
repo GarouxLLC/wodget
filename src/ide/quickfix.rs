@@ -408,7 +408,7 @@ pub(crate) fn suggest_quick_fixes(
     // Offer a literal replacement only for an unambiguous positive tabindex.
     if diag.code == "A11Y_POSITIVE_TABINDEX"
         && let Some(source) = sources.get(&diag.file)
-        && let Some(span) = positive_tabindex(source, diag.span.start_byte)
+        && let Some(span) = positive_tabindex(source, diag.span)
     {
         fixes.push(QuickFix {
             title: "Use natural tab order (tabindex 0)".into(),
@@ -485,10 +485,11 @@ pub(crate) fn suggest_quick_fixes(
     fixes
 }
 
-fn positive_tabindex(source: &SourceFile, start: usize) -> Option<IdeSpan> {
+fn positive_tabindex(source: &SourceFile, element: IdeSpan) -> Option<IdeSpan> {
+    let start = element.start_byte;
     let tag = source
         .text()
-        .get(start..)?
+        .get(start..element.end_byte)?
         .strip_prefix('<')?
         .split_once('>')?
         .0;

@@ -1,5 +1,11 @@
 app "Sales desk" {
   layout workspace;
+  style {
+    input, button { font-size: 1rem; max-width: 100%; box-sizing: border-box; }
+    label, input { display: block; }
+    .markdown { white-space: pre-wrap; }
+    body { overflow-wrap: anywhere; }
+  }
   type Day = date;
   type Money = decimal { precision: 12; scale: 2; };
   record Deal { id: text; name: text; stage: text; }

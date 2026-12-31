@@ -75,6 +75,143 @@ const SAMPLE_CONTRACT: &str = r#"{
 }"#;
 
 #[test]
+fn accessibility_report_cannot_modify_a_managed_output() {
+    let dir = TempDir::new("report-paths");
+    fs::write(dir.path().join("app.wodget"), SAMPLE_APP).unwrap();
+    fs::write(dir.path().join("policy.json"), SAMPLE_POLICY).unwrap();
+    let compile = |command: &str, out: &str, report: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wodget"));
+        cmd.current_dir(dir.path())
+            .args([command, "app.wodget", "policy.json"]);
+        match command {
+            "compile-web-static" => {
+                cmd.arg("-");
+            }
+            "providers-compile" => {
+                cmd.args(["--target=wasm", "package.json", "approval.json"]);
+            }
+            _ => {}
+        }
+        cmd.args([out, "--a11y-report", report]).output().unwrap()
+    };
+    let publish = |report| {
+        let r = compile("compile-web-static", "site", report);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    };
+    publish("reports/site.json");
+    let index = dir.path().join("site/index.html");
+    let before = fs::read(&index).unwrap();
+    for command in [
+        "compile",
+        "compile-web",
+        "compile-web-static",
+        "compile-wasm",
+        "compile-wasm-embed",
+        "providers-compile",
+    ] {
+        for (out, report) in [
+            ("site", "./site/index.html"),
+            ("site", "reports/../site/extra.json"),
+            ("fresh", "fresh/nested/report.json"),
+            ("fresh", "fresh"),
+        ] {
+            let r = compile(command, out, report);
+            assert!(!r.status.success());
+            let error = String::from_utf8_lossy(&r.stderr);
+            assert!(
+                error.contains("outside the bundle"),
+                "{command} {report}: {error}"
+            );
+        }
+    }
+    assert!(!dir.path().join("fresh").exists());
+    assert!(!dir.path().join("site/extra.json").exists());
+    assert_eq!(fs::read(&index).unwrap(), before);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("site", dir.path().join("alias")).unwrap();
+        let r = compile("compile-web-static", "site", "alias/index.html");
+        assert!(String::from_utf8_lossy(&r.stderr).contains("outside the bundle"));
+    }
+    fs::hard_link(&index, dir.path().join("external.json")).unwrap();
+    publish("external.json");
+    assert_eq!(fs::read(&index).unwrap(), before);
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("external.json")).unwrap()).unwrap();
+    assert_eq!(ledger["tier1_static"]["violation_count"], 0);
+    publish("reports/site.json");
+}
+
+#[test]
+fn accessibility_report_tracks_the_entry_graph_and_real_input_ifc() {
+    use wodget::mcp::{McpConfig, McpServer};
+    let dir = TempDir::new("report-modules");
+    let entry = r#"app "Check" { import {Card} from "./input.ifc"; layout workspace; actor main { view { <div><h1>Heading</h1><button tabindex={7}>Entry</button><Card></Card></div> } } }"#;
+    // The two buttons deliberately start at the same byte offset.
+    let prefix = "module {export component Card {view{";
+    let module = format!(
+        "{prefix}{}{}",
+        " ".repeat(entry.find("<button").unwrap() - prefix.len()),
+        r#"<button tabindex={3}>Card</button>}}}"#
+    );
+    for (name, source) in [
+        ("app.wodget", entry),
+        ("input.ifc", &module),
+        ("policy.json", SAMPLE_POLICY),
+    ] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let mut mcp = McpServer::new(McpConfig::new(dir.path())).unwrap();
+    let mut diagnose = |files: Value| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diagnose",
+            "arguments":{"files_overlay":files,"strict_css":true,"a11y_report":true,"require_wcag_aa":true}}});
+        let reply: Value =
+            serde_json::from_str(&mcp.handle_message(&request.to_string()).unwrap()).unwrap();
+        reply["result"]["structuredContent"].clone()
+    };
+    let clean = diagnose(json!({}));
+    let unrelated = diagnose(json!({"draft.wodget":"app {"}));
+    assert_eq!(
+        clean["a11y_report"]["tier1_static"]["violation_count"], 2,
+        "{clean}"
+    );
+    assert_eq!(clean["a11y_report"], unrelated["a11y_report"]);
+    let diagnostics = unrelated["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d["file"] == "draft.wodget" && d["code"] == "PARSE")
+    );
+    for (path, source, digit) in [
+        ("app.wodget", entry, "7"),
+        ("input.ifc", module.as_str(), "3"),
+    ] {
+        let diag = diagnostics
+            .iter()
+            .find(|d| d["file"] == path && d["code"] == "A11Y_POSITIVE_TABINDEX")
+            .unwrap();
+        let edit = &diag["quick_fixes"][0]["edits"]["edits"][0];
+        assert_eq!(edit["file"], path);
+        let span = &edit["span"];
+        let range = span["start_byte"].as_u64().unwrap() as usize
+            ..span["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(&source[range], digit);
+        assert_eq!(edit["new_text"], "0");
+    }
+    let broken = diagnose(json!({"input.ifc":"module {"}));
+    assert!(broken.get("a11y_report").is_none());
+    for check in ["strict_css", "a11y_report"] {
+        assert!(
+            broken["checks_skipped"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(check)),
+            "{broken}"
+        );
+    }
+}
+
+#[test]
 fn accessibility_report_matches_cli_lsp_and_mcp() {
     use wodget::{
         lsp::{LspConfig, LspServer},
@@ -228,6 +365,30 @@ fn accessibility_report_matches_cli_lsp_and_mcp() {
         "diagnose",
         json!({"files_overlay":{"app.wodget":fixed},"strict_css":true}),
     );
+    let invalid = fixed.replace("{bump()}", "{unknown_action()}");
+    let combined = tool(
+        "diagnose",
+        json!({"files_overlay":{"app.wodget":invalid},"strict_css":true}),
+    );
+    let issues = combined["diagnostics"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["code"] == "STRICT_CSS_POSITION_FIXED"),
+        "{combined}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|d| d["severity"] == "error" && d["code"] != "STRICT_CSS_POSITION_FIXED"),
+        "{combined}"
+    );
+    fs::write(&file, &invalid).unwrap();
+    let cli = run(&["check", "app.wodget", "policy.json", "--strict-css"]);
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("STRICT_CSS_POSITION_FIXED"));
+    let summary = tool("compile_summary", json!({"strict_css":true,"target":"web"}));
+    assert_eq!(summary["error"]["code"], "STRICT_CSS_POSITION_FIXED");
+    fs::write(&file, &app).unwrap();
     assert!(
         css["diagnostics"]
             .as_array()

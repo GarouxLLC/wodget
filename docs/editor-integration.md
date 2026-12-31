@@ -17,7 +17,10 @@ For MCP, call `diagnose` with
 `{"strict_css":true,"require_wcag_aa":true,"a11y_report":true}`. The flags
 default to false. Both gates also work on `compile_summary`. The report
 is returned in memory and omitted when unavailable. Check `checks_skipped`
-before interpreting an absent report. `quick_fix` is advice. Only entries
+before interpreting an absent report. A syntax error outside the entry's
+dependency graph still appears in workspace diagnostics and leaves the
+entry's ledger available. Strict CSS runs independently of type checking
+when the layout and styles link successfully. `quick_fix` is advice. Only entries
 in `quick_fixes` carry edits. See the [evidence ledger](accessibility-evidence.md).
 
 ## Prerequisites

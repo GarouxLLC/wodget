@@ -15,8 +15,10 @@ cargo run --locked -- check fixtures/language/workflows/app.wodget fixtures/lang
 The same flags apply to `compile`, `compile-web`, `compile-web-static`,
 `compile-wasm`, `compile-wasm-embed` and the WASM provider build.
 A report alone leaves warnings as warnings. The AA gate makes static
-violations errors. When a ledger is available, the CLI writes it before
-refusing publication. Earlier errors such as failed linking can prevent
+violations errors. Keep the report outside the bundle directory, for example
+`reports/site.json` alongside `site/`. Compile commands reject overlapping
+destinations before writing either output. When a ledger is available, the
+CLI writes it before refusing publication. Earlier errors such as failed linking can prevent
 analysis. Never treat an absent report as a pass.
 
 [The protocol regression](../tests/cli_lsp_mcp.rs) compares a failing CLI
@@ -24,6 +26,10 @@ ledger with an LSP request and MCP diagnosis, checks UTF-16 position mapping,
 previews a literal tabindex correction and checks that the strict request
 does not affect ordinary diagnosis. It also checks that LSP refuses a
 report after a missed edit and uses the unsaved buffer after resynchronization.
+The editor checks strict CSS on the linked program even when type checking
+fails. Unrelated drafts keep their diagnostics without suppressing the
+entry's ledger. The regression includes an imported `input.ifc` with a
+tabindex at exactly the same offset as a different control in the entry.
 [Editor usage](editor-integration.md#accessibility-review)
 lists the options. Suggestions for labels, reading order, alternative text,
 contrast and semantics need author judgment. A tool must not invent copy,
@@ -40,7 +46,7 @@ and local synthetic inputs.
 | Scope | Observation required |
 | --- | --- |
 | [Two actors and an overlay](../fixtures/language/workflows/scoped.wodget) | Both actors use the same class with distinct computed backgrounds and white text. The panel stays fixed. Removing the explicit overlay grant must fail strict CSS. |
-| Narrow layout and enlargement | At 320 CSS pixels the controls fit without horizontal page overflow. Doubling the root font size must double each measured font size. Chromium page scale is probed separately with keyboard activation at 2×. |
+| Narrow layout and enlargement | At 320 CSS pixels, check both fixtures for horizontal overflow and clipped controls. Repeat keyboard workflows with doubled text. Check focus outlines, viewport bounds and hit testing at nine points per focused control. At 2× Chromium page scale, check the focused overlay button again and activate it. |
 | [L2 sales desk](../fixtures/language/workflows/app.wodget) | Tab to search, filter to Aster, activate the win action, inspect the regrouped totals, reach both invoice controls and save the receipt. Check computed accessible names and text in the Chromium accessibility tree. |
 | [Hydration](../crates/wodget-ssr/tests/css_wcag_ssr_browser.rs) | Check computed styles, confirmation and rejection, actor fallback, sibling order and disposal on both isolated protocols. Observe actual insertions, including transient nodes, and require each post-confirmation update once. |
 | [Deferred writes](../crates/wodget-ssr/tests/support/live-writes.js) | Run the staged command and queue sources against a connected DOM. Rapid role and text changes publish only final values. Check rollback, disposal and identical writes. This focused test supplies its own surrounding host. |
