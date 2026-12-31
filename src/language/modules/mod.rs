@@ -353,12 +353,18 @@ fn resolve_relative_path(importer: &str, specifier: &str) -> Result<String, Diag
     Ok(parts.join("/"))
 }
 /// Parse dependency specifiers for the separately owned filesystem loader.
+/// Package selection is checked during linking. A syntax-only inventory must
+/// still see ordinary imports in an entry with a standard package prelude.
 pub fn dependencies(source: &str) -> Result<Vec<String>, Diagnostic> {
-    Ok(parser::parse_unit(source)?
-        .imports
-        .into_iter()
-        .map(|i| i.path)
-        .collect())
+    let unit = match parser::parse_unit(source) {
+        Err(err) if err.code == "STD_MANIFEST" => {
+            let mut entry = source.to_owned();
+            super::stdlib::lower_entry(&mut entry)?;
+            parser::parse_unit(&entry)?
+        }
+        result => result?,
+    };
+    Ok(unit.imports.into_iter().map(|i| i.path).collect())
 }
 
 /// Link supplied UTF-8 sources. Unreachable files are not read, parsed or emitted.
