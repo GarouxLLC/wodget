@@ -1,0 +1,44 @@
+app "Select notes" {
+  layout workspace;
+  record PickOptions { multiple:bool; }
+  record Row { selection_id:text; file:local::file; name:text; size:number; }
+  record Empty {}
+  capability choose_notes mutation(PickOptions) -> list<Row>;
+  capability release_note mutation(local::file) -> Empty;
+  actor main {
+    uses choose_notes,release_note;
+    state rows:list<Row>=[];
+    state message:text="No files selected";
+    action picked(result:outcome<list<Row>>) {
+      match(result) {
+        Returned(items)=>{ set rows=items; set message="Selection updated"; }
+        Failed(problem)=>{ set message="Selection failed"; }
+        Cancelled=>{ set message="Selection cancelled"; }
+        Unknown(receipt)=>{ set message="Check selection"; }
+      }
+    }
+    action remove(id:text) concurrency drop lifetime actor {
+      match(find(rows,row=>row.selection_id==id)){
+        None=>{ set message="File unavailable"; }
+        Some(row)=>{
+          await settled result=release_note(row.file);
+          match(result){
+            Returned(info)=>{set rows=filter(rows,r=>r.selection_id!=id); set message="File removed"; }
+            Failed(problem)=>{set message="Remove failed"; }
+            Cancelled=>{set message="Remove cancelled"; }
+            Unknown(receipt)=>{set message="Check selection"; }
+          }
+        }
+      }
+    }
+    view {
+      <div>
+        <button type="button" activate:click={choose_notes(PickOptions{multiple:true})} on:activation={picked(event)}>Choose notes</button>
+        {#each map(rows,r=>r.selection_id) as id key id}
+          <button type="button" on:click={remove(id)}>Remove</button>
+        {/each}
+        <p role="status">{message}</p>
+      </div>
+    }
+  }
+}

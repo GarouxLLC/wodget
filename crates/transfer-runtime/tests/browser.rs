@@ -19,12 +19,21 @@ use transfer_runtime::*;
 fn browser_handshake() {
     // Separate the SES policy and stay within the driver's per-page input cap.
     let (ses, static_policy) = ALL.split_at(1);
-    run(ses);
+    run(ses, false);
     for group in static_policy.chunks(2) {
-        run(group);
+        run(group, false);
     }
 }
-fn run(paths: &[Path]) {
+#[test]
+#[ignore = "explicit Chromium native picker suite"]
+fn native_selection() {
+    let (ses, others) = ALL.split_at(1);
+    run(ses, true);
+    for group in others.chunks(2) {
+        run(group, true);
+    }
+}
+fn run(paths: &[Path], native: bool) {
     let ses = paths == [Path::WebSes];
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = here.join("../../test-output").join(format!(
@@ -41,18 +50,55 @@ fn run(paths: &[Path]) {
     let mut files = BTreeMap::new();
     let mut pins = vec![];
     for &path in paths {
-        for (case, src) in [
-            ("upload", UPLOAD.to_string()),
-            ("local", LOCAL.into()),
-            ("hooks", LOCAL.into()),
-            ("alias", aliases()),
-            ("large", oversize()),
-        ] {
+        let cases = if native {
+            vec![
+                (
+                    "rows",
+                    include_str!("../../../docs/t2-selection.wodget.txt").to_owned(),
+                ),
+                ("single", UPLOAD.into()),
+                (
+                    "fallback",
+                    include_str!("../../../docs/t2-selection.wodget.txt").to_owned(),
+                ),
+            ]
+        } else {
+            vec![
+                ("upload", UPLOAD.to_string()),
+                ("local", LOCAL.into()),
+                ("hooks", LOCAL.into()),
+                ("alias", aliases()),
+                ("large", oversize()),
+            ]
+        };
+        for (case, src) in cases {
             if case == "large" && path != Path::Immediate {
                 continue;
             }
             let i = pins.len();
-            let (p, image) = package(path, module, &src);
+            let (source, policy, plan, approval) = if native && case != "single" {
+                let p = wodget::parser::parse(&src).unwrap();
+                let policy = include_str!("../../../docs/t2-selection.policy.json");
+                let plan = include_str!("../../../docs/t2-selection.plan.json");
+                let approval = include_str!("../../../docs/t2-selection.fixture.json");
+                (p, policy, plan.to_string(), approval.to_owned())
+            } else {
+                fixture(&src)
+            };
+            let d = Deployment {
+                actor: 0,
+                path,
+                slots: vec!["main".into()],
+                module,
+            };
+            let (p, image) = if case == "single" {
+                package(path, module, &src)
+            } else if native {
+                d.reviewed_image(&source, policy, &plan, &approval).unwrap()
+            } else {
+                d.reviewed_simulation(&source, policy, &plan, &approval)
+                    .unwrap()
+            };
             let ssr = p.ssr(&image).unwrap();
             pins.push(serde_json::json!({"case":case,"ssr":ssr,"pins":{"path":path,"module":module,"image":p.image,"shell":p.shell,"plan":p.plan,"ir":p.ir,"program":p.program,"csp":p.csp,
             "epoch":i+1,"instance":1,"generation":1,"session":1,"revision":1,"namespace":i+1}}));
@@ -71,6 +117,17 @@ fn run(paths: &[Path]) {
         ),
     );
     files.insert(
+        "/picker.css".into(),
+        ("text/css", PICKER_CSS.as_bytes().to_vec()),
+    );
+    files.insert(
+        "/selection.mjs".into(),
+        (
+            "text/javascript",
+            include_bytes!("common/selection.mjs").to_vec(),
+        ),
+    );
+    files.insert(
         "/pins".to_string(),
         ("application/json", serde_json::to_vec(&pins).unwrap()),
     );
@@ -80,6 +137,14 @@ fn run(paths: &[Path]) {
         (
             "text/html",
             include_str!("common/browser.html")
+                .replace(
+                    "SSR_CONTENT",
+                    if native {
+                        pins[0]["ssr"].as_str().unwrap()
+                    } else {
+                        ""
+                    },
+                )
                 .replace(
                     "CSP_POLICY",
                     csp(if ses { Path::WebSes } else { Path::WebStatic }),
@@ -115,34 +180,48 @@ fn run(paths: &[Path]) {
     );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
+    let files = std::sync::Arc::new(files);
     std::thread::spawn(move || {
         for incoming in listener.incoming().take(160) {
             let Ok(mut s) = incoming else { break };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(&s);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                continue;
-            }
-            let key = line.split_whitespace().nth(1).unwrap_or("");
-            for l in reader.lines().take(80) {
-                if l.unwrap_or_default().is_empty() {
-                    break;
+            let files = files.clone();
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&s);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    return;
                 }
-            }
-            if let Some((mime, body)) = files.get(key) {
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                let _ = s.write_all(body);
-            } else {
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                );
-            }
+                let key = line.split_whitespace().nth(1).unwrap_or("");
+                for l in reader.lines().take(80) {
+                    if l.unwrap_or_default().is_empty() {
+                        break;
+                    }
+                }
+                if let Some((mime, body)) = files.get(key) {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    if native && key == "/" {
+                        // Stream the inert shell and SSR first. No live control
+                        // can be created until the adopting module runs.
+                        let end = body.windows(7).position(|w| w == b"</main>").unwrap() + 7;
+                        let _ = s.write_all(&body[..end]);
+                        let _ = s.flush();
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = s.write_all(&body[end..]);
+                    } else {
+                        let _ = s.write_all(body);
+                    }
+                } else {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    );
+                }
+            });
         }
     });
     let browser = std::env::var_os("BROWSER_BIN")
@@ -177,7 +256,11 @@ fn run(paths: &[Path]) {
         .stderr(fs::File::create(root.join("stderr.log")).unwrap())
         .spawn()
         .unwrap();
-    let result = browser_driver::collect(&root, false, &url, false, (960, 720));
+    let result = if native {
+        browser_driver::collect_picker(&root, &url)
+    } else {
+        browser_driver::collect(&root, false, &url, false, (960, 720))
+    };
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > Duration::from_secs(8) {
@@ -186,7 +269,48 @@ fn run(paths: &[Path]) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let dom = result.unwrap();
+    let dom = result.unwrap_or_else(|e| panic!("{paths:?} at {}: {e}", root.display()));
     fs::write(root.join("result.html"), &dom).unwrap();
+    if native {
+        println!(
+            "Helper {} bytes, shell {}, loader {}, CSS {}. {}",
+            fs::metadata(here.join("target/wasm32-unknown-unknown/release/transfer_runtime.wasm"))
+                .unwrap()
+                .len(),
+            SHELL.len(),
+            LOADER.len(),
+            PICKER_CSS.len(),
+            dom.split("<pre>")
+                .nth(1)
+                .unwrap_or("")
+                .split("</pre>")
+                .next()
+                .unwrap_or("")
+        );
+        let network = fs::read_to_string(root.join("network.json")).unwrap();
+        let requests: Vec<serde_json::Value> = serde_json::from_str(&network).unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let path = request["url"].as_str().unwrap().strip_prefix(&url).unwrap();
+            assert_eq!(request["method"], "GET");
+            assert!(
+                matches!(
+                    path,
+                    "" | "picker.css"
+                        | "test.mjs"
+                        | "selection.mjs"
+                        | "bootstrap.mjs"
+                        | "ses.js"
+                        | "pins"
+                        | "helper"
+                        | "shell.mjs"
+                        | "favicon.ico"
+                ) || path
+                    .strip_prefix("image")
+                    .is_some_and(|s| s.parse::<usize>().is_ok()),
+                "unexpected request"
+            );
+        }
+    }
     assert!(dom.contains("data-test-result=\"pass\""), "{dom}");
 }

@@ -42,6 +42,10 @@ async function main(){
   const plans=await (await fetch("/pins")).json(),module=await (await fetch("/helper")).arrayBuffer();
   const pdf={name:"example.pdf",media:"application/pdf",bytes:4};
   const note={name:"example.txt",media:"text/plain",bytes:4};
+  if(plans[0].case==="rows"){
+    const {selection}=await import("/selection.mjs");
+    return selection({plans,module,root,out,bootstrap,applyFrame,assert,rejects,data});
+  }
   for(const [i,{pins,ssr,case:mode}] of plans.entries()){
     const label=document.querySelector("pre");
     label.textContent=pins.path+" "+mode;

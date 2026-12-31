@@ -7,6 +7,24 @@ use crate::{
     values::Scalar,
 };
 
+/// Called only for an explicit selection-v1 grant after exact source/policy
+/// matching. The ordinary host adapter never obtains a file capability.
+pub(crate) fn picker_schema(
+    input: Option<&std::collections::BTreeMap<String, String>>,
+    row: &std::collections::BTreeMap<String, String>,
+    file: &str,
+) -> bool {
+    input.is_some_and(|r| r.len() == 1 && r.get("multiple").is_some_and(|t| t == "bool"))
+        && row.get(file).is_some_and(|s| s == "local::file")
+        && row.iter().all(|(k, v)| {
+            k == file
+                || matches!(
+                    (k.as_str(), v.as_str()),
+                    ("size", "number") | ("selection_id" | "name" | "media_type", "text")
+                )
+        })
+}
+
 /// Some(true) observes the whole printed document; Some(false) only the input.
 pub(crate) fn observation(binding: &Binding, kind: OperationKind) -> Option<bool> {
     if binding.transport != Transport::Host

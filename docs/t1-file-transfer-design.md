@@ -268,9 +268,10 @@ ticket bound to that commit and its predecessor. Process teardown as bounded ste
   when required. Open and reset the native input, report trusted event facts,
   hold File objects, issue the approved request with the original File,
   abort and dispose. Keep destination selection, metadata acceptance,
-  descriptor decoding, error classification and charging in Rust. In T2
-  measure the helper and browser asset size, input-task latency, held bytes
-  and the build delta for an app with no transfers.
+  descriptor decoding, error classification and charging in Rust.
+  [T2 measurements](t2-selection.md) cover the helper and browser asset
+  size, input-task latency, held bytes and the build delta for an app
+  with no transfers.
 
 The picker must run during [transient activation](https://developer.mozilla.org/en-US/docs/Web/API/HTMLInputElement/showPicker).
 A browser can report [cancel on reselection](https://developer.mozilla.org/en-US/docs/Web/API/HTMLInputElement/cancel_event).

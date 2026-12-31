@@ -5,7 +5,9 @@ The [opt-in adapter](../crates/transfer-runtime/src/lib.rs) connects the
 The earlier ee089bf experiment was reopened because a separately supplied
 projection and host-chosen arguments could pass its tests. This revision
 executes the checked selection handler, click action and continuation. It
-uses synthetic input. Ordinary builds still reject `local::file`.
+uses synthetic input through `reviewed_simulation`. The
+[T2 extension](t2-selection.md) uses `reviewed_image` for native input.
+Ordinary builds still reject `local::file`.
 
 ## T1.4a · Checked author execution
 
@@ -55,8 +57,8 @@ whole-field assignments and settled awaits. The picker and click controls
 are represented by checked bindings. Full UI, save activation, generic
 response schemas, provider-neutral resolutions and arbitrary Wodget
 programs are outside the trial. The physical picker and accessible controls
-belong to T2. Provider IO starts at T3. There is no browser file access,
-signed descriptor, transport, provider installation or durable storage here.
+belong to T2. Provider IO starts at T3. The simulation performs no browser
+file access, transport, provider installation or durable storage.
 
 ## T1.4b · Recovery and cleanup
 
@@ -88,7 +90,8 @@ scripts. SES uses its evaluation profile. Static Web and the VM paths permit
 WebAssembly compilation without general JavaScript evaluation. Additional
 HTTP policy and the bootstrap itself remain deployment responsibilities.
 
-Header schema 3 binds transfer ABI 2, the compiled program digest (including
+Header schema 3 now binds transfer ABI 3 (ABI 2 before T2), the
+compiled program digest (including native or simulated input mode and
 the resolved source identity), owner slot order, binding, plan, shell,
 renderer, CSP profile and helper. The transfer checker emits IR 62 for
 explicit operation grants. Neutral transfer IR 63 is reserved and rejected

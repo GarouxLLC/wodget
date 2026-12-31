@@ -4,7 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub const ABI: u32 = 2;
+pub const ABI: u32 = 3;
 pub const LOADER: &str = include_str!("../assets/bootstrap.mjs");
 pub(crate) const PROJECTION: &str = include_str!("../assets/projection.js");
 pub fn csp(path: Path) -> &'static str {
@@ -14,7 +14,12 @@ pub fn csp(path: Path) -> &'static str {
         include_str!("../assets/static.csp").trim()
     }
 }
-pub const SHELL: &str = include_str!("../assets/transfer.mjs");
+pub const SHELL: &str = concat!(
+    include_str!("../assets/picker.mjs"),
+    "\n",
+    include_str!("../assets/transfer.mjs")
+);
+pub const PICKER_CSS: &str = include_str!("../assets/picker.css");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Path {
@@ -70,6 +75,26 @@ impl Deployment {
         plan: &str,
         approval: &str,
     ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
+        self.compile(program, policy, plan, approval, true)
+    }
+    /// Separate, pinned test deployment. It cannot open native inputs.
+    pub fn reviewed_simulation(
+        self,
+        program: &wodget::ast::Program,
+        policy: &str,
+        plan: &str,
+        approval: &str,
+    ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
+        self.compile(program, policy, plan, approval, false)
+    }
+    fn compile(
+        self,
+        program: &wodget::ast::Program,
+        policy: &str,
+        plan: &str,
+        approval: &str,
+        native: bool,
+    ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
         let reviewed =
             wodget::language::transfer::reviewed_program(program, policy, plan, approval)?;
         let bad = |_| {
@@ -80,7 +105,8 @@ impl Deployment {
                 0,
             )
         };
-        let code = lower::compile(program, &reviewed).map_err(bad)?;
+        let mut code = lower::compile(program, &reviewed).map_err(bad)?;
+        code.picker_ui.native = native;
         let renderer = lower::renderer(&self).map_err(bad)?;
         let binding = reviewed.binding;
         let mut pins = Pins {

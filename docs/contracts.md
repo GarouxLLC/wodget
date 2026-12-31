@@ -14,6 +14,16 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T2 native selection.** The [reviewed picker](t2-selection.md) is
+  available only on the explicitly paired native path. Bind the actor,
+  current live button, gesture and exact policy before opening the input.
+  The browser privately retains files. Rust admits bounded metadata,
+  computes peak charges and checks live row identity at release. Commit
+  the complete batch or preserve the prior generation. End pending
+  selection on cancellation, dismissal, timeout or teardown. Acknowledge
+  disposal after removing the physical reference. Grant no read, upload,
+  save or server authority through selection alone.
+
 - **T1.4 runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
   lowers reviewed actions and text expressions into a pinned Rust program.
   The trusted bootstrap checks the CSP profile and loads the shell with
@@ -21,8 +31,8 @@ noninterference claim.
   renderer and module pairing. Local values stay outside portable frames.
   Single-use acknowledgements gate candidate retention and segment release.
   Recovery and retirement preserve host evidence. Closing stops admission
-  while bounded cleanup continues. Synthetic inputs only. General transfer
-  emission, physical IO and provider authorization remain disabled.
+  while bounded cleanup continues. The simulation path remains separate
+  from native selection. General emission and provider IO remain disabled.
 
 - **T1.3 transfer decisions.** The [pure broker](t1-transfer-lifecycle.md#rust-decision-interface)
   accepts typed host facts and immutable reviewed bindings. Picker delivery

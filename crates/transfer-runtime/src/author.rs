@@ -7,6 +7,7 @@ use std::collections::BTreeMap as Map;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Program {
     pub schema: u32,
+    pub picker_ui: picker::Config,
     pub source: Digest,
     pub initial: Map<String, Expr>,
     pub actions: Map<String, Vec<Op>>,
@@ -34,6 +35,8 @@ pub(crate) enum Expr {
     Local(String),
     Pending(String),
     Field(Box<Expr>, String),
+    Compare(Box<Expr>, Box<Expr>, bool),
+    Filter(Box<Expr>, String, Box<Expr>),
     Find(Box<Expr>, String, Box<Expr>),
     Has(Box<Expr>),
     Not(Box<Expr>),
@@ -198,7 +201,15 @@ impl Expr {
                 };
                 r.remove(k).ok_or(Error::Render)?
             }
-            Self::Find(x, key, cond) => {
+            Self::Compare(x, y, equal) => {
+                let (Value::Text(a), Value::Text(b)) = (eval(x)?, eval(y)?) else {
+                    return Err(Error::Render);
+                };
+                Value::Bool((a == b) == *equal)
+            }
+            Self::Find(x, key, cond) | Self::Filter(x, key, cond) => {
+                let filter = matches!(self, Self::Filter(..));
+                let mut kept = Vec::new();
                 let Value::List(items) = eval(x)? else {
                     return Err(Error::Render);
                 };
@@ -206,10 +217,17 @@ impl Expr {
                 for v in items {
                     env.insert(key.clone(), v.clone());
                     if cond.eval(state, &env, pending)?.boolean()? {
-                        return Ok(v);
+                        if !filter {
+                            return Ok(v);
+                        }
+                        kept.push(v);
                     }
                 }
-                Value::Null
+                if filter {
+                    Value::List(kept)
+                } else {
+                    Value::Null
+                }
             }
             Self::Match(x, arms) => {
                 let (expr, env) = eval(x)?.bind(arms, locals)?;

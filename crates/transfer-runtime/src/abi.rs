@@ -1,6 +1,6 @@
 //! One private helper instance per installed owner. The embedding keeps the
 //! exports, frame numbers, slot table and buffer out of actor compartments.
-//! No generic JSON decoding of local values. T2/T3 supply physical IO adapters.
+//! No generic JSON decoding of local values. The native picker mirrors an ordered, private File table.
 use super::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -45,6 +45,11 @@ enum Input {
         rows: Vec<InputRow>,
     },
     Fail,
+    Dismiss,
+    Remove {
+        id: String,
+    },
+    Dropped,
     Begin {
         action: String,
     },
@@ -63,6 +68,10 @@ struct Host {
     runtime: Session,
     caller: Caller,
     picker: Option<Ticket>,
+    // The browser mirrors this order. A transient disposal index never
+    // identifies a file to an actor or authorizes any operation.
+    held: Vec<File>,
+    dropping: Option<File>,
     action: Option<Ticket>,
     cursor: u64,
     pending: Option<Key>,
@@ -84,6 +93,11 @@ impl Host {
                 .filter(|_| predecessor == self.cursor)
                 .ok_or(Error::Stale)
         };
+        let native = rt.program.picker_ui.native;
+        let mounting = matches!(input, Input::Mount);
+        if self.dropping.is_some() && !matches!(input, Input::Dropped) {
+            return Err(Error::Busy);
+        }
         let phase = match input {
             Input::Recover => "recovery",
             Input::Resume => "resumed",
@@ -131,7 +145,19 @@ impl Host {
                     adopted: rt.adopted(),
                 },
             )?,
-            Input::Offer { rows } => {
+            Input::Dropped => {
+                let f = self.dropping.take().ok_or(Error::Stale)?;
+                rt.acknowledge_cleanup(now, Event::Dropped(f))?;
+                Turn::plain(Delta::default())
+            }
+            Input::Dismiss => rt.turn(c, now, Event::Dismiss(self.picker.ok_or(Error::Stale)?))?,
+            Input::Remove { id } => rt.remove(c, now, &id)?,
+            Input::Offer { mut rows } => {
+                if native {
+                    for row in rows.iter_mut().take(8) {
+                        row.name = display_name(&row.name);
+                    }
+                }
                 let candidates = rows
                     .iter()
                     .take(9)
@@ -171,13 +197,23 @@ impl Host {
             mut settled,
         } = turn;
         let mut cursor = None;
+        let mut drop_index = None;
+        let mut admitted = 0;
         let mut status = match delta.command {
             Some(Command::Open(t)) => {
                 self.picker = Some(t);
                 "open"
             }
             Some(Command::Dispose(f)) => {
-                rt.acknowledge_cleanup(now, Event::Dropped(f))?;
+                if native {
+                    if let Some(i) = self.held.iter().position(|v| *v == f) {
+                        self.held.remove(i);
+                        drop_index = Some(i);
+                    }
+                    self.dropping = Some(f);
+                } else {
+                    rt.acknowledge_cleanup(now, Event::Dropped(f))?;
+                }
                 "disposed"
             }
             Some(Command::Abort(t)) => {
@@ -196,7 +232,13 @@ impl Host {
                 Observation::Selection(_, out) => {
                     self.picker = None;
                     match out {
-                        Selection::Candidate(_) => "candidate",
+                        Selection::Candidate(rows) => {
+                            if native {
+                                admitted = rows.len();
+                                self.held.extend(rows.into_iter().map(|r| r.file));
+                            }
+                            "candidate"
+                        }
                         Selection::Failed(_) => "failed",
                         Selection::Cancelled => "cancelled",
                     }
@@ -230,14 +272,37 @@ impl Host {
                 }
             };
         }
-        let frame=batch.map(|b|{
- self.pending=Some(b.key);
- json!({"key":b.key.serial,"count":b.count,"bytes":b.bytes,"status":if rt.view.is_none(){Some(b.text)}else{None}})
- });
-        serde_json::to_vec(
-            &json!({"status":status,"frame":frame,"cursor":cursor,"deadline":rt.deadline(),
- "live":rt.adopted(),"closed":rt.closed,"evidence":settled.map(evidence),"phase":phase}),
-        )
+        let frame = batch.map(|b| {
+            self.pending = Some(b.key);
+            json!({
+                "key": b.key.serial,
+                "count": b.count,
+                "bytes": b.bytes,
+                "status": if rt.view.is_none() { Some(b.text) } else { None }
+            })
+        });
+        let config = (mounting && native).then_some(&rt.program.picker_ui);
+        let rows = if native && rt.adopted() && !rt.closed {
+            rt.selected(c)?
+        } else {
+            vec![]
+        };
+        let allowed = rt.adopted()
+            && rt
+                .program
+                .enabled(
+                    &rt.program.disabled,
+                    &rt.state,
+                    rt.saved.as_ref().map(|s| s.action.as_str()),
+                )
+                .is_ok();
+        serde_json::to_vec(&json!({
+            "config": config, "selected": rows, "enabled": allowed,
+            "dropIndex": drop_index, "admitted": admitted, "heldBytes": rt.usage().bytes,
+            "status": status, "frame": frame, "cursor": cursor, "deadline": rt.deadline(),
+            "live": rt.adopted(), "closed": rt.closed,
+            "evidence": settled.map(evidence), "phase": phase
+        }))
         .map_err(|_| Error::Closed)
     }
 }
@@ -301,6 +366,8 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
         runtime,
         caller,
         picker: None,
+        held: vec![],
+        dropping: None,
         action: None,
         pending: None,
         cursor: 0,

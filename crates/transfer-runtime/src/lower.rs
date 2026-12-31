@@ -42,6 +42,17 @@ fn expr(e: &ir::Expr) -> Result<Expr> {
             binding,
             body,
         } if name == "find" => Expr::Find(sub(items)?, binding.clone(), sub(body)?),
+        K::Transform {
+            name,
+            items,
+            binding,
+            body,
+        } if name == "filter" => Expr::Filter(sub(items)?, binding.clone(), sub(body)?),
+        K::Binary(op @ (ast::BinaryOp::Equal | ast::BinaryOp::NotEqual), x, y)
+            if x.ty == ast::Type::Text && y.ty == ast::Type::Text =>
+        {
+            Expr::Compare(sub(x)?, sub(y)?, matches!(op, ast::BinaryOp::Equal))
+        }
         K::Match { value, arms } => Expr::Match(
             sub(value)?,
             arms.iter().map(|a| arm(a, expr)).collect::<Result<_>>()?,
@@ -92,10 +103,69 @@ fn block(xs: &[ir::Statement]) -> Result<Vec<Op>> {
 fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> {
     for n in nodes {
         match n {
+            ir::Node::Each {
+                items,
+                key,
+                name,
+                children,
+                ..
+            } => {
+                // Only a keyed, public selection_id may reach the remove button.
+                let ir::ExprKind::Transform {
+                    name: transform,
+                    binding,
+                    body,
+                    items: source,
+                } = &items.kind
+                else {
+                    return Err(Error::Pairing);
+                };
+                let Expr::Field(row, field) = expr(body)? else {
+                    return Err(Error::Pairing);
+                };
+                let [
+                    ir::Node::Element {
+                        tag,
+                        events,
+                        dynamic,
+                        binding: None,
+                        ..
+                    },
+                ] = children.as_slice()
+                else {
+                    return Err(Error::Pairing);
+                };
+                let event = events.get("click").ok_or(Error::Pairing)?;
+                let [arg] = event.arguments.as_slice() else {
+                    return Err(Error::Pairing);
+                };
+                let Expr::State(state) = expr(source)? else {
+                    return Err(Error::Pairing);
+                };
+                if transform != "map"
+                    || field != "selection_id"
+                    || !matches!(*row,Expr::Local(ref k) if k==binding)
+                    || !matches!(expr(key)?,Expr::Local(ref k) if k==name)
+                    || !matches!(expr(arg)?,Expr::Local(ref k) if k==name)
+                    || tag != "button"
+                    || events.len() != 1
+                    || event.activation.is_some()
+                    || !dynamic.is_empty()
+                    || p.picker_ui.remove.is_some()
+                {
+                    return Err(Error::Pairing);
+                }
+                p.picker_ui.remove = Some(picker::Removal {
+                    action: event.action.clone(),
+                    parameter: String::new(),
+                    state,
+                });
+            }
             ir::Node::Fragment { children, .. } => visit(children, p, save)?,
             ir::Node::Element {
                 tag,
                 events,
+                children,
                 dynamic,
                 binding: None,
                 ..
@@ -114,6 +184,16 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                             {
                                 return Err(Error::Pairing);
                             }
+                            let [ir::Node::Text { value }] = children.as_slice() else {
+                                return Err(Error::Pairing);
+                            };
+                            let Expr::Text(label) = expr(value)? else {
+                                return Err(Error::Pairing);
+                            };
+                            if label.trim().is_empty() {
+                                return Err(Error::Pairing);
+                            }
+                            p.picker_ui.label = label;
                             p.handler = event.action.clone();
                             p.disabled = guard.clone();
                         } else if Some(a.operation.as_str()) != save {
@@ -156,6 +236,16 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
         digest(&serde_json::to_vec(&(src, &r.actions, &r.views)).map_err(|_| Error::Pairing)?);
     let mut p = Program {
         schema: r.schema_version,
+        picker_ui: picker::Config {
+            native: true,
+            label: String::new(),
+            multiple: picker.multiple,
+            media: picker.media_types.clone(),
+            max_file: picker.file_bytes,
+            max_files: b.limits.files,
+            max_bytes: b.limits.bytes,
+            remove: None,
+        },
         source,
         initial: src.actors[0]
             .state
@@ -188,6 +278,24 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
             && (!a.parameters.is_empty() || !b.actions.contains_key(&a.name))
         {
             return Err(Error::Pairing);
+        }
+        if let Some(remove) = &mut p.picker_ui.remove
+            && remove.action == a.name
+        {
+            let [param] = a.parameters.as_slice() else {
+                return Err(Error::Pairing);
+            };
+            let Some(release) = &p.release else {
+                return Err(Error::Pairing);
+            };
+            if param.ty != ast::Type::Text
+                || !picker.row_ids
+                || p.clicks.contains_key(&a.name)
+                || !matches!(b.actions.get(&a.name).map(Vec::as_slice),Some([op]) if op==release)
+            {
+                return Err(Error::Pairing);
+            }
+            remove.parameter = param.name.clone();
         }
         p.actions.insert(a.name.clone(), block(&a.body)?);
     }

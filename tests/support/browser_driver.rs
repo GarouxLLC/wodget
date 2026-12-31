@@ -37,6 +37,7 @@ struct Socket {
     // Never record headers, cookies, credentials or request/response bodies.
     network: Option<Vec<Value>>,
     network_bytes: usize,
+    chooser: Option<u64>,
     effects: Option<Vec<Value>>,
     effect_bytes: usize,
 }
@@ -71,6 +72,7 @@ impl Socket {
             next: 0,
             network: None,
             network_bytes: 0,
+            chooser: None,
             effects: None,
             effect_bytes: 0,
         })
@@ -143,6 +145,9 @@ impl Socket {
         )?)?;
         loop {
             let response = self.receive().map_err(|e| format!("CDP {method}: {e}"))?;
+            if response["method"] == "Page.fileChooserOpened" {
+                self.chooser = response["params"]["backendNodeId"].as_u64();
+            }
             if let (true, Some(network)) = (
                 response["method"] == "Network.requestWillBeSent",
                 &mut self.network,
@@ -273,7 +278,7 @@ pub fn collect(
     dark: bool,
     viewport: (u16, u16),
 ) -> Result<String, Error> {
-    collect_with_options(root, capture, url, dark, viewport, 1.0, false)
+    collect_with_options(root, capture, url, dark, viewport, 1.0, (false, false))
 }
 
 #[allow(dead_code)]
@@ -292,7 +297,7 @@ pub fn collect_with_zoom(
         dark,
         viewport,
         device_scale_factor,
-        false,
+        (false, false),
     )
 }
 
@@ -308,7 +313,15 @@ pub fn collect_with_network(
     viewport: (u16, u16),
     observe_network: bool,
 ) -> Result<String, Error> {
-    collect_with_options(root, capture, url, dark, viewport, 1.0, observe_network)
+    collect_with_options(
+        root,
+        capture,
+        url,
+        dark,
+        viewport,
+        1.0,
+        (observe_network, false),
+    )
 }
 
 fn evaluation_navigated(error: &str) -> bool {
@@ -317,6 +330,27 @@ fn evaluation_navigated(error: &str) -> bool {
     })
 }
 
+/// Intercept the real native chooser only in the dedicated loopback suite.
+/// Fixture names and bytes are fixed by Rust. The page cannot supply paths.
+#[allow(dead_code)]
+pub fn collect_picker(root: &Path, url: &str) -> Result<String, Error> {
+    if !url.starts_with("http://127.0.0.1:") {
+        return Err("picker fixture origin".into());
+    }
+    let dir = root.join("synthetic");
+    fs::create_dir(&dir)?;
+    for (name, len) in [
+        ("note.txt", 4),
+        ("second.txt", 8),
+        ("exact.txt", 65536),
+        ("over.txt", 65537),
+        ("invalid.png", 8),
+        ("test.pdf", 4),
+    ] {
+        fs::write(dir.join(name), vec![b'x'; len])?;
+    }
+    collect_with_options(root, false, url, false, (960, 720), 1.0, (true, true))
+}
 fn collect_with_options(
     root: &Path,
     capture: bool,
@@ -324,7 +358,7 @@ fn collect_with_options(
     dark: bool,
     viewport: (u16, u16),
     device_scale_factor: f64,
-    observe_network: bool,
+    (observe_network, picker): (bool, bool),
 ) -> Result<String, Error> {
     let start = Instant::now();
     let active = root.join("profile/DevToolsActivePort");
@@ -376,7 +410,26 @@ fn collect_with_options(
         socket.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))?;
         socket.call("DOMStorage.enable", json!({}))?;
     }
+    if picker {
+        socket.call(
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled":true}),
+        )?;
+    }
+    let loopback = url.starts_with("http://127.0.0.1:");
+    if loopback {
+        // Allow a cold renderer to start on loaded CI hosts. Keep the
+        // ordinary per-command limit for the actual interaction sequence.
+        socket
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(30)))?;
+    }
     socket.call("Page.navigate", json!({"url":url}))?;
+    if loopback {
+        socket
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
     let mut key_requests = 0;
     let mut current_motion = "no-preference".to_owned();
     let mut current_media = "".to_owned();
@@ -404,6 +457,35 @@ fn collect_with_options(
             .to_owned();
         if dom.contains("data-test-result=\"pass\"") || dom.contains("data-test-result=\"fail\"") {
             break dom;
+        }
+        if picker && let Some(node) = socket.chooser.take() {
+            let request=socket.call("Runtime.evaluate",json!({"expression":"document.documentElement.dataset.testFiles","returnByValue":true}))?;
+            let names: &[&str] = match request["result"]["value"].as_str() {
+                Some("two") => &["note.txt", "second.txt"],
+                Some("same") => &["note.txt", "note.txt"],
+                Some("one") => &["note.txt"],
+                Some("exact") => &["exact.txt"],
+                Some("peak") => &["exact.txt", "exact.txt"],
+                Some("over") => &["over.txt"],
+                Some("mixed") => &["note.txt", "invalid.png"],
+                Some("pdf") => &["test.pdf"],
+                Some("hold") => &[],
+                _ => return Err("unexpected native file chooser".into()),
+            };
+            if !names.is_empty() {
+                let files: Vec<_> = names
+                    .iter()
+                    .map(|name| root.join("synthetic").join(name))
+                    .collect();
+                socket.call(
+                    "DOM.setFileInputFiles",
+                    json!({"backendNodeId":node,"files":files}),
+                )?;
+            }
+            socket.call(
+                "Runtime.evaluate",
+                json!({"expression":"delete document.documentElement.dataset.testFiles"}),
+            )?;
         }
         // Bounded native keyboard input requested by isolated test pages only.
         if dom.contains("data-test-media=") {

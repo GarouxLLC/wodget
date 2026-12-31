@@ -1,5 +1,7 @@
 // Classic script so the SRI-checked element owns its exact installer.
 (()=>{
+const nativePicker = document.currentScript.createPicker;
+delete document.currentScript.createPicker;
 // Trusted shell only. Never endow an actor with the helper, port or buffers.
 const encode = new TextEncoder(), decode = new TextDecoder("utf-8", {fatal:true});
 const gestures = new WeakSet();
@@ -19,7 +21,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   pins = JSON.parse(decode.decode(init));
   await Promise.all([pinned(module,pins.module),pinned(image,pins.image)]);
   const {instance:{exports:w}} = await WebAssembly.instantiate(module,{});
-  if (w.transfer_version() !== 2) deny();
+  if (w.transfer_version() !== 3) deny();
   function write(bytes, rest) {
     const n = bytes.length + (rest?.length || 0);
     const p = w.transfer_buffer(n);
@@ -42,17 +44,25 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   }
 
   const steps = new WeakMap();
+  const files = [];
+  let ui, config, offered;
   let live = false, closed = false, busy = false, picking = null;
   let sequence = 0, timer, adoptedAt = Infinity;
 
   function send(message, step) {
-    if (closed && message.op !== "Poll") deny();
+    if (closed && !["Poll","Dropped"].includes(message.op)) deny();
     const previous = step === undefined ? 0n : steps.get(step);
     if (previous === undefined) deny();
     write(encode.encode(JSON.stringify(message)));
     const n = w.transfer_step(BigInt(Math.floor(performance.now() / 1000)), previous);
     if (n < 0) deny();
     const result = JSON.parse(decode.decode(new Uint8Array(w.memory.buffer, w.transfer_buffer(0), n)));
+    if (result.config) config = result.config;
+    if (message.op === "Offer" && config) {
+      if (!offered || (result.admitted && result.admitted !== offered.length)) deny();
+      if (result.admitted) files.push(...offered);
+      offered.length = 0;
+    }
     live = result.live;
     closed = result.closed;
     if (closed || ["candidate", "cancelled", "failed"].includes(result.status)) picking = null;
@@ -107,6 +117,13 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     for (;;) {
       const next = send({op:"Poll"});
       if (!next.frame && next.status === "quiet" && !next.evidence) return;
+      if (config && next.status === "disposed") {
+        if (next.dropIndex !== null) {
+          if (next.dropIndex >= files.length) deny();
+          files.splice(next.dropIndex, 1);
+        }
+        send({op:"Dropped"});
+      }
       notices.push(apply(next));
     }
   }
@@ -116,8 +133,20 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     } finally {
       let failure;
       for (const notice of notices.splice(0)) {
-        try { render.observe?.(notice); }
+        try {
+          ui?.update(notice);
+          // Keep names and other row metadata out of automatic diagnostics.
+          if (config) {
+            const {selected, config: settings, ...summary} = notice;
+            if (steps.has(notice)) steps.set(summary, steps.get(notice));
+            render.observe?.(summary);
+          } else render.observe?.(notice);
+        }
         catch (error) { failure ??= error; }
+      }
+      if (closed) {
+        ui?.destroy();
+        files.length = 0;
       }
       busy = false;
       if (failure) throw failure;
@@ -134,7 +163,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     try {
       drain();
       const result = apply(send(message, step));
-      if (result.evidence) notices.push(result);
+      if (result.evidence || config) notices.push(result);
       return result;
     } finally {
       finishTurn();
@@ -159,35 +188,68 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     }
     return {op:"Fail"};
   }
+  function open(event, owner) {
+    if (!live || busy || picking || !root.isConnected || !(event instanceof Event) ||
+        !event.isTrusted || event.timeStamp <= adoptedAt || event.type !== "click" ||
+        !event.currentTarget || !root.contains(event.currentTarget) ||
+        (config && (!owner || event.currentTarget !== owner || owner.disabled)) ||
+        !navigator.userActivation.isActive || gestures.has(event)) deny();
+    gestures.add(event);
+    const result = turn({op:"Pick", serial:++sequence, trusted:true, active:true});
+    if (result.status !== "open") deny();
+    const request = {};
+    picking = request;
+    return (rows, physical) => {
+      if (busy || picking !== request) deny();
+      const message = rows === null ? {op:"Dismiss"} : offerMessage(rows);
+      if (picking !== request) deny();
+      picking = null;
+      offered = physical;
+      try {
+        return turn(message);
+      } finally {
+        if (offered) offered.length = 0;
+        offered = undefined;
+      }
+    };
+  }
+  function close() {
+    if (!closed) turn({op:"Close"});
+    else pump();
+  }
+  function remove(id) {
+    if (picking || !live) deny();
+    let step = turn({op:"Remove", id});
+    if (step.status === "settling") step = turn({op:"Resume"}, step);
+    if (step.status === "recovering") turn({op:"Recover"}, step);
+    return step;
+  }
   return Object.freeze({
     mount() {
       const result = turn({op:"Mount"});
-      if (result.live) adoptedAt = performance.now();
+      if (result.live) {
+        try {
+          if (config) {
+            ui = nativePicker(root, config, open, remove, close);
+            ui.update(result);
+          }
+          adoptedAt = performance.now();
+        } catch (error) {
+          close();
+          throw error;
+        }
+      }
       return result;
     },
     choose(event) {
-      if (!live || busy || picking || !root.isConnected || !(event instanceof Event) ||
-          !event.isTrusted || event.timeStamp <= adoptedAt || event.type !== "click" ||
-          !event.currentTarget || !root.contains(event.currentTarget) ||
-          !navigator.userActivation.isActive || gestures.has(event)) deny();
-      gestures.add(event);
-      const result = turn({op:"Pick", serial:++sequence, trusted:true, active:true});
-      if (result.status !== "open") deny();
-      const request = {};
-      picking = request;
-      return rows => {
-        if (busy || picking !== request) deny();
-        const message = offerMessage(rows);
-        if (picking !== request) deny();
-        picking = null;
-        return turn(message);
-      };
+      if (config) deny();
+      return open(event);
     },
     begin: action => turn({op:"Begin", action}),
     cancel: step => turn({op:"Cancel"}, step),
     resume: step => turn({op:"Resume"}, step),
     recover: step => turn({op:"Recover"}, step),
-    close() { if (!closed) turn({op:"Close"}); else pump(); }
+    close
   });
 };
 })();

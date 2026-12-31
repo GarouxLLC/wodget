@@ -7,7 +7,9 @@ mod author;
 #[cfg(not(target_arch = "wasm32"))]
 mod lower;
 mod package;
+mod picker;
 use author::{State, Suspension, Value};
+pub use picker::{Selected, display_name};
 mod view;
 
 pub use package::*;
@@ -58,7 +60,7 @@ pub struct Batch {
 
 enum Pending {
     Mount,
-    Selection(Ticket, Vec<File>),
+    Selection(Ticket, Vec<File>, Vec<(File, Selected)>),
     Notice,
     Segment(Ticket, Option<Suspension>),
 }
@@ -101,6 +103,7 @@ pub struct Session {
     live: bool,
     expires: u64,
     roots: Vec<Local>,
+    selected: Vec<(File, Selected)>,
     closed: bool,
 }
 impl Session {
@@ -139,6 +142,7 @@ impl Session {
                 live: false,
                 expires: 0,
                 roots: vec![],
+                selected: vec![],
                 closed: false,
             },
             caller,
@@ -296,7 +300,7 @@ impl Session {
             None
         };
         let delta = self.apply(now, e)?;
-        self.drive(now, delta, action)
+        self.drive(now, delta, action.map(|name| (name, State::new(), None)))
     }
     /// Synthetic T1.4 success adapter. Derive evidence from the actual typed
     /// response, and never attach it to a stale or unrelated ticket.
@@ -346,7 +350,12 @@ impl Session {
         }
         Ok(Turn::plain(d))
     }
-    fn drive(&mut self, now: Clock, mut delta: Delta, action: Option<&str>) -> Result<Turn> {
+    fn drive(
+        &mut self,
+        now: Clock,
+        mut delta: Delta,
+        action: Option<(&str, State, Option<File>)>,
+    ) -> Result<Turn> {
         let mut state = self.state.clone();
         let mut settled = None;
         let pending = match &delta.observation {
@@ -369,6 +378,7 @@ impl Session {
                             .map(|r| r.file)
                             .filter(|f| state.values().any(|v| v.holds(*f)))
                             .collect(),
+                        rows.iter().map(|r| (r.file, Selected::from(r))).collect(),
                     ),
                     _ => Pending::Notice,
                 }
@@ -382,8 +392,14 @@ impl Session {
                             .resume(&mut state, s, out, self.response.take())
                     })
                 } else {
-                    self.program
-                        .start(&mut state, action.ok_or(Error::Stale)?, State::new(), None)
+                    let (name, env, expected) = action.ok_or(Error::Stale)?;
+                    let next = self.program.start(&mut state, name, env, None);
+                    if let Some(file) = expected
+                        && !matches!(&next,Ok(Some(op)) if op.file==file && Some(&op.operation)==self.program.release.as_ref())
+                    {
+                        return self.fault(now, t, settled);
+                    }
+                    next
                 };
                 let Ok(saved) = result else {
                     return self.fault(now, t, settled);
@@ -468,6 +484,8 @@ impl Session {
             self.saved = None;
             self.response = None;
         }
+        self.selected
+            .retain(|(f, _)| self.core.live(self.caller.owner, *f));
         self.roots
             .retain(|Local::File(f)| self.core.live(self.caller.owner, *f));
     }
@@ -508,7 +526,7 @@ impl Session {
                 return Ok(Delta::default());
             }
             Pending::Notice => Delta::default(),
-            Pending::Selection(t, files) => {
+            Pending::Selection(t, files, mut rows) => {
                 let Ok(d) = self.apply(now, Event::Deliver(t, frame, &files)) else {
                     return self.retire(now);
                 };
@@ -516,6 +534,8 @@ impl Session {
                     if !matches!(d.observation, Some(Observation::Published(_))) {
                         return self.retire(now);
                     }
+                    rows.retain(|(f, _)| files.contains(f));
+                    self.selected = rows;
                     self.roots = files.into_iter().map(Local::File).collect();
                 }
                 d
@@ -578,6 +598,7 @@ impl Session {
         self.executing = false;
         self.live = false;
         self.roots.clear();
+        self.selected.clear();
         self.state.clear();
         self.saved = None;
         self.response = None;

@@ -153,17 +153,11 @@ impl Policy {
                 };
                 let fields = self.records.get(row).ok_or_else(mismatch)?;
                 if approved != multiple
-                    || self.records.get(&port.input)
-                        != Some(&BTreeMap::from([("multiple".into(), "bool".into())]))
-                    || fields.get(file).is_none_or(|s| s != "local::file")
-                    || fields.iter().any(|(k, v)| {
-                        k != file
-                            && !matches!(
-                                (k.as_str(), v.as_str()),
-                                ("size", "number")
-                                    | ("selection_id" | "name" | "media_type", "text")
-                            )
-                    })
+                    || !crate::backends::web::activation::picker_schema(
+                        self.records.get(&port.input),
+                        fields,
+                        file,
+                    )
                 {
                     return Err(mismatch());
                 }

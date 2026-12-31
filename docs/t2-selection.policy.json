@@ -1,0 +1,36 @@
+{
+  "schema_version": 4,
+  "actor": "main",
+  "purpose": "notes",
+  "ports": {
+    "choose_notes": {
+      "input": "PickOptions",
+      "output": "list<Row>",
+      "kind": {
+        "select": {
+          "file": "file",
+          "multiple": true
+        }
+      }
+    },
+    "release_note": {
+      "input": "local::file",
+      "output": "Empty",
+      "kind": "release"
+    }
+  },
+  "records": {
+    "PickOptions": {
+      "multiple": "bool"
+    },
+    "Row": {
+      "selection_id": "text",
+      "file": "local::file",
+      "name": "text",
+      "size": "number"
+    },
+    "Empty": {}
+  },
+  "scalars": {},
+  "unions": {}
+}

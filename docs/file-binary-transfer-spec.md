@@ -6,8 +6,10 @@ define language and runtime work. Provider integrations and the
 release evidence. T1.1a and the [T1.2 design checker](t1-transfer-review.md)
 are non-emitting. T1.3 adds the [deterministic decision core](t1-transfer-lifecycle.md#rust-decision-interface).
 T1.4 executes the [reviewed transfer profile](t1-runtime-handshake.md)
-with synthetic facts. Shipping authority, file IO, catalog changes and browser
-acceptance below remain pending. The local D3 prototype is separate.
+with synthetic facts. [T2](t2-selection.md) adds native file selection and
+release to that opt-in profile. Reading bytes, transport, export, shipping
+authority, catalog changes and broader browser acceptance remain pending.
+The local D3 prototype is separate.
 
 ## T1 · Surface and authority
 

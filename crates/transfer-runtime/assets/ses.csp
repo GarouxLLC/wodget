@@ -1,1 +1,1 @@
-default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'self'; base-uri 'none'
+default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src 'self'; base-uri 'none'
