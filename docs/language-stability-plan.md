@@ -197,16 +197,74 @@ functions pure and authority explicit.
   flow and matching SSR/client output in LTR and RTL. Record any remaining
   i18n work independently so CSS integration does not imply it shipped.
 
+## T. File and binary transfer
+
+Complete T1–T11 before R2. Start T1 alongside F1, F2 and P1. Use the
+[implementation spec](file-binary-transfer-spec.md) and its first acceptance
+case, [A1 · Direct upload to a presigned S3 URL](file-binary-transfer-spec.md#a1--direct-upload-to-a-presigned-s3-url).
+Keep AWS signing and object storage behind provider bindings. Exercise A1
+with synthetic files and a local signer and object service. Record actual
+provider qualification separately. Keep the browser and backend hold in B.
+
+- [ ] **T1 · Local resource types and policy.** Settle the source spelling,
+  ownership, lifetime, flow rules, budgets and compatibility versions at R1.
+  Admit opaque file references and upload grants only on approved local paths.
+  Reject serialization, cross-actor use and implicit authority.
+- [ ] **T2 · Accessible selection.** Reuse native activation for single and
+  multiple selection. Cover cancellation, metadata, validation, replacement,
+  release, focus and hydration. Keep files outside actor memory.
+- [ ] **T3 · Delegated transfer.** Bind a server authorization to one file,
+  actor, attempt and approved destination. Implement a bounded direct PUT
+  transport and separate confirmation and reconciliation operations.
+- [ ] **T4 · First vertical acceptance, A1.** Demonstrate a browser upload
+  straight to an S3-compatible presigned PUT endpoint. Check the recorded
+  bytes, required headers, origin, object identity and confirmed attachment.
+  Repeat with a second local binding using the same source.
+- [ ] **T5 · Lifecycle and recovery.** Report phases, bound concurrent work,
+  support explicit cancellation, expire grants and reconcile uncertain writes.
+  Exercise late callbacks, stale generations, rollback and teardown.
+- [ ] **T6 · Conformance and tooling.** Extend L3, S1, C2/C3 and B2 with
+  positive and denial traces. Check all retained backends, CSR and hydrated
+  SSR, compiler diagnostics, LSP, MCP, runtime identities and migration.
+- [ ] **T7 · Independent local operations.** Add separately authorized bounded
+  UTF-8 reading and user-activated download of a bounded local export. Test
+  that upload-only apps gain neither permission. Defer general binary values,
+  filesystem access and resumable transfers.
+- [ ] **T8 · Browser-native viewing and download.** Document and exercise
+  [approved links](file-binary-transfer-spec.md#t8--open-and-download)
+  through `external_open` for confirmed attachments. Use separate authenticated
+  view and download routes, clear labels and format-specific fallbacks.
+- [ ] **T9 · Authenticated document delivery.** Build the
+  [reference service](file-binary-transfer-spec.md#t9--authenticated-document-delivery)
+  against the local S3-compatible store from T4. Reauthorize each request,
+  pin the verified revision and serve bounded byte ranges. Keep storage
+  credentials and signed URLs outside the app.
+- [ ] **T10 · Embedded PDF review.** Implement the
+  [split-screen example](file-binary-transfer-spec.md#t10--embedded-pdf-review)
+  with a typed `document_preview` view capability and the existing `<host>`
+  lifecycle. Keep editable review fields beside the browser viewer, preserve
+  drafts on fallback and admit no general-purpose frame syntax.
+- [ ] **T11 · Document viewing qualification.** Run
+  [A10–A13](file-binary-transfer-spec.md#t11--document-viewing-qualification)
+  across retained backends and shipping browsers. Check real PDF rendering,
+  keyboard and focus, zoom, narrow layouts, authorization failure, fallback,
+  hydration, revision changes and disposal. Record B3 gaps separately.
+
 ## R. Freeze and release
 
-- [ ] **R1 · Agree the cut.** After L1, L2, F1, F2 and C1, publish the
+- [ ] **R1 · Agree the cut.** After L1, L2, F1, F2, C1 and the T1 design review, publish the
   selected feature table. Proposed minimum is the pure core, the package
   mechanism with markdown and charts, the accepted functional conveniences,
   practical flat collections, scoped CSS and actionable accessibility
-  checks. Explicitly disposition every other proposal before calling the
+  checks. Include T1–T11, the document delivery and host adapter contracts,
+  and the configurations required to support embedded PDF review.
+  Explicitly disposition every other proposal before calling the
   surface stable. Decide release and compatibility versions separately.
-- [ ] **R2 · Freeze the author contract.** After R1, L3–L5 and implementation
-  of all selected tasks, publish the grammar, resolution, type and evaluation rules,
+- [ ] **R2 · Freeze the author contract.** After R1, L3–L5, the
+  [T1–T11 exit checks](file-binary-transfer-spec.md#r2-exit-checks) including
+  A1 presigned upload and A12 split-screen PDF review,
+  and implementation of all other selected tasks, publish the grammar,
+  resolution, type and evaluation rules,
   standard signatures, error behavior, limits, CSS scope, policy semantics
   and compatibility matrix with L3 examples. Version source, library and
   runtime formats independently. Retain the previous corpus and migration
