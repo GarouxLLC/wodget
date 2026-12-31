@@ -1,5 +1,11 @@
 # Actor/capability boundary inventory
 
+**T1.1 update to B24.** The [transfer design](t1-file-transfer-design.md)
+adds qualified local types at the compiler boundary. The draft can be
+analyzed without emitting a program. No picker, content read, export,
+upload operation, dispatch or new host authority is installed. The
+[transition tables](t1-transfer-lifecycle.md) specify future work.
+
 For current IFC-FLOW analysis coverage, see the
 [information-flow path inventory](flow-path-inventory.md). Its B01–B33 crosswalk
 distinguishes modeled dependencies, missing paths and environmental assumptions

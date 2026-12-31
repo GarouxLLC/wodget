@@ -64,6 +64,7 @@ impl<'a> Reachable<'a> {
             | Type::Abstract(_, _)
             | Type::Asset(_)
             | Type::ElementRef(_)
+            | Type::Local(_)
             | Type::Anchor
             | Type::Text
             | Type::Number

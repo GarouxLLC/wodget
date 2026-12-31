@@ -224,17 +224,20 @@ provider qualification separately. Keep the browser and backend hold in B.
 - [x] **T1 design study.** [Architecture and language review](t1-file-transfer-design.md)
   against `cec550c`, [attachment syntax trial](t1-attachment.wodget.txt),
   [operator example](t1-delegated-put.example.json) and
-  [compatibility tests](../tests/file_transfer_design.rs). The tests exercise
-  existing names, surrounding grammar and operation bindings. They do not
-  implement local types or authorize a transfer.
+  [compatibility tests](../tests/file_transfer_design.rs). The
+  [transition contract](t1-transfer-lifecycle.md) covers selection, execution,
+  recovery, grants, reconciliation and independent local profiles.
 - [ ] **T1 · Local resource types and policy.** Settle the source spelling,
   ownership, lifetime, flow rules, budgets and compatibility versions at R1.
   Admit opaque file references and upload grants only on approved local paths.
   Reject serialization, cross-actor use and implicit authority.
   Track [implementation and exit evidence](t1-file-transfer-design.md#implementation-slices-and-stop-conditions)
   in four slices.
-  - [ ] **T1.1** Implement the gated types, placement rules and diagnostics.
-  - [ ] **T1.2** Check typed ports, authority intersection and flow endpoints.
+  - [x] **T1.1** Qualified source types, placements, diagnostics, editor
+    support and a non-emitting typed trial. All shipping profiles reject
+    transfer programs. No runtime or policy version has changed.
+  - [ ] **T1.2** Check typed ports, independent profiles, authority intersection,
+    flow endpoints and the transitive ban on automatic effects from selection.
   - [ ] **T1.3** Implement the Rust ownership, accounting and revocation decisions.
   - [ ] **T1.4** Bind private delivery and commit to each runtime. Test version
     mismatch, SSR omission and apps with no transfer feature before T2.

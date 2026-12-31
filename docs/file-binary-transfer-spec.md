@@ -59,8 +59,10 @@ AWS account.
 The [T1 architecture review](t1-file-transfer-design.md) maps this proposal
 to the merged compiler and all retained runtimes. It specifies the proposed
 spelling, exact local paths, uncertain receipts, commit points and rollout
-gates. Use the [seven-role syntax trial](t1-attachment.wodget.txt) for design
-review. It cannot run on the current compiler.
+gates. T1.1 parses and formats the [seven-role syntax trial](t1-attachment.wodget.txt).
+A test-only fixture checks the actions and templates without generating a
+program. All shipping profiles reject transfer apps. Policy admission, flow
+checks, ownership decisions, dispatch and browser IO remain future work.
 
 ### Author model
 
@@ -74,7 +76,7 @@ browser objects, ambient filesystem access or an AWS type.
 
 ```text
 record PickOptions { multiple: bool; }
-record SelectedFile { file: local::file; name: text; size: number; media_type: text; }
+record SelectedFile { selection_id: text; file: local::file; name: text; size: number; media_type: text; }
 record Prepare { file: local::file; parent: text; }
 record Prepared { id: text; grant: local::upload_grant; }
 record Transfer { file: local::file; grant: local::upload_grant; }
@@ -116,6 +118,11 @@ refreshed resource. Require a separate operation grant for each row. Provider
 contracts may implement confirm and status as ordinary approved typed routes.
 Mark local operations client-only and disable automatic replay, caching,
 invalidation retries, speculative execution and prefetch for them.
+
+The [lifecycle and reconciliation tables](t1-transfer-lifecycle.md) define
+the complete transitions and failure behavior for T1–T7. Compose independent
+selection, read and save approvals without network fields, as in the
+[local example](t1-local.example.json). Only A1 requires all seven roles.
 
 ### Local values and lifetime
 
@@ -192,7 +199,9 @@ cannot enforce account-wide limits. Enforce those on the server.
    type as untrusted. Do not send display names unless separately approved.
    Strip path components and control characters from display names, use a
    bounded safe fallback, retain no relative path and render only as text.
-4. Deliver an ordered, all-or-nothing selection. On native cancel return
+4. Deliver an ordered, all-or-nothing selection with fresh selection IDs.
+   Check the transitive automatic effects of every handler outcome before
+   admitting the picker. Match rows by current ID on each explicit use. On native cancel return
    `Cancelled` and keep the previous selection. A missing terminal event must
    have a bounded recovery path. Provide a visible cancel/reset affordance.
    Restore focus, clear the input so the same file can be selected again and
@@ -232,8 +241,10 @@ prepare with different input under the same key fails. Store enough information
 for reconciliation without retaining a signed query in public records.
 An outstanding correlation ID must survive a lost reply through the existing
 uncertain-mutation receipt path or an explicitly versioned extension. Require
-a way to list the caller's pending uploads after reload without persisting any
-local handle. An expired grant requires fresh authorization.
+paged history of pending and terminal outcomes, with revisions and explicit
+retry disposition, after reload without persisting local handles. Retain
+terminal rows for at least 30 days after settlement and provide authorized
+attachment listing for the lifetime of a published attachment. An expired grant requires fresh authorization.
 
 ### Private transfer descriptor
 
@@ -339,6 +350,10 @@ destination, cancellation and disclosure restrictions.
   Clean stale and late-arriving staged objects, including after abandonment.
 
 ## T5 · Execution, cancellation and recovery
+
+Apply [mandatory recovery](t1-transfer-lifecycle.md#2-action-segments-and-mandatory-recovery)
+on every segment failure, including failure after earlier commits. The host
+owns terminal evidence, pending cleanup and the remount fallback.
 
 Use one Rust decision core over explicit state and typed inputs. A transition
 returns the next state, a bounded public event and at most one authorized host

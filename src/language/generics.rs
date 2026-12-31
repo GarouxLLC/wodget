@@ -298,7 +298,7 @@ impl<'a> Engine<'a> {
             }
             Constraint::Value | Constraint::Wire => match ty {
                 Type::Text | Type::Number | Type::Bool => true,
-                Type::Anchor => false,
+                Type::Local(_) | Type::Anchor => false,
                 Type::Asset(_) | Type::ElementRef(_) => constraint == Constraint::Value,
                 Type::Patch(t) => self.admits(t, Constraint::Wire, depth + 1)?,
                 Type::Submission(t) | Type::Issue(t) | Type::Flags(t) => {
@@ -728,6 +728,21 @@ pub(crate) fn check_bodies(
     p: &Program,
     target: &'static super::target::Target,
 ) -> Result<Vec<Diagnostic>, Diagnostic> {
+    if p.local_type_span.is_some() {
+        let mut specialized = p.clone();
+        super::transfer::classify(&mut specialized, Default::default())?;
+        return check_declarations(&specialized, target);
+    }
+    super::schemas::validate_with_ports(p, &mut |_| Ok(crate::providers::InputPort::Portable))?;
+    check_declarations(p, target)
+}
+
+/// Check pure functions, component templates and behaviors after schema admission.
+/// These checks never construct an executable program.
+pub(super) fn check_declarations(
+    p: &Program,
+    target: &'static super::target::Target,
+) -> Result<Vec<Diagnostic>, Diagnostic> {
     let mut warnings = vec![];
     let mut policy = crate::check::Policy {
         formatting: None,
@@ -742,7 +757,6 @@ pub(crate) fn check_bodies(
         records: BTreeMap::new(),
         providers: BTreeMap::new(),
     };
-    super::schemas::validate_with_ports(p, &mut |_| Ok(crate::providers::InputPort::Portable))?;
     super::components::validate(p)?;
     super::references::declarations(p)?;
     let authority = super::authority::Authority::from(&policy);

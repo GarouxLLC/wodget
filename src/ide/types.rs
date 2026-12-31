@@ -367,6 +367,7 @@ pub fn format_type(ty: &Type) -> String {
         Type::Abstract(name, _) => name.to_string(),
         Type::Asset(kind) => format!("asset<{kind:?}>").to_lowercase(),
         Type::ElementRef(kind) => format!("ref<{kind:?}>").to_lowercase(),
+        Type::Local(kind) => kind.spelling().into(),
         Type::Anchor => "anchor".into(),
         Type::Text => "text".into(),
         Type::Number => "number".into(),

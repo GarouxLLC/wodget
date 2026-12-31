@@ -489,6 +489,7 @@ fn type_uses_formatting(ty: &Type) -> bool {
         Type::Abstract(_, _)
         | Type::Asset(_)
         | Type::ElementRef(_)
+        | Type::Local(_)
         | Type::Anchor
         | Type::Text
         | Type::Number

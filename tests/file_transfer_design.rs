@@ -26,14 +26,15 @@ fn local_file_and_grant_names_are_still_application_types() {
 
 #[test]
 fn attachment_trial_reuses_existing_operation_action_and_template_syntax() {
-    // Substitute only the two proposed type spellings. These unresolved
-    // placeholders let the parser check the rest without faking authority.
-    // Replace with direct parsing and checked fixtures when T1 syntax lands.
     let draft = include_str!("../docs/t1-attachment.wodget.txt");
-    let trial = draft
-        .replace("local::file", "TrialFile")
-        .replace("local::upload_grant", "TrialGrant");
-    let app = parser::parse(&trial).unwrap();
+    let app = parser::parse(draft).unwrap();
+    let formatted = wodget::language::formatter::format(draft).unwrap();
+    assert!(formatted.contains("local::file"));
+    assert!(formatted.contains("local::upload_grant"));
+    assert_eq!(
+        formatted,
+        wodget::language::formatter::format(&formatted).unwrap()
+    );
     let sample: serde_json::Value =
         serde_json::from_str(include_str!("../docs/t1-delegated-put.example.json")).unwrap();
     let family = &sample["families"][0];
@@ -57,4 +58,254 @@ fn attachment_trial_reuses_existing_operation_action_and_template_syntax() {
     }
     assert_eq!(app.operations.len(), roles.len());
     assert_eq!(actor.uses.len(), roles.len());
+}
+
+fn policy() -> check::Policy {
+    check::Policy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    ).unwrap()
+}
+
+fn rejected(program: &wodget::ast::Program, code: &str) -> wodget::Diagnostic {
+    let policy = policy();
+    let error = check::check_profile(program, &policy, Profile::Uix1)
+        .err()
+        .expect("must not emit");
+    assert_eq!(error.code, code, "{error:?}");
+    assert!(error.range.is_some(), "{error:?}");
+    let result = check::check_profile_recovering(program, &policy, Profile::Uix1);
+    assert!(result.checked.is_none());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|e| e.code == code && e.range == error.range),
+        "{:?}",
+        result.diagnostics
+    );
+    error
+}
+
+fn trial(declarations: &str, body: &str, view: &str) -> String {
+    format!(
+        r#"app "Types" {{ layout workspace;
+        record Batch {{ rows:list<Row>; }}
+        record Row {{ name:text; file:local::file; grant:option<local::upload_grant>; }}
+        {declarations}
+        actor main {{
+          state batch:Batch={{rows:[]}};
+          {body}
+          view {{ {view} }}
+        }}
+    }}"#
+    )
+}
+
+#[test]
+fn local_types_are_source_only_and_gate_both_profiles_at_the_type() {
+    use wodget::ast::{LocalKind, Type};
+    let source = include_str!("../docs/t1-attachment.wodget.txt");
+    let p = parser::parse(source).unwrap();
+    let error = rejected(&p, "TRANSFER_PROFILE");
+    let range = error.range.unwrap();
+    assert_eq!(&source[range.start..range.end], "local::file");
+    let legacy = check::check_profile(&p, &policy(), Profile::Legacy)
+        .err()
+        .unwrap();
+    assert_eq!(legacy.code, error.code);
+    assert_eq!(legacy.range, error.range);
+    assert_ne!(
+        Type::Local(LocalKind::File),
+        Type::Local(LocalKind::UploadGrant)
+    );
+    for kind in [LocalKind::File, LocalKind::UploadGrant] {
+        let ty = Type::Local(kind);
+        assert_eq!(wodget::ide::types::format_type(&ty), kind.spelling());
+        assert!(serde_json::from_value::<Type>(serde_json::to_value(ty).unwrap()).is_err());
+    }
+    let invalid = source.replace("local::file", "local::other");
+    let error = parser::parse(&invalid).unwrap_err();
+    assert_eq!(error.code, "TRANSFER_TYPE");
+    let range = error.range.unwrap();
+    assert_eq!(&invalid[range.start..range.end], "other");
+    let (_, errors) = parser::parse_recovering(&invalid);
+    assert!(errors.iter().any(|e| e.code == "TRANSFER_TYPE"));
+    assert!(parser::parse(&source.replace("local::file", "local: :file")).is_err());
+    assert_eq!(
+        parser::parse(&source.replace("local::file", "local::file<text>"))
+            .unwrap_err()
+            .code,
+        "TRANSFER_TYPE"
+    );
+}
+
+#[test]
+fn only_empty_local_roots_and_portable_projections_reach_the_profile_gate() {
+    let source = trial(
+        "fn label(row:Row)->text=row.name;",
+        "state saved:option<Batch>=null; derive names:list<text>=map(batch.rows,item=>label(item));",
+        "<p>{length(names)}</p>",
+    );
+    rejected(&parser::parse(&source).unwrap(), "TRANSFER_PROFILE");
+    for initial in ["{rows:[]}", "{rows:[{}]}"] {
+        let invalid = source.replace("option<Batch>=null", &format!("option<Batch>={initial}"));
+        rejected(&parser::parse(&invalid).unwrap(), "TRANSFER_INITIAL");
+    }
+    let invalid = source.replace("rows:[]", "rows:[{}]");
+    rejected(&parser::parse(&invalid).unwrap(), "TRANSFER_INITIAL");
+}
+
+#[test]
+fn indirect_local_paths_cannot_escape_through_schemas_or_generic_constraints() {
+    for decl in [
+        "data shared { items:option<Batch>=null; }",
+        "union Envelope { Wrapped(list<Batch>); }",
+        "record Invalid { edit:patch<Batch>; }",
+        "record Invalid { saved:snapshot<Batch>; }",
+        "record Invalid { status:outcome<Batch>; }",
+        "component Card { prop item:Batch; view { <p>card</p> } }",
+        "component Card { event deliver:list<Batch>; view { <p>card</p> } }",
+        "component Card { state rows:list<Row>=[]; view { <p>card</p> } }",
+    ] {
+        let p = parser::parse(&trial(decl, "", "<p>ok</p>")).unwrap();
+        rejected(&p, "TRANSFER_LOCAL_ESCAPE");
+    }
+    for bound in ["Value", "Wire", "Key", "Ordered"] {
+        let source = trial(
+            &format!("record Wrapper<T:{bound}> {{ item:T; }}"),
+            "state rows:list<Wrapper<Batch>>=[];",
+            "<p>ok</p>",
+        );
+        rejected(&parser::parse(&source).unwrap(), "GENERIC");
+    }
+}
+
+#[test]
+fn captures_comparisons_conversions_and_rendering_fail_at_the_expression() {
+    for (body, view, offending) in [
+        ("", "<p>{batch.rows==batch.rows}</p>", "batch.rows"),
+        ("", "<p>{text(batch)}</p>", "batch"),
+        (
+            "",
+            "<p>{length(sort_by(batch.rows,row=>row.file))}</p>",
+            "row.file",
+        ),
+        ("", "<p>{batch.rows}</p>", "batch.rows"),
+        ("", "<div title={batch}></div>", "batch"),
+        (
+            "",
+            "{#each batch.rows as item key item.name}<p>{item.name}</p>{/each}",
+            "batch.rows",
+        ),
+        (
+            "action send(value:Batch) {}",
+            r#"<button type="button" on:click={send(batch)}>send</button>"#,
+            "batch",
+        ),
+        (
+            "",
+            "<p>{has_value(decode_json::<Batch>(raw))}</p>",
+            "decode_json::<Batch>(raw)",
+        ),
+    ] {
+        let src = trial(
+            "type JsonValue=json;",
+            &format!(r#"state raw:JsonValue="null"; {body}"#),
+            view,
+        );
+        let error = rejected(&parser::parse(&src).unwrap(), "TRANSFER_LOCAL_ESCAPE");
+        let range = error.range.unwrap();
+        assert_eq!(&src[range.start..range.end], offending, "{view}");
+        if offending == "batch" {
+            assert!(error.message.contains("Batch.rows[].file"), "{error:?}");
+            assert!(error.message.contains("Batch.rows[].grant"), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn editor_completes_qualified_types_in_partial_declarations() {
+    use wodget::ide::{IdeEngine, WorkspaceSnapshot};
+    let mut snapshot = WorkspaceSnapshot::new();
+    let source = r#"app "Editor" { layout workspace; record Row { item:local::"#;
+    snapshot.set_file("app.wodget", source).unwrap();
+    let mut engine = IdeEngine::new(snapshot);
+    let labels: Vec<_> = engine
+        .completions("app.wodget", 1, source.len() + 1)
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+    assert_eq!(labels, ["file", "upload_grant"]);
+    let mut snapshot = WorkspaceSnapshot::new();
+    let partial = format!("{source}up");
+    snapshot.set_file("app.wodget", &partial).unwrap();
+    let items = IdeEngine::new(snapshot).completions("app.wodget", 1, partial.len() + 1);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "upload_grant");
+}
+
+#[test]
+fn linked_local_alias_retains_its_defining_file_and_transitive_restrictions() {
+    let lib = "module {export record Item {selected:local::file;}}";
+    let app = r#"app "Linked" {layout workspace;import {Item as Pick} from "./lib.wodget";
+        actor main {state rows:list<Pick>=[];view {<p>{length(rows)}</p>}}}"#;
+    for (expr, code) in [
+        ("length(rows)", "TRANSFER_PROFILE"),
+        ("rows==rows", "TRANSFER_LOCAL_ESCAPE"),
+    ] {
+        let sources = [
+            ("lib.wodget".into(), lib.into()),
+            ("app.wodget".into(), app.replace("length(rows)", expr)),
+        ]
+        .into();
+        let linked = wodget::modules::link("app.wodget", &sources).unwrap();
+        let error = rejected(&linked.program, code);
+        let file = error.file.unwrap();
+        let expected = if code == "TRANSFER_PROFILE" {
+            "lib.wodget"
+        } else {
+            "app.wodget"
+        };
+        assert_eq!(
+            linked
+                .manifest
+                .files
+                .iter()
+                .find(|f| f.id == file)
+                .unwrap()
+                .path,
+            expected
+        );
+    }
+}
+
+#[test]
+fn local_example_has_independent_bindings_and_no_network_configuration() {
+    let sample: serde_json::Value =
+        serde_json::from_str(include_str!("../docs/t1-local.example.json")).unwrap();
+    let profiles = sample["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 3);
+    assert_eq!(profiles[0]["profile"], "selection-v1");
+    assert_eq!(profiles[1]["profile"], "read-utf8-v1");
+    assert_eq!(profiles[1]["picker"], profiles[0]["picker"]);
+    assert_eq!(profiles[2]["profile"], "save-text-v1");
+    assert!(profiles[2].get("picker").is_none());
+    for profile in profiles {
+        for key in [
+            "control_routes",
+            "destination",
+            "credentials",
+            "prepare",
+            "transfer",
+        ] {
+            assert!(profile.get(key).is_none());
+        }
+        assert!(
+            profile["limits"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|v| v.as_u64().is_some_and(|n| n > 0))
+        );
+    }
 }

@@ -91,6 +91,14 @@ fn validate_decode_json_target(
         }
         let (h_named, h_total) = match ty {
             T::Text | T::Number | T::Bool | T::ElementRef(_) => (0, 0),
+            T::Local(_) if program.local_type_span.is_some() => (0, 0),
+            T::Local(_) => {
+                return Err(error(
+                    "TRANSFER_PROFILE",
+                    "local type outside transfer analysis",
+                    span,
+                ));
+            }
             T::Anchor => {
                 return Err(error(
                     "TYPE",
@@ -295,7 +303,8 @@ pub(crate) fn is_json_wire_type(
                 memo.insert(name.clone(), valid);
                 valid
             }
-            T::Anchor
+            T::Local(_)
+            | T::Anchor
             | T::ElementRef(_)
             | T::Asset(_)
             | T::Form(_)
@@ -2080,6 +2089,9 @@ impl<'a> Resolver<'a> {
         depth: usize,
         context: Option<&ast::Type>,
     ) -> Result<Expr, Diagnostic> {
+        for ty in &source.type_arguments {
+            super::transfer::portable(self.program, ty, source.span, "explicit type argument")?;
+        }
         if !source.type_arguments.is_empty()
             && !matches!(&source.kind, ast::ExprKind::Transform{name,..} if name=="group_by" && source.type_arguments.len()==1)
             && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "decode_json") && !self.program.functions.iter().any(|f| &f.name == n))
@@ -2472,6 +2484,9 @@ impl<'a> Resolver<'a> {
                         self.shared_functions = prev;
                     }
                     let value = resolved?;
+                    if let A::Call(name, _) = &source.kind {
+                        super::transfer::argument(self.program, name, &value.ty, value.span)?;
+                    }
                     if value.ty == Type::Anchor {
                         return Err(error(
                             "TYPE",
@@ -3503,6 +3518,14 @@ impl<'a> Resolver<'a> {
             A::Binary(op, left, right) => {
                 let left = self.expression_at(left, depth + 1)?;
                 let right = self.expression_at(right, depth + 1)?;
+                for operand in [&left, &right] {
+                    super::transfer::portable(
+                        self.program,
+                        &operand.ty,
+                        operand.span,
+                        "binary operand",
+                    )?;
+                }
                 let result = match op {
                     B::Add
                         if left.ty == right.ty && matches!(left.ty, Type::Text | Type::Number) =>
@@ -3990,6 +4013,12 @@ impl<'a> Resolver<'a> {
                     self.locals.remove(binding);
                 }
                 let body = body?;
+                if matches!(
+                    name.as_str(),
+                    "sort_by" | "sort_desc_by" | "distinct_by" | "group_by"
+                ) {
+                    super::transfer::portable(self.program, &body.ty, body.span, "collection key")?;
+                }
                 if ["sort_by", "sort_desc_by", "distinct_by"].contains(&name.as_str())
                     && !crate::values::ordered(self.program, &body.ty)
                 {

@@ -80,6 +80,7 @@ pub fn parse_unit_recovering(source: &str) -> (Option<super::modules::Unit>, Vec
     let mut parser = Parser {
         tokens,
         at: 0,
+        local_type_span: None,
         type_angles: Vec::new(),
         angle_splits: Vec::new(),
         migration: None,
@@ -173,6 +174,7 @@ fn parse_source(
         let mut parser = Parser {
             tokens: lexer::lex(source)?,
             at: 0,
+            local_type_span: None,
             type_angles: Vec::new(),
             angle_splits: Vec::new(),
             migration,
@@ -253,6 +255,7 @@ pub(crate) struct Removed {
 struct Parser {
     tokens: Vec<Token>,
     at: usize,
+    local_type_span: Option<Span>,
     type_angles: Vec<usize>,
     angle_splits: Vec<(usize, Token)>,
     /// `Some` only in a migration parse, which records removed label-system
@@ -730,6 +733,42 @@ impl Parser {
             }
             "text" => Type::Text,
             "anchor" => Type::Anchor,
+            "local"
+                if self.peek() == &Kind::Symbol(':')
+                    && self.tokens.get(self.at + 1).is_some_and(|t| {
+                        t.kind == Kind::Symbol(':') && self.tokens[self.at].end == t.start
+                    }) =>
+            {
+                let start = self.previous_span();
+                self.take();
+                self.take();
+                let at = self.span();
+                let kind = match self.ident()?.as_str() {
+                    "file" => LocalKind::File,
+                    "upload_grant" => LocalKind::UploadGrant,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "TRANSFER_TYPE",
+                            "expected local::file or local::upload_grant",
+                            at.line,
+                            at.column,
+                        )
+                        .at_span(at));
+                    }
+                };
+                if self.peek() == &Kind::Symbol('<') {
+                    return Err(Diagnostic::new(
+                        "TRANSFER_TYPE",
+                        "local types take no arguments",
+                        at.line,
+                        at.column,
+                    )
+                    .at_span(self.span()));
+                }
+                self.local_type_span
+                    .get_or_insert(start.through(self.end()));
+                Type::Local(kind)
+            }
             "number" => Type::Number,
             "bool" => Type::Bool,
             "list" | "option" | "patch" | "outcome" | "form" | "submission" | "issue"
@@ -849,6 +888,8 @@ impl Parser {
             span: program_span,
             host_contract: None,
             host_contract_span: None,
+            local_records: Default::default(),
+            local_type_span: None,
             assets: vec![],
             fonts: vec![],
             asset_snapshots: Default::default(),
@@ -890,6 +931,7 @@ impl Parser {
                 &mut browser_declared,
             )?;
         }
+        p.local_type_span = self.local_type_span;
         p.span = program_span.through(self.end());
         if self.peek() != &Kind::End {
             return Err(self.error("unexpected content after app"));
@@ -973,6 +1015,8 @@ impl Parser {
             span: program_span,
             host_contract: None,
             host_contract_span: None,
+            local_records: Default::default(),
+            local_type_span: None,
             assets: vec![],
             fonts: vec![],
             asset_snapshots: Default::default(),
@@ -1026,6 +1070,7 @@ impl Parser {
         if !saw_closing_brace && saw_header {
             self.push_diagnostic(self.error("expected '}'"));
         }
+        p.local_type_span = self.local_type_span;
         p.span = program_span.through(self.end());
         if self.peek() != &Kind::End {
             self.push_diagnostic(self.error("unexpected content after app"));
@@ -3157,7 +3202,12 @@ impl Parser {
                         return Err(self.error("explicit function type arguments require a call"));
                     }
                 } else if self.peek() == &Kind::Symbol('<') {
-                    let saved = (self.at, self.type_angles.len(), self.angle_splits.len());
+                    let saved = (
+                        self.at,
+                        self.type_angles.len(),
+                        self.angle_splits.len(),
+                        self.local_type_span,
+                    );
                     match self.type_arguments(0) {
                         Ok(types)
                             if self.peek() == &Kind::Symbol('{')
@@ -3172,6 +3222,7 @@ impl Parser {
                         _ => {
                             self.at = saved.0;
                             self.type_angles.truncate(saved.1);
+                            self.local_type_span = saved.3;
                             for (index, token) in self.angle_splits.drain(saved.2..).rev() {
                                 self.tokens[index] = token;
                             }
@@ -3470,6 +3521,7 @@ pub(crate) fn expression(
     let mut p = Parser {
         tokens,
         at: 0,
+        local_type_span: None,
         type_angles: Vec::new(),
         angle_splits: Vec::new(),
         migration: None,
@@ -3492,6 +3544,7 @@ pub(crate) fn template_types(
     let mut p = Parser {
         tokens: fragment_tokens(source, line, column, offset)?,
         at: 0,
+        local_type_span: None,
         type_angles: Vec::new(),
         angle_splits: Vec::new(),
         migration: None,
@@ -3524,6 +3577,7 @@ pub(crate) fn event_policy(
     let mut p = Parser {
         tokens,
         at: 0,
+        local_type_span: None,
         type_angles: Vec::new(),
         angle_splits: Vec::new(),
         migration: None,
@@ -3563,6 +3617,7 @@ pub(crate) fn each_expression(
     let mut p = Parser {
         tokens,
         at: 0,
+        local_type_span: None,
         type_angles: Vec::new(),
         angle_splits: Vec::new(),
         migration: None,

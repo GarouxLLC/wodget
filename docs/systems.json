@@ -7,6 +7,32 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "LOCAL-TRANSFER-TYPES",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/t1-file-transfer-design.md",
+        "docs/t1-transfer-lifecycle.md",
+        "docs/t1-attachment.wodget.txt",
+        "docs/t1-local.example.json",
+        "docs/t1-delegated-put.example.json",
+        "src/language/ast.rs",
+        "src/language/parser.rs",
+        "src/language/source_visit.rs",
+        "src/language/modules/mod.rs",
+        "src/language/generics.rs",
+        "src/language/schemas.rs",
+        "src/language/transfer.rs",
+        "src/language/check.rs",
+        "src/language/resolver.rs",
+        "src/language/outputs.rs",
+        "src/language/views.rs",
+        "src/ide/types.rs",
+        "src/ide/completion.rs",
+        "tests/file_transfer_design.rs"
+      ]
+    },
+    {
       "id": "FUNCTIONAL-PURE-CORE",
       "level": "C1",
       "paths": [

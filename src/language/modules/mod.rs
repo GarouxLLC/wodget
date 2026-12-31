@@ -519,6 +519,9 @@ pub(crate) fn link_with_declarations(
         entry_program.functions.append(&mut unit.program.functions);
         entry_program.queries.append(&mut unit.program.queries);
         entry_program.behaviors.append(&mut unit.program.behaviors);
+        entry_program.local_type_span = entry_program
+            .local_type_span
+            .or(unit.program.local_type_span);
         entry_program.records.append(&mut unit.program.records);
         entry_program.scalars.append(&mut unit.program.scalars);
         entry_program
@@ -1281,6 +1284,9 @@ pub fn link_recovering(
         entry_program.functions.append(&mut unit.program.functions);
         entry_program.queries.append(&mut unit.program.queries);
         entry_program.behaviors.append(&mut unit.program.behaviors);
+        entry_program.local_type_span = entry_program
+            .local_type_span
+            .or(unit.program.local_type_span);
         entry_program.records.append(&mut unit.program.records);
         entry_program.scalars.append(&mut unit.program.scalars);
         entry_program

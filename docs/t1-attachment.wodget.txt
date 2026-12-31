@@ -1,7 +1,7 @@
 app "Attachment syntax trial" {
   layout workspace;
   record PickOptions { multiple:bool; }
-  record SelectedFile { file:local::file; name:text; size:number; media_type:text; }
+  record SelectedFile { selection_id:text; file:local::file; name:text; size:number; media_type:text; }
   record Prepare { file:local::file; parent:text; }
   record Prepared { id:text; grant:local::upload_grant; }
   record Transfer { file:local::file; grant:local::upload_grant; }
@@ -10,8 +10,9 @@ app "Attachment syntax trial" {
   record Empty {}
   record PageRequest { parent:text; cursor:option<text>; }
   union Lookup { ByRequest(text); ByUpload(text); ForParent(PageRequest); }
-  type Phase=enum { values:["pending","attached","rejected","absent","expired"]; };
-  record Entry { request_id:text; upload_id:option<text>; phase:Phase; attachment:option<Attachment>; }
+  type Phase=enum { values:["pending","stored","closing","attached","cancelled","expired","rejected"]; };
+  type Retry=enum { values:["wait","never","fenced_retry"]; };
+  record Entry { request_id:text; revision:number; retry:Retry; upload_id:option<text>; phase:Phase; attachment:option<Attachment>; }
   record Page { entries:list<Entry>; cursor:option<text>; }
   capability choose_files mutation(PickOptions) -> list<SelectedFile>;
   capability prepare_attachment mutation(Prepare) -> Prepared;
@@ -25,7 +26,6 @@ app "Attachment syntax trial" {
     uses choose_files,prepare_attachment,send_attachment,confirm_attachment,
          attachment_status,cancel_attachment,release_file;
     state files:list<SelectedFile>=[];
-    state locked:bool=false;
     state message:text="Choose a PDF";
     state request_id:text="";
     state upload_id:text="";
@@ -37,35 +37,32 @@ app "Attachment syntax trial" {
         Unknown(receipt)=>{set message="Check selection";}
       }
     }
-    action attach() concurrency drop lifetime actor {
-      if(!locked) {
-        match(find(files,row=>true)) {
-          None=>{set message="Choose a PDF";}
-          Some(item)=>{
-            set locked=true;
-            set message="Preparing";
-            await settled preparation=prepare_attachment(Prepare{file:item.file,parent:"record-17"});
-            match(preparation) {
-              Failed(problem)=>{set message="Preparation refused"; set locked=false;}
-              Cancelled=>{set message="Preparation cancelled"; set locked=false;}
-              Unknown(receipt)=>{set request_id=receipt.id; set message="Check preparation status";}
-              Returned(ready)=>{
-                set upload_id=ready.id;
-                set message="Sending";
-                await settled sent=send_attachment(Transfer{file:item.file,grant:ready.grant});
-                match(sent) {
-                  Failed(problem)=>{set message="Transfer refused. Check status";}
-                  Cancelled=>{set message="Transfer cancelled. Check status";}
-                  Unknown(receipt)=>{set message="Transfer uncertain. Check status";}
-                  Returned(upload)=>{
-                    set message="Confirming";
-                    await settled confirmed=confirm_attachment(upload);
-                    match(confirmed) {
-                      Returned(attachment)=>{set message="Attached";}
-                      Failed(problem)=>{set message="Confirmation refused. Check status";}
-                      Cancelled=>{set message="Confirmation cancelled. Check status";}
-                      Unknown(receipt)=>{set message="Confirmation uncertain. Check status";}
-                    }
+    action attach(selection_id:text) concurrency drop lifetime actor {
+      match(find(files,row=>row.selection_id==selection_id)) {
+        None=>{set message="Choose a PDF";}
+        Some(item)=>{
+          set message="Preparing";
+          await settled preparation=prepare_attachment(Prepare{file:item.file,parent:"record-17"});
+          match(preparation) {
+            Failed(problem)=>{set message="Preparation refused";}
+            Cancelled=>{set message="Preparation cancelled";}
+            Unknown(receipt)=>{set request_id=receipt.id; set message="Check preparation status";}
+            Returned(ready)=>{
+              set upload_id=ready.id;
+              set message="Sending";
+              await settled sent=send_attachment(Transfer{file:item.file,grant:ready.grant});
+              match(sent) {
+                Failed(problem)=>{set message="Transfer refused. Check status";}
+                Cancelled=>{set message="Transfer cancelled. Check status";}
+                Unknown(receipt)=>{set message="Transfer uncertain. Check status";}
+                Returned(upload)=>{
+                  set message="Confirming";
+                  await settled confirmed=confirm_attachment(upload);
+                  match(confirmed) {
+                    Returned(attachment)=>{set message="Attached";}
+                    Failed(problem)=>{set message="Confirmation refused. Check status";}
+                    Cancelled=>{set message="Confirmation cancelled. Check status";}
+                    Unknown(receipt)=>{set message="Confirmation uncertain. Check status";}
                   }
                 }
               }
@@ -76,10 +73,10 @@ app "Attachment syntax trial" {
     }
     view {
       <div>
-        <button type="button" disabled={locked} activate:click={choose_files(PickOptions{multiple:false})}
+        <button type="button" disabled={attach.pending} activate:click={choose_files(PickOptions{multiple:false})}
                 on:activation={picked(event)}>Choose PDF</button>
         <p>{match(find(files,row=>true)){Some(item)=>item.name; None=>"No selection";}}</p>
-        <button type="button" disabled={locked} on:click={attach()}>Attach</button>
+        <button type="button" disabled={attach.pending} on:click={attach(match(find(files,row=>true)){Some(item)=>item.selection_id; None=>"";})}>Attach</button>
         <p role="status">{message}</p>
       </div>
     }

@@ -32,5 +32,6 @@ mod source_visit;
 pub mod stdlib;
 pub(crate) mod target;
 pub mod template;
+mod transfer;
 pub mod types;
 pub(crate) mod views;

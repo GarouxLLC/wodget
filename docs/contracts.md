@@ -14,6 +14,17 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T1.1 local transfer types.** Qualified file and upload grant types are
+  distinct source types. The bounded schema walk computes transitive
+  locality through option, list and record fields. Only empty actor-local
+  roots can initialize. Projected metadata is ordinary data. Generic
+  constraints, public schemas, conversion, comparison, presentation and
+  capture cannot consume handles. The [design fixture](t1-attachment.wodget.txt)
+  exercises typed actions and templates in a non-emitting pass. Every current
+  target rejects these types before creating a checked artifact. Policy 3
+  cannot deserialize them. This adds no operation authority, file IO, flow
+  guarantee or runtime representation. See the [transition proposal](t1-transfer-lifecycle.md).
+
 - **Deterministic admission:** Parsing, module linking, type checking, policy
   admission, asset validation, and flow-contract analysis are pure Rust passes
   with no network or browser IO. The CLI and Rust compiler default to no

@@ -103,6 +103,7 @@ pub(crate) fn capture_handlers(
             span: Span::default(),
         };
         let typed = r.expression(&value)?;
+        super::transfer::portable(r.program, &typed.ty, typed.span, "output capture")?;
         let alias = format!("$c{}_output_capture_{i}", instance.0);
         parameters.push(Parameter {
             span: Default::default(),
@@ -178,6 +179,7 @@ pub(crate) fn compile(
         return Err(error("emit requires --target-profile=web-uix-1"));
     }
     let mut payload = r.expression_expected(argument, ty)?;
+    super::transfer::portable(r.program, &payload.ty, argument.span, "output payload")?;
     if !crate::types::assignable(&payload.ty, ty) {
         return Err(error("output payload does not match its declared type"));
     }
@@ -204,6 +206,7 @@ pub(crate) fn compile(
         let mut values = vec![];
         for (value, parameter) in arguments.iter().zip(&parameters) {
             let mut value = r.expression(value)?;
+            super::transfer::portable(r.program, &value.ty, value.span, "output listener")?;
             if !crate::types::assignable(&value.ty, &parameter.ty) {
                 return Err(error("output listener argument type mismatch"));
             }

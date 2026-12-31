@@ -4375,6 +4375,7 @@ impl Lower<'_> {
             Type::Application(_) | Type::Abstract(..) => true,
             Type::Asset(_)
             | Type::ElementRef(_)
+            | Type::Local(_)
             | Type::Anchor
             | Type::Text
             | Type::Number

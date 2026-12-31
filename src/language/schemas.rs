@@ -1,4 +1,5 @@
 //! One bounded graph admission pass, before expression/component checking.
+use super::transfer::{self, Kinds};
 use crate::{Diagnostic, ast::*};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +14,7 @@ struct Height {
     // Cache local-value classification with graph height; never expand the same
     // record/union tree again merely to classify a wire boundary.
     local_reference: bool,
+    local: Kinds,
     asset: bool,
     content: bool,
     editor_value: bool,
@@ -22,6 +24,7 @@ impl Height {
         self.named = self.named.max(other.named);
         self.total = self.total.max(other.total);
         self.local_reference |= other.local_reference;
+        self.local.merge(other.local);
         self.asset |= other.asset;
         self.content |= other.content;
         self.editor_value |= other.editor_value;
@@ -43,6 +46,7 @@ struct Validator<'a> {
     has_editor_value: bool,
     native_profile: bool,
     abstract_generics: bool,
+    inspect_local: bool,
 }
 impl<'a> Validator<'a> {
     fn new(p: &'a Program) -> Result<Self, Diagnostic> {
@@ -69,6 +73,7 @@ impl<'a> Validator<'a> {
             has_editor_value: false,
             native_profile: p.native_profile,
             abstract_generics: p.abstract_generics,
+            inspect_local: false,
         };
         for r in &p.records {
             this.charge()?;
@@ -134,6 +139,11 @@ impl<'a> Validator<'a> {
             ));
         }
         let height = match ty {
+            Type::Local(kind) if self.inspect_local => Height {
+                local: Kinds::of(*kind),
+                ..Height::default()
+            },
+            Type::Local(_) => return Err(transfer::profile()),
             Type::Anchor => {
                 if depth != 0 || !self.native_profile {
                     return Err(error(
@@ -210,10 +220,11 @@ impl<'a> Validator<'a> {
                                         "forms require their own actor/component state declaration, not a union payload",
                                     ));
                                 }
-                                height.join(
-                                    self.visit(t, named + 1, depth + 1)
-                                        .map_err(|error| error.with_fallback_span(span))?,
-                                );
+                                let payload = self
+                                    .visit(t, named + 1, depth + 1)
+                                    .map_err(|error| error.with_fallback_span(span))?;
+                                payload.local.reject("union payload", span)?;
+                                height.join(payload);
                             }
                         }
                     } else {
@@ -267,6 +278,9 @@ impl<'a> Validator<'a> {
                     ));
                 }
                 let mut height = self.visit(t, named, depth + 1)?;
+                height
+                    .local
+                    .reject("editable record or form", Span::default())?;
                 if height.asset {
                     return Err(error(
                         "ASSET_LOCAL_ONLY",
@@ -294,6 +308,9 @@ impl<'a> Validator<'a> {
             | Type::Snapshot(t)
             | Type::QueryEntry(t) => {
                 let mut height = self.visit(t, named, depth + 1)?;
+                if !matches!(ty, Type::List(_) | Type::Option(_)) {
+                    height.local.reject("non-local wrapper", Span::default())?;
+                }
                 height.total += 1;
                 height
             }
@@ -334,6 +351,14 @@ impl<'a> Validator<'a> {
             return Err(error("TYPE", format!("{boundary} cannot contain anchor")));
         }
         let height = self.visit(ty, 0, 0)?;
+        transfer::reject_paths(
+            height.local,
+            ty,
+            boundary,
+            Span::default(),
+            |name| self.heights.get(name).map(|h| h.local).unwrap_or_default(),
+            |name| self.records.get(name).copied(),
+        )?;
         if height.editor_value {
             return Err(error(
                 "DOCUMENT_LOCAL_ONLY",
@@ -409,7 +434,16 @@ pub(crate) fn validate_with_ports(
     p: &Program,
     input_port: &mut impl FnMut(&Operation) -> Result<crate::providers::InputPort, Diagnostic>,
 ) -> Result<(usize, bool, bool, bool, bool, bool), Diagnostic> {
+    validate_graph(p, input_port, None)
+}
+
+pub(super) fn validate_graph(
+    p: &Program,
+    input_port: &mut impl FnMut(&Operation) -> Result<crate::providers::InputPort, Diagnostic>,
+    mut design: Option<&mut transfer::Design<'_>>,
+) -> Result<(usize, bool, bool, bool, bool, bool), Diagnostic> {
     let mut v = Validator::new(p)?;
+    v.inspect_local = design.is_some();
     crate::check::unique(
         p.queries.iter().map(|q| q.name.as_str()),
         "query definition",
@@ -440,6 +474,18 @@ pub(crate) fn validate_with_ports(
     for op in &p.operations {
         if op.input == Type::Anchor || op.output == Type::Anchor {
             return Err(error("TYPE", "operation contracts cannot contain anchor").at_span(op.span));
+        }
+        if let Some(trial) = &design {
+            let input = v
+                .visit(&op.input, 0, 0)
+                .map_err(|e| e.with_fallback_span(op.span))?;
+            let output = v
+                .visit(&op.output, 0, 0)
+                .map_err(|e| e.with_fallback_span(op.span))?;
+            if input.local.any() || output.local.any() {
+                trial.port(p, op)?;
+                continue;
+            }
         }
         let port = input_port(op).map_err(|error| error.with_fallback_span(op.span))?;
         let height = v
@@ -499,8 +545,34 @@ pub(crate) fn validate_with_ports(
         }
     }
     for c in &p.components {
+        if v.inspect_local {
+            for parameter in c
+                .props
+                .iter()
+                .chain(&c.events)
+                .chain(c.slots.iter().flat_map(|s| &s.parameters))
+                .chain(c.actions.iter().flat_map(|a| &a.parameters))
+            {
+                v.visit(&parameter.ty, 0, 0)
+                    .map_err(|e| e.with_fallback_span(parameter.span))?
+                    .local
+                    .reject("component boundary", parameter.span)?;
+            }
+            for state in &c.state {
+                v.visit(&state.field.ty, 0, 0)
+                    .map_err(|e| e.with_fallback_span(state.field.span))?
+                    .local
+                    .reject("component state", state.field.span)?;
+            }
+        }
         for reference in &c.references {
             if let Some(key) = &reference.key {
+                if v.inspect_local {
+                    v.visit(key, 0, 0)
+                        .map_err(|e| e.with_fallback_span(reference.span))?
+                        .local
+                        .reject("reference key", reference.span)?;
+                }
                 v.root(key)
                     .map_err(|error| error.with_fallback_span(reference.span))?;
             }
@@ -541,6 +613,12 @@ pub(crate) fn validate_with_ports(
     for a in &p.actors {
         for reference in &a.references {
             if let Some(key) = &reference.key {
+                if v.inspect_local {
+                    v.visit(key, 0, 0)
+                        .map_err(|e| e.with_fallback_span(reference.span))?
+                        .local
+                        .reject("reference key", reference.span)?;
+                }
                 v.root(key)
                     .map_err(|error| error.with_fallback_span(reference.span))?;
             }
@@ -567,6 +645,11 @@ pub(crate) fn validate_with_ports(
         }
         for action in &a.actions {
             for parameter in &action.parameters {
+                if let Some(trial) = &design
+                    && trial.picker_handler(a, action, parameter)
+                {
+                    continue;
+                }
                 v.root(&parameter.ty)
                     .map_err(|error| error.with_fallback_span(parameter.span))?;
             }
@@ -577,6 +660,14 @@ pub(crate) fn validate_with_ports(
             v.wire_root(&i.target, "interaction target tokens")
                 .map_err(|error| error.with_fallback_span(i.span))?;
         }
+    }
+    if let Some(trial) = design.as_mut() {
+        trial.records = v
+            .heights
+            .into_iter()
+            .filter(|(_, h)| h.local.any())
+            .map(|(name, h)| (name, h.local))
+            .collect();
     }
     if v.has_references && !p.native_profile {
         return Err(error(

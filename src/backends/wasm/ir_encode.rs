@@ -1553,6 +1553,7 @@ fn encode_type_spec_inline(
             Ok(true)
         }
         ast::Type::ElementRef(_)
+        | ast::Type::Local(_)
         | ast::Type::Anchor
         | ast::Type::Form(_)
         | ast::Type::Submission(_)
@@ -1782,6 +1783,7 @@ fn encode_type_spec_interned(
             Ok(())
         }
         ast::Type::ElementRef(_)
+        | ast::Type::Local(_)
         | ast::Type::Anchor
         | ast::Type::Form(_)
         | ast::Type::Submission(_)
@@ -1822,6 +1824,7 @@ fn count_inline_type_spec_nodes(
         | ast::Type::Asset(_)
         | ast::Type::Never
         | ast::Type::ElementRef(_)
+        | ast::Type::Local(_)
         | ast::Type::Anchor
         | ast::Type::Form(_)
         | ast::Type::Submission(_)
