@@ -196,6 +196,7 @@ pub fn snapshot(
         "src",
         "vendor",
         "fixtures/formatting",
+        "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
         "examples/crm-app/model.json",
         "crates/actor-wasm-runtime/Cargo.toml",
         "crates/actor-wasm-runtime/Cargo.lock",
@@ -590,6 +591,31 @@ mod tests {
             false
         )
         .is_ok());
+    }
+
+    #[test]
+    fn production_snapshot_tracks_embedded_markdown_package() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let tmp = env::temp_dir().join(format!(
+            "wodget-markdown-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&tmp).unwrap();
+        let mut hashes = BTreeMap::new();
+        snapshot(root, &tmp, &mut hashes, &[]).unwrap();
+        let path = "stdlib/markdown/1.0.0/doc_markdown_v1.wasm";
+        let bytes = fs::read(tmp.join(path)).unwrap();
+        assert_eq!(bytes, fs::read(root.join(path)).unwrap());
+        assert_eq!(hashes[path], digest(&bytes));
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

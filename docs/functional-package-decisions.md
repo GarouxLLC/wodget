@@ -22,6 +22,12 @@ Empty list operations return an empty list except for seeded reduction. At
 The VM now uses the Web error category for unequal zip and the same typed
 result budget for flatten. The WIR reader retains the plain operation spelling.
 
+The legacy CRM `app.js` baseline changes at 17 calls to `flatten`. The Web
+emitter checks each result with `api.foldCheck` and interns its list type.
+This also changes the board actor's type table and references to its entries.
+The CRM example and its policy are unchanged. The isolated compiler build
+copies and hashes the pinned Markdown module used by `include_bytes!`.
+
 ## F2 syntax trials
 
 **Shallow record updates and expression-local bindings are implemented.**
