@@ -1,0 +1,20 @@
+use std/charts;
+use std/markdown;
+app "Local report" {
+  layout workspace;
+  actor main {
+    uses charts.sankey, markdown.parse_document;
+    resource title: ParseOutput = markdown.parse_document(ParseInput {
+      source: "# Energy", format: "markdown", references: false
+    });
+    resource geometry: SankeyLayoutOutput = charts.sankey(SankeyLayoutInput {
+      width: 480, height: 200, node_width: 10, node_padding: 6, iterations: 4,
+      nodes: [
+        SankeyRawNode { id: "a", label: "A", stage: 0, group: "source" },
+        SankeyRawNode { id: "b", label: "B", stage: 1, group: "target" }
+      ],
+      links: [SankeyRawLink { id: "ab", source: "a", target: "b", value: 10 }]
+    });
+    view { <p>Local report</p> }
+  }
+}

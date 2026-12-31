@@ -149,6 +149,21 @@ fn cli_loading_formatting_and_migration_accept_both_source_suffixes() {
 }
 
 #[test]
+fn package_inventory_finds_file_imports_without_granting_packages() {
+    let source = include_str!("../examples/sankey-wasm-layout/app.std.wodget");
+    assert_eq!(modules::dependencies(source).unwrap(), ["./theme.wodget"]);
+    let invalid = source.replace("charts.sankey", "charts.unknown");
+    assert_eq!(
+        modules::dependencies(&invalid).unwrap_err().code,
+        "STD_EXPORT"
+    );
+    assert_eq!(
+        wodget::parser::parse(source).unwrap_err().code,
+        "STD_MANIFEST"
+    );
+}
+
+#[test]
 fn every_example_uses_canonical_sources_and_all_import_targets_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut pending = vec![root.join("examples"), root.join("libraries")];

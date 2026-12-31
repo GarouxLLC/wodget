@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "StageMeta": {
+      "index": "number",
+      "label": "text",
+      "sublabel": "text"
+    },
+    "RawScenario": {
+      "dataset_id": "text",
+      "dataset_title": "text",
+      "scenario_id": "text",
+      "scenario_title": "text",
+      "scenario_summary": "text",
+      "unit": "text",
+      "stages": {
+        "list": {
+          "record": "StageMeta"
+        }
+      },
+      "nodes": {
+        "list": {
+          "record": "SankeyRawNode"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "SankeyRawLink"
+        }
+      }
+    }
+  },
+  "actors": {
+    "sankey_studio": {
+      "reads": [],
+      "uses": [
+        "charts_sankey"
+      ]
+    }
+  }
+}

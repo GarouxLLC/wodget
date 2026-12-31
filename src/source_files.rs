@@ -13,7 +13,7 @@ fn error(path: &str, message: impl Into<String>) -> Diagnostic {
     e
 }
 pub fn load(entry: &Path, root: Option<&Path>) -> Result<modules::LinkedProgram, Diagnostic> {
-    load_with_entry(entry, root, |_| Ok(()))
+    load_with_entry(entry, root, |_| Ok(()), |_| Ok(()))
 }
 
 /// Transform only the captured entry, retaining the same path and snapshot guards.
@@ -21,6 +21,7 @@ pub(crate) fn load_with_entry(
     entry: &Path,
     root: Option<&Path>,
     transform: impl FnOnce(&mut String) -> Result<(), Diagnostic>,
+    declare: impl FnOnce(&mut crate::ast::Program) -> Result<(), Diagnostic>,
 ) -> Result<modules::LinkedProgram, Diagnostic> {
     let mut transform = Some(transform);
     let entry =
@@ -74,7 +75,7 @@ pub(crate) fn load_with_entry(
         }
         sources.insert(name, text);
     }
-    let mut linked = modules::link(&entry_name, &sources)?;
+    let mut linked = modules::link_with_declarations(&entry_name, &sources, declare)?;
     let inputs = crate::assets::source::inputs(&linked.program)?;
     let mut requests: BTreeMap<String, usize> = BTreeMap::new();
     for input in &inputs {

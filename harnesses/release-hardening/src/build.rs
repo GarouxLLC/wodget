@@ -197,6 +197,7 @@ pub fn snapshot(
         "vendor",
         "fixtures/formatting",
         "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
+        "stdlib/charts/1.0.1/sankey_layout_v1.wasm",
         "examples/crm-app/model.json",
         "crates/actor-wasm-runtime/Cargo.toml",
         "crates/actor-wasm-runtime/Cargo.lock",
@@ -594,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn production_snapshot_tracks_embedded_markdown_package() {
+    fn production_snapshot_tracks_embedded_standard_packages() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -611,10 +612,14 @@ mod tests {
         fs::create_dir(&tmp).unwrap();
         let mut hashes = BTreeMap::new();
         snapshot(root, &tmp, &mut hashes, &[]).unwrap();
-        let path = "stdlib/markdown/1.0.0/doc_markdown_v1.wasm";
-        let bytes = fs::read(tmp.join(path)).unwrap();
-        assert_eq!(bytes, fs::read(root.join(path)).unwrap());
-        assert_eq!(hashes[path], digest(&bytes));
+        for path in [
+            "stdlib/markdown/1.0.0/doc_markdown_v1.wasm",
+            "stdlib/charts/1.0.1/sankey_layout_v1.wasm",
+        ] {
+            let bytes = fs::read(tmp.join(path)).unwrap();
+            assert_eq!(bytes, fs::read(root.join(path)).unwrap());
+            assert_eq!(hashes[path], digest(&bytes));
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 

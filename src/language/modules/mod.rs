@@ -353,16 +353,32 @@ fn resolve_relative_path(importer: &str, specifier: &str) -> Result<String, Diag
     Ok(parts.join("/"))
 }
 /// Parse dependency specifiers for the separately owned filesystem loader.
+/// Package selection is checked during linking. A syntax-only inventory must
+/// still see ordinary imports in an entry with a standard package prelude.
 pub fn dependencies(source: &str) -> Result<Vec<String>, Diagnostic> {
-    Ok(parser::parse_unit(source)?
-        .imports
-        .into_iter()
-        .map(|i| i.path)
-        .collect())
+    let unit = match parser::parse_unit(source) {
+        Err(err) if err.code == "STD_MANIFEST" => {
+            let mut entry = source.to_owned();
+            super::stdlib::lower_entry(&mut entry)?;
+            parser::parse_unit(&entry)?
+        }
+        result => result?,
+    };
+    Ok(unit.imports.into_iter().map(|i| i.path).collect())
 }
 
 /// Link supplied UTF-8 sources. Unreachable files are not read, parsed or emitted.
 pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedProgram, Diagnostic> {
+    link_with_declarations(entry, sources, |_| Ok(()))
+}
+
+/// Add toolchain declarations to the entry scope before resolving imports.
+/// Imported modules retain their own independent lexical environments.
+pub(crate) fn link_with_declarations(
+    entry: &str,
+    sources: &BTreeMap<String, String>,
+    declare: impl FnOnce(&mut Program) -> Result<(), Diagnostic>,
+) -> Result<LinkedProgram, Diagnostic> {
     let entry = resolve_path("", &format!("./{entry}"))?;
     let source = sources
         .get(&entry)
@@ -374,6 +390,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
         ));
     }
     let mut unit = parser::parse_unit(source).map_err(|e| at(e, &entry))?;
+    declare(&mut unit.program).map_err(|e| at(e, &entry))?;
     unit.program
         .sources
         .insert(0, super::source::SourceFile::new(entry.clone(), source));
@@ -417,7 +434,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
         origin_work: 0,
         attempted: BTreeSet::new(),
     };
-    linker.visit(&entry).map_err(|mut error| {
+    linker.visit(&entry, Some(unit)).map_err(|mut error| {
         // Until linking succeeds, locations are qualified by path. Give the
         // acquired failure snapshot its own deterministic, nonaliasing IDs.
         let ids: BTreeMap<_, _> = std::iter::once(&entry)
@@ -544,7 +561,7 @@ struct Linker<'a> {
     attempted: BTreeSet<String>,
 }
 impl Linker<'_> {
-    fn visit(&mut self, path: &str) -> Result<(), Diagnostic> {
+    fn visit(&mut self, path: &str, entry_unit: Option<Unit>) -> Result<(), Diagnostic> {
         if self.exports.contains_key(path) {
             return Ok(());
         }
@@ -581,7 +598,10 @@ impl Linker<'_> {
             ));
         }
         self.attempted.insert(path.into());
-        let unit = parser::parse_unit(source).map_err(|e| at(e, path))?;
+        let unit = match entry_unit {
+            Some(unit) => unit,
+            None => parser::parse_unit(source).map_err(|e| at(e, path))?,
+        };
         if unit.imports.len() > crate::limits::module_imports()
             || unit.exports.len() > crate::limits::module_exports()
             || unit
@@ -682,7 +702,7 @@ impl Linker<'_> {
         for import in &unit.imports {
             let dependency =
                 resolve_path(path, &import.path).map_err(|e| at(e.at_span(import.span), path))?;
-            self.visit(&dependency).map_err(|mut error| {
+            self.visit(&dependency, None).map_err(|mut error| {
                 if error.range.is_none() {
                     error = error.at_span(import.span);
                     error.source = Some(path.into());

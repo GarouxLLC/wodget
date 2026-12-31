@@ -114,6 +114,7 @@ clock, credential, storage or DOM imports.
 | `markdown.export_document` | `markdown_export_document` | 1 |
 | `markdown.normalize_command` | `markdown_normalize_command` | 2 |
 | `markdown.validate_range` | `markdown_validate_range` | 3 |
+| `charts.sankey` | `charts_sankey` | 0 |
 
 **Resolution rules**
 
@@ -122,11 +123,16 @@ clock, credential, storage or DOM imports.
    and lowercase `sha256` pins. The compiler accepts only the built-in
    catalog. No paths, aliases, ranges, network, environment search,
    transitive dependencies or project-supplied approvals participate.
-2. One entry-only `use std/markdown;` selects the namespace. The import set
+2. Entry-only `use std/markdown;` and `use std/charts;` select namespaces.
+   Each may appear once, in either order, before `app`. The import set
    and manifest must agree. The empty set follows ordinary compilation with
-   no package payload. On import, reserve `markdown`, the `markdown_` prefix
-   and contract type names. Use contiguous `markdown.operation` tokens.
+   no package payload. Each imported namespace reserves its name, the
+   corresponding underscore prefix and contract type names. Use contiguous
+   qualified names such as `markdown.parse_document` and `charts.sankey`.
    The same-width internal spelling preserves subsequent diagnostic ranges.
+   After linking, only queries referenced by the actor's resources and
+   actions retain runtime grants. Each needs both an explicit actor use
+   and a policy grant. Unused imports still undergo pin and module checks.
 3. Rehash the toolchain artifact, validate WASM, reject imports and starts,
    then require local-only query contracts with positive byte, node, depth
    and list limits no higher than the built-in ceilings. Use the ordinary
@@ -146,7 +152,8 @@ pins, `STD_EXPORT`, `STD_COLLISION` and `STD_GRANT` for declaration issues,
 and `STD_WASM`, `STD_IMPORTS`, `STD_START`, `STD_SCHEMA`, `STD_CONFINEMENT`
 or `STD_ADMISSION` for rejected toolchain material. `STD_TARGET` rejects
 unsupported targets or mixed manual provider flags. Validation is mandatory.
-Full example adoption, chart packages and time support remain separate work.
+[The P3 examples](standard-package-examples.md) exercise both packages.
+Sankey is the only chart export in version 1.0.1.
 
 ### Evidence
 

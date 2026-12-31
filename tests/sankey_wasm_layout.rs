@@ -1580,7 +1580,7 @@ const scenarioApiPlan = {{
 
 const mainHandle = await mount(document.getElementById('app'), {{
   config: '/happy/manifest.json',
-  wir: '/happy/app.wir',
+  assetBase: '/happy/',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
   capabilities: {{
@@ -1604,7 +1604,7 @@ async function mountScratch(bundlePrefix, layoutCapUrl) {{
   const mod = await import(`${{bundlePrefix}}/dom-shell.mjs`);
   const handle = await mod.mount(el, {{
     config: `${{bundlePrefix}}/manifest.json`,
-    wir: `${{bundlePrefix}}/app.wir`,
+    assetBase: `${{bundlePrefix}}/`,
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
     brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     capabilities: {{

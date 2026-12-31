@@ -12,13 +12,19 @@ pub fn format(source: &str) -> Result<String, Diagnostic> {
     let result = format_unit(source);
     if matches!(&result, Err(e) if e.code == "STD_MANIFEST") {
         let mut lowered = source.to_owned();
-        if let Some(end) = super::stdlib::lower_entry(&mut lowered)? {
+        if let Some((end, libs)) = super::stdlib::lower_entry(&mut lowered)? {
             // Preserve prelude comments verbatim. Restore only qualified tokens,
             // never matching string literals, comments or raw view text.
             let mut body = format_unit(&lowered[end..])?;
             for token in lexer::lex(&body)? {
-                if matches!(&token.kind,Kind::Ident(s) if s.starts_with("markdown_")) {
-                    body.replace_range(token.start + 8..token.start + 9, ".");
+                if let Kind::Ident(s) = &token.kind {
+                    for lib in &libs {
+                        let ns = lib.namespace();
+                        if s.strip_prefix(ns).is_some_and(|rest| rest.starts_with('_')) {
+                            let at = token.start + ns.len();
+                            body.replace_range(at..at + 1, ".");
+                        }
+                    }
                 }
             }
             return Ok(format!("{}\n{body}", &source[..end]));

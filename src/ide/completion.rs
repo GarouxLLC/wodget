@@ -46,35 +46,30 @@ pub struct CompletionItem {
 }
 
 /// Syntax hints only. The compiler still requires the manifest and actor grants.
-pub(super) fn standard_queries(before: &str) -> Vec<CompletionItem> {
+pub(super) fn standard_queries(before: &str) -> Option<(&'static str, Vec<CompletionItem>)> {
     use crate::{
+        language::stdlib::Library,
         lexer::{Kind, lex},
-        providers::neutral::{contract::Type, doc_markdown},
+        providers::neutral::contract::Type,
     };
-    if !before.ends_with("markdown.") {
-        return Vec::new();
-    }
-    let Ok(tokens) = lex(before) else {
-        return Vec::new();
-    };
-    let spelling = |i: usize| &before[tokens[i].start..tokens[i].end];
+    let prefix = before.strip_suffix('.')?;
+    let lib = Library::named(trailing_ident_prefix(prefix))?;
+    let ns = lib.namespace();
+    let tokens = lex(before).ok()?;
     let n = tokens.len();
     if n < 9
-        || [
-            spelling(0),
-            spelling(1),
-            spelling(2),
-            spelling(3),
-            spelling(4),
-            spelling(5),
-        ] != ["use", "std", "/", "markdown", ";", "app"]
-        || spelling(n - 3) != "markdown"
+        || !matches!(&tokens[n-3].kind, Kind::Ident(s) if s==ns)
         || tokens[n - 2].kind != Kind::Symbol('.')
         || tokens[n - 2].end != before.len()
+        || tokens[n - 3].end != tokens[n - 2].start
     {
-        return Vec::new();
+        return None;
     }
-    doc_markdown::contract()
+    let (end, libs) = crate::language::stdlib::prelude(before, &tokens).ok()?;
+    if end == 0 || !libs.contains(&lib) {
+        return None;
+    }
+    let items = lib.contract()
         .operations
         .into_iter()
         .filter_map(|(label, op)| {
@@ -82,8 +77,9 @@ pub(super) fn standard_queries(before: &str) -> Vec<CompletionItem> {
             else {
                 return None;
             };
+            let label = lib.query(&label).to_owned();
             let detail = Some(format!(
-                "std/markdown · local query {label}({input}) -> {output} · requires actor grant markdown_{label}"
+                "std/{ns} · local query {label}({input}) -> {output} · requires actor grant {ns}_{label}"
             ));
             Some(CompletionItem {
                 label,
@@ -92,7 +88,8 @@ pub(super) fn standard_queries(before: &str) -> Vec<CompletionItem> {
                 insert_text: None,
             })
         })
-        .collect()
+        .collect();
+    Some((ns, items))
 }
 
 /// Computes deterministic context-aware completions at 1-based `(file, line, column)`.
@@ -121,8 +118,7 @@ pub fn completions(
 
     let mut items = Vec::new();
     let prefix = trailing_ident_prefix(before);
-    let standard = standard_queries(&before[..before.len() - prefix.len()]);
-    if !standard.is_empty() {
+    if let Some((_, standard)) = standard_queries(&before[..before.len() - prefix.len()]) {
         return filter_and_sort(standard, prefix);
     }
 

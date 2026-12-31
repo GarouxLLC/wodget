@@ -655,9 +655,8 @@ pub fn hover(
     let sf = SourceFile::new(norm_file.clone(), text);
     let (word, word_span) = word_at_position(&sf, line, column)?;
 
-    if let Some(query) = super::completion::standard_queries(&text[..word_span.start_byte])
-        .into_iter()
-        .find(|q| q.label == word)
+    if let Some((ns, queries)) = super::completion::standard_queries(&text[..word_span.start_byte])
+        && let Some(query) = queries.into_iter().find(|q| q.label == word)
     {
         return Some(HoverResult {
             symbol: word,
@@ -665,7 +664,7 @@ pub fn hover(
             contents: query.detail?,
             span: word_span,
             ty: None,
-            owner: Some("std/markdown".into()),
+            owner: Some(format!("std/{ns}")),
             flow_contract_rules: Vec::new(),
         });
     }

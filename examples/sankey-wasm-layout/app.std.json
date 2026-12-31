@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "dependencies": [
+    {
+      "name": "std/charts",
+      "version": "1.0.1",
+      "sha256": "9a0c09e75cbc793ea0bb90fc8d79dee3298b24346600b8cd66ed19a62448733e"
+    }
+  ]
+}

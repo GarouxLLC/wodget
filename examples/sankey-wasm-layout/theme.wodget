@@ -8,9 +8,9 @@ module {
       --bg-stage: #fbfaf7;
       --ink-primary: #14191f;
       --ink-secondary: #434d59;
-      --ink-muted: #687382;
-      --border-soft: #dedbd2;
-      --border-strong: #c8c4b8;
+      --ink-muted: #586575;
+      --border-soft: #80858c;
+      --border-strong: #687382;
       --accent-slate: #1e3a5f;
       --accent-blue: #2563eb;
       --accent-teal: #0f766e;
