@@ -1079,6 +1079,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
                 tag: "input".into(),
                 attributes: vec![],
                 binding: Some(FieldBinding {
+                    scalar: None,
                     property: "value".into(),
                     path: vec!["search".into()],
                     value: state_expr(0, "search"),

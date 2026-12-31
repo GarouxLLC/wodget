@@ -2807,7 +2807,7 @@ impl Vm {
         }
     }
 
-    fn lookup_scalar(&self, name: &str) -> Option<&ScalarSpec> {
+    pub(crate) fn lookup_scalar(&self, name: &str) -> Option<&ScalarSpec> {
         self.program
             .scalars
             .iter()
@@ -6130,10 +6130,10 @@ impl ResultBudget {
 fn checked_collection_call(name: &str, args: &[Value], program: &Program) -> Result<Value, String> {
     let profile = program.value_profile;
     let Some(rest) = name.strip_prefix("$result:") else {
-        return collection_call(name, args, profile, &program.zone_tables);
+        return collection_call(name, args, profile, program);
     };
     let (mut budget, ty, op) = result_budget(rest, program)?;
-    let result = collection_call(op, args, profile, &program.zone_tables)?;
+    let result = collection_call(op, args, profile, program)?;
     budget.visit(&result, ty, &program.type_table, 0)?;
     Ok(result)
 }
@@ -6180,7 +6180,7 @@ fn collection_call(
     call: &str,
     args: &[Value],
     profile: ValueProfile,
-    zones: &[ZoneTable],
+    program: &Program,
 ) -> Result<Value, String> {
     const REJECT: &str = "VALUE_REJECTED";
     let limit = |raw: &str| {
@@ -6252,11 +6252,20 @@ fn collection_call(
                 {
                     return Err(REJECT);
                 }
-                if op == "split_zone"
-                    && crate::value::fixed_zone_offset(part).is_none()
-                    && !zones.iter().any(|z| z.name == part)
-                {
-                    return Err(REJECT);
+                if op == "split_zone" {
+                    let valid = match program.scalars.iter().find(|(name, _)| name == "Zone") {
+                        Some((_, spec @ ScalarSpec::Zone { .. })) => {
+                            spec.normalize_for(part, profile).is_some()
+                        }
+                        // Earlier WIR supplied names through the transition tables.
+                        _ => {
+                            crate::value::fixed_zone_offset(part).is_some()
+                                || program.zone_tables.iter().any(|z| z.name == part)
+                        }
+                    };
+                    if !valid {
+                        return Err(REJECT);
+                    }
                 }
                 parts.push(Value::Text(part.to_owned()));
                 Ok(())
@@ -6829,6 +6838,9 @@ fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
     let [Value::Text(raw), Value::Text(code), opts] = vals else {
         return Err(INVALID.into());
     };
+    if !matches!(opts,Value::Record(fields) if fields.len()==2) {
+        return Err(INVALID.into());
+    }
     let default = wodget_dom_vocab::currency::minor_units(code).ok_or(INVALID)?;
     let rounding = opts
         .get_field("rounding")
@@ -6836,6 +6848,9 @@ fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
         .and_then(RoundingMode::parse)
         .ok_or(INVALID)?;
     let fraction = opts.get_field("fraction").ok_or(INVALID)?;
+    if !matches!(fraction,Value::Record(fields) if fields.len()==2) {
+        return Err(INVALID.into());
+    }
     let digits = match (
         fraction.get_field("tag").and_then(Value::as_str),
         fraction.get_field("value"),
@@ -6867,6 +6882,31 @@ fn format_currency(vals: &[Value], limit: u8) -> Result<Value, String> {
 }
 
 #[test]
+fn split_uses_the_nominal_schema_without_transitions() {
+    let program = Program {
+        scalars: vec![(
+            "Zone".into(),
+            ScalarSpec::Zone {
+                names: vec!["Europe/London".into()],
+            },
+        )],
+        ..Default::default()
+    };
+    let split = |op, s: &str, separator: &str| {
+        collection_call(
+            op,
+            &[Value::Text(s.into()), Value::Text(separator.into())],
+            program.value_profile,
+            &program,
+        )
+    };
+    assert!(split("$bounds:split_zone:3", "Europe/London", ",").is_ok());
+    assert!(split("$bounds:split_zone:3", "Europe/London", "/").is_err());
+    assert!(split("$bounds:split_zone:3", "Asia/Tokyo", ",").is_err());
+    assert!(split("$bounds:split_currency:3", "ZZZ", ",").is_err());
+}
+
+#[test]
 fn currency_requires_well_formed_options_and_rounds_exact_digits() {
     let display = |amount: &str, code: &str, fraction, rounding: &str| {
         format_currency(
@@ -6886,6 +6926,11 @@ fn currency_requires_well_formed_options_and_rounds_exact_digits() {
     for bad in [
         Value::Null,
         Value::variant("unknown", Value::Null),
+        Value::record(vec![
+            ("tag".into(), Value::Text("digits".into())),
+            ("value".into(), Value::Num(2.0)),
+            ("extra".into(), Value::Null),
+        ]),
         Value::variant("currency_default", Value::Num(2.0)),
         Value::variant("digits", Value::Null),
         digits(-1.0),

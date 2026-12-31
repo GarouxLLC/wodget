@@ -532,6 +532,8 @@ pub enum Stmt {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldBinding {
     pub property: String,
+    /// WIR v13 retains the nominal schema of a refined text control.
+    pub scalar: Option<String>,
     pub path: Vec<String>,
     pub value: Expr,
 }
@@ -1391,6 +1393,11 @@ impl<'a> Decoder<'a> {
                 binding: self.read_opt(|d| {
                     Ok(FieldBinding {
                         property: d.read_str()?,
+                        scalar: if version >= WIR_FORMATTING_VERSION {
+                            d.read_opt(Self::read_str)?
+                        } else {
+                            None
+                        },
                         path: d.read_vec(MAX_VEC_LEN, Self::read_str)?,
                         value: d.read_expr(next)?,
                     })
@@ -3038,6 +3045,7 @@ pub mod encode {
 
     #[derive(Default)]
     pub struct Encoder {
+        formatting: bool,
         buf: Vec<u8>,
         string_table: Option<(Vec<String>, BTreeMap<String, usize>)>,
     }
@@ -3047,6 +3055,7 @@ pub mod encode {
             Self {
                 buf: Vec::new(),
                 string_table: None,
+                formatting: false,
             }
         }
 
@@ -3054,6 +3063,7 @@ pub mod encode {
             Self {
                 buf: Vec::new(),
                 string_table: Some((Vec::new(), BTreeMap::new())),
+                formatting: false,
             }
         }
 
@@ -3595,6 +3605,9 @@ pub mod encode {
                     });
                     self.write_opt(binding, |e, b| {
                         e.write_str(&b.property);
+                        if e.formatting {
+                            e.write_opt(&b.scalar, |e, s| e.write_str(s));
+                        }
                         e.write_vec(&b.path, |e2, s| e2.write_str(s));
                         e.write_expr(&b.value);
                     });
@@ -3840,6 +3853,7 @@ pub mod encode {
         let needs_v9 =
             needs_v10 || !program.type_table.is_empty() || !program.zone_tables.is_empty();
         let mut body = Encoder::with_string_table();
+        body.formatting = needs_v13;
         write_program_body(
             &mut body, program, true, true, needs_v9, needs_v10, needs_v11, needs_v12,
         );

@@ -464,7 +464,6 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                     && matches!(ty.as_str(), "Zone" | "CurrencyCode")
                 {
                     if ty == "Zone" {
-                        w.uses_zone_tables = true;
                         "split_zone"
                     } else {
                         "split_currency"
@@ -526,7 +525,6 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                 let idx = w.intern_type_spec(arg_ty, ctx)?;
                 w.str(&format!("$encode_json:{idx}:{scalar_name}"))?;
             } else if name == "format_currency" {
-                w.needs_v13 = true;
                 let limit = limits
                     .get("formatting_fraction")
                     .copied()
@@ -830,6 +828,13 @@ fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Resul
             }
             w.opt(binding.as_ref(), |w, b| {
                 w.str(&b.property)?;
+                if w.needs_v13 {
+                    let scalar = match &b.value.ty {
+                        ast::Type::Record(name) if nominal_formatting_type(name) => Some(name),
+                        _ => None,
+                    };
+                    w.opt(scalar, |w, name| w.str(name))?;
+                }
                 w.slice(&b.path, |w, p| w.str(p))?;
                 encode_expr(w, ctx, &b.value)
             })?;
@@ -2086,6 +2091,7 @@ struct ActorSliceRefs {
 /// Pre-indexed `BTreeMap` lookup tables built once per program to avoid
 /// repeated linear `.iter().find(...)` scans during per-actor WIR slicing.
 pub(crate) struct ProgramIndex<'a> {
+    isolation_version: u32,
     records: BTreeMap<&'a str, &'a ast::Record>,
     unions: BTreeMap<&'a str, &'a ast::Union>,
     functions: BTreeMap<&'a str, (usize, &'a ir::Function)>,
@@ -2095,8 +2101,11 @@ pub(crate) struct ProgramIndex<'a> {
 }
 
 impl<'a> ProgramIndex<'a> {
-    pub(crate) fn new(program: &'a ast::Program, ir_program: &'a ir::Program) -> Self {
+    pub(crate) fn new(checked: &'a Checked<'_>) -> Self {
+        let program = &checked.program;
+        let ir_program = &checked.ir;
         Self {
+            isolation_version: isolation_version(checked),
             records: program
                 .records
                 .iter()
@@ -2616,7 +2625,14 @@ fn encode_wir_inner<'a>(
     w.usize_u32(base_scalars.len() + extra_scalars.len())?;
     // All isolated slices must advertise one version, even when a sibling
     // actor is the only user of formatting types.
-    w.needs_v13 = isolation_version == Some(WIR_FORMATTING_VERSION);
+    w.needs_v13 = isolation_version == Some(WIR_FORMATTING_VERSION)
+        || (program.native_profile
+            && (base_scalars
+                .iter()
+                .any(|(name, _)| nominal_formatting_type(name))
+                || extra_scalars
+                    .iter()
+                    .any(|(name, _)| nominal_formatting_type(name))));
     for (name, spec) in base_scalars
         .into_iter()
         .chain(extra_scalars.iter().map(|(name, spec)| (name, spec)))
@@ -2624,11 +2640,9 @@ fn encode_wir_inner<'a>(
         w.str(name)?;
         match name.as_str() {
             "CurrencyCode" if program.native_profile => {
-                w.needs_v13 = true;
                 w.u8(8);
             }
             "Zone" if program.native_profile => {
-                w.needs_v13 = true;
                 w.u8(9);
                 // Constructors need the allowlist even without time formatting.
                 // Keep transitions out of parse-only programs.
@@ -2973,7 +2987,7 @@ pub(super) fn encode_with_profile(
     )
 }
 
-/// Encodes an isolated `WIR1` v12 binary slice containing ONLY Actor `actor_idx`,
+/// Encodes an isolated `WIR1` binary slice containing ONLY Actor `actor_idx`,
 /// ONLY the `data_stores` that Actor `actor_idx` reads (with exact per-field
 /// `TypeSpec` schemas for `deliver_store_update`), ONLY the `operations`
 /// referenced by Actor `actor_idx` (with peer query names stripped from
@@ -2990,7 +3004,7 @@ pub fn encode_actor_slice(
     value_profile: super::ValueProfile,
     actor_idx: usize,
 ) -> Result<Vec<u8>, Diagnostic> {
-    let index = ProgramIndex::new(&checked.program, &checked.ir);
+    let index = ProgramIndex::new(checked);
     encode_actor_slice_with_index(checked, policy, value_profile, actor_idx, &index)
 }
 
@@ -3107,12 +3121,45 @@ pub(crate) fn encode_actor_slice_with_index(
         &filtered_fns,
         Some(&refs.scalars),
         true,
-        Some(isolation_version(checked)),
+        Some(index.isolation_version),
     )
 }
 
+fn nominal_formatting_type(name: &str) -> bool {
+    matches!(name, "Zone" | "CurrencyCode")
+}
+
 pub(super) fn isolation_version(checked: &Checked<'_>) -> u32 {
-    if checked.formatting.is_some() {
+    if checked.formatting.is_none() {
+        return WIR_STORE_SCHEMA_VERSION;
+    }
+    // Rounding and the other UIX formatting types alone need no new tags.
+    // Scan once per bundle, before pruning unrelated actors from each slice.
+    let scalars = collect_conversion_builtin_scalars(
+        &checked.ir,
+        &checked.program,
+        &checked.ir.actors,
+        &checked
+            .authority
+            .operations
+            .iter()
+            .map(|(name, op)| {
+                (
+                    name.as_str(),
+                    op.kind,
+                    op.invalidates.as_slice(),
+                    &op.output,
+                )
+            })
+            .collect::<Vec<_>>(),
+        &checked.program.data.iter().collect::<Vec<_>>(),
+        &checked.ir.functions.iter().collect::<Vec<_>>(),
+    );
+    if scalars
+        .keys()
+        .chain(checked.ir.scalars.keys())
+        .any(|name| nominal_formatting_type(name))
+    {
         WIR_FORMATTING_VERSION
     } else {
         WIR_STORE_SCHEMA_VERSION

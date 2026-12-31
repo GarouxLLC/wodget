@@ -1632,6 +1632,7 @@ fn fix2_math_domain_traps_in_vdom_observe_policy_binding_and_host_ref() {
         tag: "input".into(),
         attributes: vec![],
         binding: Some(FieldBinding {
+            scalar: None,
             property: "value".into(),
             path: vec!["x".into()],
             value: bad_math(),

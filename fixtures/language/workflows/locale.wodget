@@ -8,10 +8,14 @@ app "Locale conformance" {
   }
   actor main {
     state amount:Amount="1.2345";
+    state precision:number=1;
     state code:text="ZZZ";
     state zone:text="Asia/Tokyo";
+    state currency:CurrencyCode="USD";
+    state region:Zone="utc";
     action change() {
       set amount=Amount::literal("2.7567");
+      set precision=3;
       set code="USD";
       set zone="Europe/London";
     }
@@ -25,12 +29,16 @@ app "Locale conformance" {
         <p class="usd">{format_currency(amount,CurrencyCode::literal("USD"),CurrencyFormat{fraction:FractionRule::digits(2),rounding:Rounding::literal("half_up")})}</p>
         <p class="jpy">{format_currency(amount,CurrencyCode::literal("JPY"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
         <Price amount={amount}></Price>
-        <p class="xxx">{format_currency(amount,CurrencyCode::literal("XXX"),CurrencyFormat{fraction:FractionRule::digits(1),rounding:Rounding::literal("half_up")})}</p>
+        <p class="xxx">{format_currency(amount,CurrencyCode::literal("XXX"),CurrencyFormat{fraction:FractionRule::digits(precision),rounding:Rounding::literal("half_up")})}</p>
         <p class="constant">{format_currency(Amount::literal("1.2345"),CurrencyCode::literal("KWD"),CurrencyFormat{fraction:FractionRule::currency_default(),rounding:Rounding::literal("half_up")})}</p>
         <p class="code">{has_value(CurrencyCode(code))}</p>
         <p class="zone">{has_value(Zone(zone))}</p>
         <button class="change" type="button" on:click={change()}>Change</button>
         <button class="again" type="button" on:click={change()}>Repeat</button>
+        <input class="currency-edit" aria-label="Currency" bind:value={currency}>
+        <input class="zone-edit" aria-label="Zone" bind:value={region}>
+        <p class="currency-model">{text(currency)}</p>
+        <p class="zone-model">{text(region)}</p>
       </div>
     }
   }

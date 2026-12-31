@@ -1385,6 +1385,7 @@ fn hydrate_binds_field_binding_and_drag_and_dialog_and_host() {
             tag: "input".to_owned(),
             attributes: vec![("type".to_owned(), "text".to_owned())],
             binding: Some(FieldBinding {
+                scalar: None,
                 property: "value".to_owned(),
                 path: vec!["name".to_owned()],
                 value: state_expr(0, "name"),

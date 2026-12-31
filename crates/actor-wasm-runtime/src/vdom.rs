@@ -41,6 +41,7 @@ pub enum ListenerKind {
         actor_idx: usize,
         scope: Option<u32>,
         property: String,
+        scalar: Option<String>,
         path: Vec<String>,
         locals: Arc<[(String, Value)]>,
     },
@@ -1466,6 +1467,7 @@ impl VdomEngine {
                         actor_idx,
                         scope,
                         property,
+                        scalar,
                         path,
                         locals,
                     } => {
@@ -1478,6 +1480,22 @@ impl VdomEngine {
                             }
                             _ => event_value(&payload, false, vm.program.value_profile),
                         };
+                        // Invalid edits remain drafts. Do not publish to state or
+                        // trigger dependent resource refreshes.
+                        if let Some(name) = scalar {
+                            let Some(value) = new_val.as_str() else {
+                                return Ok((0, vec![]));
+                            };
+                            if vm
+                                .lookup_scalar(&name)
+                                .and_then(|spec| {
+                                    spec.normalize_for(value, vm.program.value_profile)
+                                })
+                                .is_none()
+                            {
+                                return Ok((0, vec![]));
+                            }
+                        }
                         vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
                         vm.flush_all_resources();
                         if let Some(err) = vm.take_last_error() {
@@ -3054,6 +3072,7 @@ fn eval_node(
 
             if let Some(FieldBinding {
                 property,
+                scalar,
                 path,
                 value,
             }) = binding
@@ -3087,6 +3106,7 @@ fn eval_node(
                                 actor_idx,
                                 scope: target_scope,
                                 property: property.clone(),
+                                scalar: scalar.clone(),
                                 path: path.clone(),
                                 locals: snapshot_locals(locals, locals_snap),
                             },
@@ -3128,6 +3148,7 @@ fn eval_node(
                                 actor_idx,
                                 scope: target_scope,
                                 property: property.clone(),
+                                scalar: scalar.clone(),
                                 path: path.clone(),
                                 locals: snapshot_locals(locals, locals_snap),
                             },
@@ -3153,6 +3174,7 @@ fn eval_node(
                                 actor_idx,
                                 scope: target_scope,
                                 property: property.clone(),
+                                scalar: scalar.clone(),
                                 path: path.clone(),
                                 locals: snapshot_locals(locals, locals_snap),
                             },

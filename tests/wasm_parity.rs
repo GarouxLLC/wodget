@@ -143,6 +143,7 @@ fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
                     | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
                     | wodget::wasm::ir_encode::WIR_LAYOUT_VERSION
                     | wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
+                    | wodget::wasm::ir_encode::WIR_FORMATTING_VERSION
             ),
             "{name}: unexpected WIR v{v} in {rel}"
         );

@@ -1705,15 +1705,18 @@ emission; all guarantees remain conditional on `W-A1..W-A5`):
     slices and actor-indexed prerendered replay envelopes without requiring
     `app.wir`.
   - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
-    v12 slices (v13 for UIX-13 formatting programs) in `actor-{i}.wir` containing only Actor `i`'s state, views,
+    v12 slices (v13 for bundles using nominal UIX currency or zone schemas)
+    in `actor-{i}.wir` containing only Actor `i`'s state, views,
     resources, actions, reachable functions/scalars, and read stores/operations
     (never peer actors' code, peer query names in `op.invalidates`, peer
     capabilities, or write-only sibling store initializers), along with
     per-field `store_field_types` schemas. WIR v13 adds scalar tags 8
     (`CurrencyCode`, pinned code set) and 9 (`Zone`, a vector of admitted
-    names plus implicit UTC and fixed offsets). Parse-only uses omit transition
-    data. Shared WIR uses v13 when emitting these tags or the bounded
-    `$currency` call. Earlier versions retain their original scalar meanings.
+    names plus implicit UTC and fixed offsets). In v13 field bindings carry
+    an optional scalar name after the property. Invalid edits preserve the
+    last admitted model. Parse-only uses omit transition data. Shared WIR
+    uses v13 for these schemas. `$currency` carries the fraction bound.
+    Earlier versions retain their original scalar meanings.
     Rebuild runtime and WIR together. See [C4](c4-locale-scope.md).
     `manifest.runtime.actor_modules`
     records the unified per-actor runtime `.wasm` (`actor_wasm_runtime.wasm`),

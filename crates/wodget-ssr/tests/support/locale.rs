@@ -26,12 +26,30 @@ fn parse_only_zone_names_and_wire_versions() {
     let plain = source.replace("has_value(Zone(input))", "input");
     for mode in MODES {
         let base = wasm(&plain, POLICY, mode, false, Settings::Default);
+        let base_bytes = base
+            .app_wir
+            .as_ref()
+            .unwrap_or_else(|| &base.binary_files["actor-0.wir"]);
         assert!(base.manifest.wir_version < WIR_FORMATTING_VERSION);
+        let mut no_formatting: Value = serde_json::from_str(POLICY).unwrap();
+        no_formatting.as_object_mut().unwrap().remove("formatting");
+        let without = wasm(
+            &plain,
+            &no_formatting.to_string(),
+            mode,
+            false,
+            Settings::Default,
+        );
+        let without_bytes = without
+            .app_wir
+            .as_ref()
+            .unwrap_or_else(|| &without.binary_files["actor-0.wir"]);
+        assert_eq!(base_bytes, without_bytes);
         for named in [false, true] {
             let policy = if named {
                 POLICY.to_owned()
             } else {
-                POLICY.replace(r#""America/New_York", "Europe/London""#, "")
+                no_formatting.to_string()
             };
             let bundle = wasm(source, &policy, mode, false, Settings::Default);
             assert_eq!(bundle.manifest.wir_version, WIR_FORMATTING_VERSION);
@@ -44,6 +62,33 @@ fn parse_only_zone_names_and_wire_versions() {
             assert!(program.scalars.iter().any(|(name, spec)| name == "Zone"
                 && matches!(spec, ScalarSpec::Zone { .. })
                 && spec.normalize("Europe/London").is_some() == named));
+        }
+    }
+}
+
+#[test]
+fn siblings_agree_on_wire_version_without_copying_nominal_schemas() {
+    use actor_wasm_runtime::ir_bin::{WIR_FORMATTING_VERSION, decode_program};
+    let source = r#"app "Siblings" { layout workspace;
+        actor other {view {<p>Other</p>}}
+        actor main {state input:text="ZZZ"; view {<p>{has_value(CurrencyCode(input))}</p>}}
+    }"#;
+    let mut policy: Value = serde_json::from_str(POLICY).unwrap();
+    policy["actors"]["other"] = json!({"reads":[],"uses":[]});
+    for mode in [Mode::Immediate, Mode::Staged] {
+        let bundle = wasm(source, &policy.to_string(), mode, false, Settings::Default);
+        assert_eq!(bundle.manifest.wir_version, WIR_FORMATTING_VERSION);
+        for index in 0..2 {
+            let bytes = &bundle.binary_files[&format!("actor-{index}.wir")];
+            assert_eq!(&bytes[4..8], &WIR_FORMATTING_VERSION.to_le_bytes());
+            let program = decode_program(bytes).unwrap();
+            assert_eq!(
+                program
+                    .scalars
+                    .iter()
+                    .any(|(name, _)| name == "CurrencyCode"),
+                program.actors[0].name == "main"
+            );
         }
     }
 }
@@ -133,7 +178,7 @@ fn locale_matrix() {
                             "$2.76",
                             "JPY 3",
                             "CLF 2.7567",
-                            "XXX 2.8",
+                            "XXX 2.757",
                             "KWD 1.235",
                             "true",
                             "true"

@@ -40,15 +40,39 @@ manifest. Mount and hydration leave an enclosing host document alone.
   digit limit and uses exact decimal rescaling. This preserves dynamic option
   dependencies and the distinction between an unknown code and a known code
   without a default.
-- WIR v13 carries nominal currency and zone scalar tags. The latter includes
-  only configured names. UTC and fixed offsets are intrinsic. A program that
-  only constructs zones omits transitions. JSON value validation and dynamic
-  constructors share scalar normalization. A failed dynamic parse returns
-  an absent option. Legacy user types retain their own schemas.
+- WIR v13 carries nominal currency and zone scalar tags. The zone schema
+  includes only configured names. UTC and fixed offsets are intrinsic.
+  A program that only constructs or splits zones omits transitions.
+  A failed dynamic parse returns an absent option. Invalid bound edits
+  leave actor state unchanged. The actor's internal JSON schema validator
+  uses the same scalar normalization. The UIX checker still rejects direct
+  `decode_json::<Zone>` and `decode_json::<CurrencyCode>`. Legacy user
+  types retain their own schemas.
+- The compiler selects v13 across an isolated bundle if any slice needs
+  a nominal formatting schema. Each slice still gets only its own schemas.
+  Rounding alone leaves an isolated program at v12. With an unused zone
+  policy the plain fixture emits byte-identical WIR to the same fixture
+  without a formatting policy.
 - Rebuild the actor and WIR together. The new reader accepts earlier WIR
   versions. Earlier readers reject v13. A pre-v13 text schema cannot recover
   a lost nominal constraint. The [regressions](../crates/wodget-ssr/tests/support/locale.rs)
   exercise both the wire boundary and the [workflow](../fixtures/language/workflows/locale.wodget).
+
+## Post-change evidence
+
+The Windows release build of `actor_wasm_runtime.wasm` for
+`wasm32-wasip1` grew from 700,573 bytes at PR #42 (`af8ebeb7a3ba`) to
+706,025 bytes (`66037c52f0e0`), an increase of 5,452 bytes (0.78%).
+The shared runtime carries the pinned codes even for apps without formatting.
+No additional browser runtime script is needed.
+
+The regression matrix covers Web/SES, static Web and fresh, server-rendered
+and hydrated shared, immediate and staged WASM. It checks both language
+selections at 320 CSS pixels, including accessible names, keyboard focus
+and tab order, layout of an isolated amount, dynamic precision, invalid and
+valid edits, and adoption without fallback. These Chromium observations
+are limited to the fixture. Speech, other browsers and human review remain
+separate work.
 
 ## Baseline at PR #42
 
@@ -103,16 +127,16 @@ an action. In each cell the arrow separates the initial display and update.
 | EUR, explicit zero digits | EUR 1 → EUR 3 | EUR 1.23 → EUR 2.76 |
 | USD, explicit two digits | $1.23 → $2.76 | $1.23 → $2.76 |
 
-The [VM formatter](../crates/actor-wasm-runtime/src/vm.rs#L6970)
-reads `fraction.kind`, while
+The [original VM formatter](https://github.com/GarouxLLC/wodget/blob/91c81a49cee41754d076b9a678e08ccac79fbbaf/crates/actor-wasm-runtime/src/vm.rs#L6970)
+read `fraction.kind`, while
 [variant values](../crates/actor-wasm-runtime/src/value.rs#L497)
-carry `tag` and `value`. The fallback uses zero digits for JPY and two
+carry `tag` and `value`. The fallback used zero digits for JPY and two
 for everything else. This explains both the ignored explicit precision and
 the misleading success of the USD example. The discrepancy changes the
 displayed amount. This probe did not test persistence.
 
-**Repair.** Decode the actual variant, validate digits and reject malformed
-options. Use the [pinned defaults](../src/values/formatting/pinned.rs)
+**Original recommendation.** Decode the actual variant, validate digits and reject malformed
+options. Use the [pinned defaults](../crates/wodget-dom-vocab/src/currency.rs)
 everywhere. The checker already requires a statically known currency with
 a default whenever an explicit digit count is absent. Resolve that default
 in checked lowering where possible. Keep dynamic options and their
@@ -135,10 +159,10 @@ selects New York and London. Read both strings from actor state.
 An app can therefore take different branches before it even calls a
 formatter. The [checker](../src/language/formatting.rs#L177) and
 [Web implementation](../src/backends/web/formatting.rs) consult tables.
-The [VM parse path](../crates/actor-wasm-runtime/src/vm.rs#L2295)
-normalizes the underlying scalar, which for these names is bounded text.
+The [original VM parse path](https://github.com/GarouxLLC/wodget/blob/91c81a49cee41754d076b9a678e08ccac79fbbaf/crates/actor-wasm-runtime/src/vm.rs#L2295)
+normalized the underlying scalar, which for these names was bounded text.
 
-**Repair.** Preserve nominal type identity through lowering and add one Rust
+**Original recommendation.** Preserve nominal type identity through lowering and add one Rust
 admission path for these types. Reuse the pinned currency set and admitted
 zone names, including when a program only parses values. Audit split, JSON
 decoding, typed inputs and other construction paths against the same rules.
@@ -154,12 +178,12 @@ updates, with separate assertions for adoption and fallback. Include both
 Web emitters. Run the flow cases for input, option and selector dependencies.
 SSR and the client can agree on the same incorrect result.
 
-## Document language and direction
+## Document language and direction at PR #42
 
 The [Web page](../src/backends/web/html.rs), [WASM page](../src/backends/wasm/dom_shell/assets/page/index.html)
-and [SSR page](../crates/wodget-ssr/src/shell/document.html) currently emit
-`lang="en"` with no root `dir`. The [static page check](../src/analysis/a11y.rs#L2934)
-checks for a nonempty locale string. It cannot establish the language of
+and [SSR page](../crates/wodget-ssr/src/shell/document.html) emitted
+`lang="en"` with no root `dir`. The [original static page check](https://github.com/GarouxLLC/wodget/blob/91c81a49cee41754d076b9a678e08ccac79fbbaf/src/analysis/a11y.rs#L2934)
+checked for a nonempty locale string. It could not establish the language of
 the rendered document. [SSR requests](../crates/wodget-ssr/src/stream.rs#L496)
 have no explicit presentation selector.
 

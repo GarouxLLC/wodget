@@ -4905,7 +4905,7 @@ fn emit_bundle_scoped(
     let (app_wir, runtime_wir, actor_modules, effective_profile, wir_version) =
         match actor_isolation {
             ActorIsolationMode::PerActor => {
-                let slice_index = ir_encode::ProgramIndex::new(&checked.program, &checked.ir);
+                let slice_index = ir_encode::ProgramIndex::new(checked);
                 let mut modules = Vec::with_capacity(checked.ir.actors.len());
                 let mut slice_records: Vec<(String, Vec<u8>)> =
                     Vec::with_capacity(checked.ir.actors.len());

@@ -31,6 +31,22 @@
   const start = node.nodeValue.indexOf(amount);
   if (x(start) >= x(start + amount.length - 1) || (x(0) < x(start)) !== (direction === "ltr"))
     throw Error("unexpected bidirectional layout");
+  if (update) {
+    const edit = async (field, value, expected) => {
+      const control = document.querySelector("." + field + "-edit");
+      control.value = value;
+      control.dispatchEvent(new Event("input", {bubbles: true}));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const actual = document.querySelector("." + field + "-model").textContent.trim();
+      if (actual !== expected) throw Error(field + " " + value + " published " + actual);
+    };
+    await edit("currency", "ZZZ", "USD");
+    await edit("currency", "KWD", "KWD");
+    await edit("zone", "Asia/Tokyo", "utc");
+    await edit("zone", "Europe/London", "Europe/London");
+    await edit("zone", "+23:59", "+23:59");
+    await edit("zone", "+24:00", "+23:59");
+  }
   return ["kwd","krw","eur","usd","jpy","clf","xxx","constant","code","zone"]
     .map(name => document.querySelector("." + name).textContent.trim());
 })
