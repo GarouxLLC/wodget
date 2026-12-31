@@ -265,15 +265,11 @@ pub(crate) fn admit(p: &Program, op: &Operation, b: &Binding) -> Result<(), Diag
             if response.project.is_some() {
                 return Err(fail());
             }
-            match response.effect {
-                Effect::Applied if (200..300).contains(&response.status) => {
-                    applied = true;
-                }
-                Effect::NotApplied
-                    if [400, 401, 403, 404, 409, 412, 413, 415, 422, 429]
-                        .contains(&response.status) => {}
-                _ => return Err(fail()),
+            let positive = matches!(response.effect, Effect::Applied);
+            if wodget_dom_vocab::host::wire_applied(response.status) != Some(positive) {
+                return Err(fail());
             }
+            applied |= positive;
         }
         if !applied || variants.len() != union.variants.len() {
             return Err(fail());

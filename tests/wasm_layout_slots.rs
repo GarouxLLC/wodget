@@ -459,14 +459,21 @@ app "SurfaceFeatureWalk" {
         wodget::wasm::ir_encode::WIR_STORE_SCHEMA_VERSION
     );
 
-    // DomShellFeatures must detect drag from the named surface view.
+    // DomShellFeatures must detect drag from the named surface view and emit lazy adapters/drag.mjs.
     assert!(
         bundle.manifest.dom_shell_features.has_drag,
         "DomShellFeatures must walk actor.surfaces and enable has_drag"
     );
     assert!(bundle.dom_shell_mjs.contains("findContainingActorRoot("));
-    assert!(bundle.dom_shell_mjs.contains("hitTestDragTarget("));
+    assert!(!bundle.dom_shell_mjs.contains("hitTestDragTarget("));
+    let drag_adapter = bundle
+        .extra_text_files
+        .get("adapters/drag.mjs")
+        .expect("drag surface bundle must emit standalone adapters/drag.mjs");
+    assert!(drag_adapter.contains("hitTestDragTarget("));
+    assert!(bundle.manifest.runtime.adapters.contains_key("drag"));
     assert_valid_es_module("surface drag dom-shell.mjs", &bundle.dom_shell_mjs);
+    assert_valid_es_module("surface drag adapters/drag.mjs", drag_adapter);
 
     // Verify `$decode_json:0` was interned into the string table while staging section 10.
     let wir_str = String::from_utf8_lossy(slice0);
@@ -564,6 +571,7 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                 required_capabilities: None,
             },
         ]),
+        adapters: std::collections::BTreeMap::new(),
     };
     let json = serde_json::to_string(&refs).expect("serialize RuntimeRefs with actor_modules");
     assert!(json.contains("\"actor_modules\""));
@@ -839,8 +847,16 @@ fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() 
             .contains("a.actorIdx !== b.actorIdx && (a.el.contains(b.el) || b.el.contains(a.el))"),
         "initDeclaredSurfaces must reject nesting across ALL surface pairs including same-actor pairs"
     );
-    assert!(shell.contains("SURFACE_INVALID: manifest.surfaces must be an array"));
-    assert!(shell.contains("SURFACE_CONFLICT: duplicate declared surface slot"));
+    assert!(
+        shell.contains(
+            "function invalidSurface(detail) { shellFailure('SURFACE_INVALID', detail); }"
+        )
+    );
+    assert!(shell.contains("invalidSurface('manifest.surfaces must be an array')"));
+    assert!(shell.contains(
+        "function conflictingSurface(detail) { shellFailure('SURFACE_CONFLICT', detail); }"
+    ));
+    assert!(shell.contains("conflictingSurface(`duplicate declared surface slot"));
     assert!(shell.contains("el === rootEl"));
     assert!(shell.contains("el.contains(rootEl)"));
     assert!(shell.contains("el === document.documentElement || el === document.body"));

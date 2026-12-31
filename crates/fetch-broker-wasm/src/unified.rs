@@ -635,17 +635,14 @@ fn push_relay_edges(out: &mut Vec<u8>, edges: &[RelayEdge]) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 // 1. Neutral Response Evaluation & Mutation Settlement (FM-06)
 
-pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralResponseInput, i32> {
-    check_neutral_input_budget(bytes)?;
-    let mut dec = Decoder::new(bytes);
-
-    let rules_len = dec.read_count(MAX_VEC_LEN)?;
+fn read_rules(dec: &mut Decoder<'_>, limit: usize) -> Result<Vec<NeutralRule>, i32> {
+    let rules_len = dec.read_count(limit)?;
     let mut rules = Vec::with_capacity(rules_len.min(dec.remaining() / 24));
     for _ in 0..rules_len {
-        let status = read_u16_status(&mut dec)?;
+        let status = read_u16_status(dec)?;
         let has_body_hash = dec.read_bool()?;
         let body_hash = dec.read_bytes()?;
-        let headers = read_header_matches(&mut dec)?;
+        let headers = read_header_matches(dec)?;
         let verdict = decode_verdict(dec.read_u8()?)?;
         let comp_tag = decode_completion_tag(dec.read_u8()?)?;
         let has_variant = dec.read_bool()?;
@@ -666,6 +663,76 @@ pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralR
         });
     }
 
+    Ok(rules)
+}
+
+pub(crate) struct RuleTable {
+    pub(crate) kind: OpKind,
+    pub(crate) rules: Vec<NeutralRule>,
+}
+
+impl RuleTable {
+    pub fn decode(bytes: &[u8]) -> Result<Self, i32> {
+        check_neutral_input_budget(bytes)?;
+        let mut dec = Decoder::new(bytes);
+        let kind = decode_op_kind(dec.read_u8()?)?;
+        let rules = read_rules(&mut dec, wodget_dom_vocab::host::MAX_EFFECT_ROWS)?;
+        dec.finish()?;
+        if rules.is_empty() {
+            return Err(ERR_INVALID_TAG);
+        }
+        Ok(Self { kind, rules })
+    }
+
+    pub(crate) fn stream_start(
+        &self,
+        bytes: &[u8],
+    ) -> Result<crate::transport::StreamStartMatchOutput, i32> {
+        use crate::transport::{StreamStartRule, match_stream_start_rules};
+        check_neutral_input_budget(bytes)?;
+        let mut dec = Decoder::new(bytes);
+        let status = read_u16_status(&mut dec)?;
+        let observed = read_header_matches(&mut dec)?;
+        dec.finish()?;
+        let pairs: Vec<_> = observed.into_iter().map(|h| (h.name, h.value)).collect();
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .map(|rule| StreamStartRule {
+                valid_rule: true,
+                headers_valid: true,
+                status: rule.status.into(),
+                completion_tag: completion_tag(rule.completion.tag),
+                has_body_sha256: rule.has_body_hash,
+                headers: rule
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.clone(), h.value.clone()))
+                    .collect(),
+            })
+            .collect();
+        Ok(match_stream_start_rules(status.into(), &pairs, &rules))
+    }
+
+    pub fn evaluate(
+        &self,
+        observation: &EvaluateNeutralResponseInput,
+    ) -> Result<NeutralResponseOutput, i32> {
+        if !observation.rules.is_empty()
+            || observation.op_kind != self.kind
+            || !observation.dispatched
+        {
+            return Err(ERR_INVALID_TAG);
+        }
+        evaluate_rules(&self.rules, observation, true)
+    }
+}
+
+pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralResponseInput, i32> {
+    check_neutral_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let rules = read_rules(&mut dec, MAX_VEC_LEN)?;
     let resp = ObservedResponse {
         status: read_u16_status(&mut dec)?,
         has_body_hash: dec.read_bool()?,
@@ -947,13 +1014,39 @@ pub fn dispatch_evaluate_neutral_response(bytes: &[u8], out: &mut Vec<u8>) -> i3
         Ok(v) => v,
         Err(code) => return code,
     };
-    let eval = neutral_response::evaluate_response(&input.rules, &input.resp, &input.completion);
+    match evaluate_rules(&input.rules, &input, false) {
+        Ok(result) => {
+            out.push(result.eval_tag);
+            out.extend_from_slice(&result.rule_index_or_count.to_le_bytes());
+            out.push(result.verdict);
+            out.push(result.settled_outcome);
+            i32::from(result.eval_tag)
+        }
+        Err(code) => code,
+    }
+}
+
+fn evaluate_rules(
+    rules: &Vec<NeutralRule>,
+    input: &EvaluateNeutralResponseInput,
+    registered: bool,
+) -> Result<NeutralResponseOutput, i32> {
+    let eval = neutral_response::evaluate_response(rules, &input.resp, &input.completion);
+    let rule_code = registered
+        && match &eval {
+            EvalResult::Matched { rule_index, .. } | EvalResult::Indeterminate { rule_index } => {
+                rules
+                    .get(*rule_index)
+                    .is_some_and(|r| !r.completion.code.is_empty())
+            }
+            _ => false,
+        };
     let settled = neutral_response::settle_outcome(
         input.op_kind,
         input.dispatched,
         &eval,
         input.transport_err,
-        input.has_failure_code,
+        input.has_failure_code || rule_code,
     );
     let (eval_tag, idx_or_count_usize, verdict) = match eval {
         EvalResult::Matched {
@@ -967,14 +1060,12 @@ pub fn dispatch_evaluate_neutral_response(bytes: &[u8], out: &mut Vec<u8>) -> i3
             (EVAL_PROTOCOL_ERROR, matched_count, VERDICT_NONE)
         }
     };
-    let Ok(idx_or_count) = u32::try_from(idx_or_count_usize) else {
-        return ERR_LIMIT_EXCEEDED;
-    };
-    out.push(eval_tag);
-    out.extend_from_slice(&idx_or_count.to_le_bytes());
-    out.push(verdict);
-    out.push(settled_outcome_tag(settled));
-    i32::from(eval_tag)
+    Ok(NeutralResponseOutput {
+        eval_tag,
+        rule_index_or_count: u32::try_from(idx_or_count_usize).map_err(|_| ERR_LIMIT_EXCEEDED)?,
+        verdict,
+        settled_outcome: settled_outcome_tag(settled),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,6 +2022,77 @@ pub fn decode_route_invalidation_output(bytes: &[u8]) -> Result<RouteInvalidatio
 // ---------------------------------------------------------------------------
 // 9. Cached Per-Actor Host-Operation Grant Table (Finding 8 + Finding 5d)
 
+/// Only one grant list crosses the staged registration boundary.
+#[derive(Debug)]
+pub struct ScopedHostOperations {
+    pub actor_count: usize,
+    pub grants: Vec<HostOpGrant>,
+    pub op_meta: Vec<HostOpMeta>,
+}
+
+/// Staged manifests contain only the compiler's intersection of declared
+/// and approved host uses. The browser supplies names, never grant slots,
+/// numeric IDs or replay permissions. Keep metadata in input order so the
+/// result can return one broker ID for each supplied operation.
+pub fn decode_host_registration(bytes: &[u8]) -> Result<ScopedHostOperations, i32> {
+    use wodget_dom_vocab::host::{HostReplay, host_replay};
+    check_input_budget(bytes)?;
+    let mut dec = crate::dom_broker::RawDecoder::new(bytes);
+    let actor_count = dec.read_count(MAX_VEC_LEN)?;
+    if actor_count == 0 {
+        return Err(ERR_INVALID_TAG);
+    }
+    let count = dec.read_count(MAX_VEC_LEN)?;
+    let mut names = std::collections::BTreeMap::new();
+    let mut op_meta = Vec::with_capacity(count.min(dec.remaining() / 8));
+    for index in 0..count {
+        let name = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+        let adapter = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+        if name.is_empty() || names.insert(name.to_owned(), index).is_some() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let replay_class = match host_replay(adapter).ok_or(ERR_INVALID_TAG)? {
+            HostReplay::History => HOST_OP_REPLAY_HISTORY,
+            HostReplay::Session => HOST_OP_REPLAY_SESSION,
+            HostReplay::Never => HOST_OP_REPLAY_NONE,
+        };
+        op_meta.push(HostOpMeta {
+            op_kind: 0,
+            replay_class,
+            op_name: name.to_owned(),
+        });
+    }
+    // BTreeMap order agrees with compiler-side identifiers, regardless
+    // of JSON object enumeration order. Zero is never a valid ID.
+    for (offset, &index) in names.values().enumerate() {
+        op_meta[index].op_kind = offset + 1;
+    }
+    let mut declared = Vec::new();
+    let mut seen = vec![usize::MAX; count];
+    for actor_id in 0..actor_count {
+        let n = dec.read_count(MAX_VEC_LEN - declared.len())?;
+        for _ in 0..n {
+            let name = dec.read_str(MAX_HOST_OP_NAME_BYTES)?;
+            let &index = names.get(name).ok_or(ERR_INVALID_TAG)?;
+            if seen[index] == actor_id {
+                return Err(ERR_INVALID_TAG);
+            }
+            seen[index] = actor_id;
+            declared.push(HostOpGrant {
+                actor_id,
+                op_kind: op_meta[index].op_kind,
+                target_id: 0,
+            });
+        }
+    }
+    dec.finish()?;
+    Ok(ScopedHostOperations {
+        actor_count,
+        grants: declared,
+        op_meta,
+    })
+}
+
 pub fn decode_init_host_grants(bytes: &[u8]) -> Result<InitHostGrantsInput, i32> {
     check_input_budget(bytes)?;
     let mut dec = Decoder::new(bytes);
@@ -2012,4 +2174,63 @@ pub fn try_encode_init_host_grants(input: &InitHostGrantsInput) -> Result<Vec<u8
 
 pub fn encode_init_host_grants(input: &InitHostGrantsInput) -> Vec<u8> {
     try_encode_init_host_grants(input).expect("unified wire encode overflow")
+}
+#[cfg(test)]
+mod registered_rules {
+    use super::*;
+    #[test]
+    fn static_rules_and_observations_have_same_result_as_immediate() {
+        let mut input = EvaluateNeutralResponseInput {
+            rules: vec![NeutralRule {
+                status: 403,
+                has_body_hash: false,
+                body_hash: vec![],
+                headers: vec![],
+                verdict: decode_verdict(1).unwrap(),
+                completion: CompletionSpec {
+                    tag: decode_completion_tag(1).unwrap(),
+                    has_variant: false,
+                    variant: vec![],
+                    code: b"denied".to_vec(),
+                },
+            }],
+            resp: ObservedResponse {
+                status: 403,
+                has_body_hash: false,
+                body_hash: vec![],
+                headers: vec![],
+            },
+            completion: ObservedCompletion {
+                present: true,
+                tag: decode_completion_tag(1).unwrap(),
+                variant_or_code: b"denied".to_vec(),
+            },
+            op_kind: decode_op_kind(1).unwrap(),
+            dispatched: true,
+            transport_err: decode_transport_err(0).unwrap(),
+            has_failure_code: true,
+        };
+        let mut expected = vec![];
+        let full = encode_evaluate_neutral_response(&input);
+        assert_eq!(dispatch_evaluate_neutral_response(&full, &mut expected), 0);
+        input.rules.clear();
+        input.has_failure_code = false;
+        let dynamics = encode_evaluate_neutral_response(&input);
+        let mut table = vec![1];
+        table.extend(&full[..full.len() - dynamics.len() + 4]);
+        let registered = RuleTable::decode(&table).unwrap();
+        let actual = registered
+            .evaluate(&decode_evaluate_neutral_response(&dynamics).unwrap())
+            .unwrap();
+        assert_eq!(actual, decode_neutral_response_output(&expected).unwrap());
+        assert!(
+            registered
+                .evaluate(&decode_evaluate_neutral_response(&full).unwrap())
+                .is_err()
+        );
+        input.op_kind = decode_op_kind(0).unwrap();
+        assert!(registered.evaluate(&input).is_err());
+        table.push(0);
+        assert!(RuleTable::decode(&table).is_err());
+    }
 }

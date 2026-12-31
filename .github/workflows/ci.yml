@@ -70,6 +70,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/doc-capabilities/Cargo.toml
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Non-browser SSR tests attach the immediate WASI runtime pair.
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --lib --tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test pre_stage6_dom_freeze
@@ -117,7 +122,7 @@ jobs:
             cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @('-C', 'link-arg=-zstack-size=65536')) -join $sep
-            cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+            cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             $env:CARGO_ENCODED_RUSTFLAGS = $prevEncoded
@@ -159,6 +164,45 @@ jobs:
             exit 1
           }
           Write-Host "Site and WebAssembly leak scan passed ($( (Get-ChildItem -Path target/ci-site -Recurse -File).Count ) files checked)."
+  staged-browser:
+    name: 6C host / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          browser: 'true'
+      - name: Check staged host behavior against both broker builds
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add wasm32-wasip1 wasm32-unknown-unknown --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/gateway-capability-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Direct frame tests instantiate the broker with an empty import object.
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Keep paired performance measurements out of the correctness gate.
+          $cases = @('live_events', 'hydration_store_replay', 'store_transactions',
+            'wire_receipts', 'transport', 'transport_stream', 'hydration',
+            'reentrant_write', 'host_registration', 'publication_counters',
+            'bundle', 'click_and_failed_insert', 'compiled_counter')
+          $filters = $cases | ForEach-Object { "host::cdp_staged_$_" }
+          $log = Join-Path $env:RUNNER_TEMP 'staged-host.log'
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --features candidate-host --test pre_stage6_browser -- --ignored --exact --test-threads=1 @filters | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-Content -Raw $log) -notmatch "test result: ok\. $($cases.Count) passed; 0 failed;") {
+            throw "Expected all $($cases.Count) staged-host cases to run."
+          }
   browser:
     name: Chromium / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -197,6 +241,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test pre_stage6_browser -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir target/ci-language
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:WODGET_STAGED_BROKER_WASM = (Resolve-Path target/ci-language/wasm32-wasip1/release/fetch_broker_wasm.wasm).Path
           cargo test --locked --test wasm_parity chromium_plan_review_wasm_parity -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --test wasm_parity chromium_document_editor_codecs_wasm_parity -- --ignored --test-threads=1 --nocapture
@@ -230,6 +277,19 @@ jobs:
             Write-Error "Expected at least 6 executed wasm_lifecycle_retention browser tests, got $lifecyclePassed."
             exit 1
           }
+      - name: Language cases and author workflows across browser backends
+        env:
+          WODGET_CONFORMANCE_MODE: release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WODGET_STAGED_RUNTIME_DIR = (Resolve-Path target/ci-language/wasm32-wasip1/release).Path
+          $env:WODGET_IMMEDIATE_RUNTIME_DIR = (New-Item -ItemType Directory -Force target/ci-language/immediate).FullName
+          foreach ($dir in @($env:WODGET_STAGED_RUNTIME_DIR, $env:WODGET_IMMEDIATE_RUNTIME_DIR)) {
+            Copy-Item crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm $dir
+          }
+          Copy-Item crates/fetch-broker-wasm/target/wasm32-wasip1/release/fetch_broker_wasm.wasm $env:WODGET_IMMEDIATE_RUNTIME_DIR
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test language_conformance -- --include-ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

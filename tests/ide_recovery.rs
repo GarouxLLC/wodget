@@ -6,6 +6,39 @@ use wodget::modules;
 use wodget::parser::{self, MAX_RECOVERY_DIAGNOSTICS};
 use wodget::web::profile::Profile;
 
+#[test]
+fn recovering_lexer_and_parser_preserve_tokens_and_nested_styles() {
+    let source = r#"
+app "Styles" {
+  layout workspace;
+  tokens { --gap: 8px; }
+  component Card {
+    scoped style { .card { padding: var(--gap); } }
+    view { <p class="card">Card</p> }
+  }
+  actor main {
+    isolated_style;
+    style { .panel { margin: 0px; } }
+    scoped style { .label { padding: var(--gap); } }
+    view { <p class="label">Label</p> }
+  }
+}
+"#;
+    parser::parse(source).expect("valid style declarations");
+    // Force the IDE's fallback lexer as well as the recovering parser.
+    let broken = source.replace("layout workspace;", "layout workspace; ~");
+    let (program, diagnostics) = parser::parse_recovering(&broken);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    assert_eq!(diagnostics[0].code, "LEX_CHARACTER");
+    let program = program.unwrap();
+    assert_eq!(program.tokens.len(), 1);
+    assert!(program.components[0].styles[0].scope_token_requested);
+    assert!(program.actors[0].isolated_style);
+    assert_eq!(program.actors[0].styles.len(), 2);
+    assert!(program.actors[0].styles[1].scope_token_requested);
+    assert!(!program.actors[0].view.is_empty());
+}
+
 fn base_policy() -> Policy {
     Policy {
         formatting: None,

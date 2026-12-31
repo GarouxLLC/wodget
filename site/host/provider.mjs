@@ -172,6 +172,22 @@ async function preview(response) {
     manifest,
     domShellMjs,
   };
+  if (runtimeRefs.adapters && typeof runtimeRefs.adapters === 'object') {
+    const adapterModules = {};
+    for (const ref of Object.values(runtimeRefs.adapters)) {
+      if (!ref || typeof ref !== 'object' || typeof ref.module !== 'string' || !ref.module) {
+        throw new Error('protocol');
+      }
+      const key = ref.module.replace(/^\.\//, '');
+      if (typeof files[key] !== 'string') {
+        throw new Error('protocol');
+      }
+      adapterModules[key] = files[key];
+    }
+    if (Object.keys(adapterModules).length > 0) {
+      program.adapterModules = adapterModules;
+    }
+  }
 
   if (isPerActor) {
     if (!actorModules || actorModules.length === 0) {

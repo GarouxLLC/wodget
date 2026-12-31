@@ -6,7 +6,7 @@ program, and its playground compiles Wodget in the browser.
 | Part | Source | What it is |
 | --- | --- | --- |
 | Site app | `site/app/app.wodget`, `types.wodget`, `flow.wodget`, `contract.wodget` | A WASM-compiled Wodget program (`actor-0.wir`, `dom-shell.mjs`, `manifest.json`, `app.css`; `0 B app.js`, `0 B ses.js`) with typed routes for the home page (`/`), the playground (`/playground?example=KEY`) and the component library (`/components`) |
-| Shared WASM runtimes | `crates/actor-wasm-runtime`, `crates/fetch-broker-wasm` | Published once under `runtime/` (`actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) and shared by the site app, the playground preview, and every `play/*` live demo |
+| Shared WASM runtimes | `crates/actor-wasm-runtime`, `crates/fetch-broker-wasm` | Published once under `runtime/` (`actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) and shared by the site app, the playground preview, and every `play/*` live demo |
 | Component demos | `examples/components/*.wodget`, `src/components.rs` | One interactive WASM demo per `libraries/ui/` component, shown in the app at `/component/<name>` and beside snippets in the language tour |
 | Browser compiler | `crates/wodget-wasm` | The unchanged compiler library built for `wasm32-wasip1`, emitting WASM bundles with flow-contract checking and endpoint discovery |
 | Compiler capability | `site/host/provider.mjs`, `compiler.mjs` | Trusted-host JS capability (`compilerCapability`) injected into `dom-shell.mjs` for the app's `compile_program`, `run_program` and `describe_contract` capabilities |
@@ -234,13 +234,9 @@ REMAP="--remap-path-prefix=$PWD=/wodget --remap-path-prefix=${CARGO_HOME:-$HOME/
 RUSTFLAGS="$REMAP" \
   cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/wodget-wasm/Cargo.toml
 RUSTFLAGS="$REMAP -C link-arg=-zstack-size=131072" \
-  cargo build --locked --release --target wasm32-wasip1 --no-default-features --manifest-path crates/actor-wasm-runtime/Cargo.toml
-cp crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm \
-   crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm
-RUSTFLAGS="$REMAP -C link-arg=-zstack-size=131072" \
   cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
 RUSTFLAGS="$REMAP -C link-arg=-zstack-size=65536" \
-  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
 cargo build --locked
 cargo run --locked --manifest-path site/Cargo.toml -- build . target/site --compiler=target/debug/wodget --wasm=crates/wodget-wasm/target/wasm32-wasip1/release/wodget-wasm.wasm
 ```
@@ -251,7 +247,7 @@ On Windows use `--compiler=target/debug/wodget.exe`. Options:
 | --- | --- |
 | `--compiler=PATH` | Required. Runs `check` on Hello World with its flow contract and on the home page's flow example and its edits, `--target=wasm --embed providers-compile` on the site app, and `compile-wasm` for the static overview and live component demos. |
 | `--wasm=PATH` | Required. The browser compiler module, published as `host/wodget.wasm`. |
-| `--runtime-dir=PATH` | Optional. Directory containing prebuilt `actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm`, published once under `runtime/`. When omitted, discovered automatically under `crates/actor-wasm-runtime/target/wasm32-wasip1/release/` and `crates/fetch-broker-wasm/target/wasm32-wasip1/release/`. |
+| `--runtime-dir=PATH` | Optional. Directory containing `actor_wasm_runtime.wasm` and the staged `fetch_broker_wasm.wasm`, published once under `runtime/`. When omitted, the site builder reads `crates/actor-wasm-runtime/target/wasm32-wasip1/release/` and `crates/fetch-broker-wasm/target/candidate/wasm32-wasip1/release/`. |
 | `--repository=URL` | The repository's web URL, for example `https://github.com/OWNER/REPO`. Links to files outside the site then point at `URL/blob/REVISION/PATH`. Without it, those paths are shown as plain text and the build reports how many there are. |
 | `--revision=NAME` | Branch, tag or commit used in repository links. Defaults to `main`. |
 | `--base=/PATH/` | Absolute path the site is served from. Defaults to `/`. The app's routes, host pages, `play/*` runtime URLs and `404.html` depend on it. |
@@ -312,7 +308,7 @@ JavaScript. The highlighter only colours tokens; it does not parse programs.
 | `index.html`, `playground.html`, `components.html`, `component/` | The same host page; the app shows the route matching the address |
 | `host.js`, `host/` | Mounting script, the compiler capability provider (`provider.mjs`), `preview.js` and `wodget.wasm` |
 | `app/` | The WASM-compiled site app: `manifest.json`, `actor-*.wir` slice(s), `app.css`, `dom-shell.mjs`, its Outfit faces and their licenses (`0 B app.js`, `0 B ses.js`) |
-| `runtime/` | Shared prebuilt WebAssembly runtimes (`actor_wasm_runtime_core.wasm`, `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) |
+| `runtime/` | Shared prebuilt WebAssembly runtimes (`actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`) |
 | `preview.html` | The sandboxed zero-`eval` WASM preview page |
 | `overview.html` | Static home page: the no-JavaScript fallback for `/` |
 | `docs/`, `examples/` | The guide chapters, their Markdown, and every example file they link to |

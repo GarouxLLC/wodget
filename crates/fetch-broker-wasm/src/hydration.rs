@@ -112,7 +112,7 @@ pub struct HydrationGate {
     bound_count: usize,
     replay_entries_admitted: u32,
     seen_effect_ids: BTreeSet<(usize, u32)>,
-    seen_store_updates: BTreeSet<(usize, usize, u32, String)>,
+    seen_store_updates: BTreeSet<StoreKey>,
     bound_grant_ops: BTreeMap<GrantIdentityKey, String>,
 }
 
@@ -151,6 +151,10 @@ impl HydrationGate {
 
     pub const fn is_live(&self) -> bool {
         matches!(self.state, HydrationState::Live)
+    }
+
+    pub(crate) const fn can_begin(&self) -> bool {
+        matches!(self.state, HydrationState::Uninitialized)
     }
 
     pub const fn is_hydrating(&self) -> bool {
@@ -494,12 +498,111 @@ pub fn encode_replay_entry(entry: &ReplayEntryInput) -> Vec<u8> {
     try_encode_replay_entry(entry).expect("replay entry wire encode overflow")
 }
 
+pub(crate) struct StoreObservation<'a> {
+    pub(crate) store_id: usize,
+    pub(crate) relay_seq: u32,
+    pub(crate) store_name: &'a str,
+    pub(crate) field_name: &'a str,
+    pub(crate) value_json: &'a str,
+}
+
+type StoreKey = (usize, usize, u32, String);
+
+impl HydrationGate {
+    fn store_key(
+        &self,
+        actor: usize,
+        live: &[bool],
+        grants: &[StoreReadGrant],
+        update: StoreObservation<'_>,
+    ) -> Result<StoreKey, i32> {
+        let StoreObservation {
+            store_id,
+            relay_seq,
+            store_name,
+            field_name,
+            value_json,
+        } = update;
+        if relay_seq == 0
+            || !is_valid_op_name(store_name)
+            || !is_valid_op_name(field_name)
+            || value_json.is_empty()
+        {
+            return Err(ERR_REPLAY_INVALID_ENTRY);
+        }
+        if live.get(actor).copied() != Some(true)
+            || !grants
+                .iter()
+                .any(|g| g.reader_actor == actor && g.store_id == store_id)
+        {
+            return Err(ERR_REPLAY_UNAUTHORIZED_STORE);
+        }
+        let key = (actor, store_id, relay_seq, field_name.to_owned());
+        if self.seen_store_updates.contains(&key) {
+            return Err(ERR_REPLAY_DUPLICATE_EFFECT);
+        }
+        if self.seen_store_updates.len() >= MAX_REPLAY_ENTRIES_PER_MOUNT {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        parse_and_check_json_atoms(value_json)?;
+        Ok(key)
+    }
+
+    // Stage only this batch's new keys. No parsed JSON or user values are retained.
+    pub(crate) fn admit_stores(
+        &mut self,
+        actor: usize,
+        live: &[bool],
+        grants: &[StoreReadGrant],
+        updates: Vec<StoreObservation<'_>>,
+    ) -> Result<(), i32> {
+        if !self.is_hydrating() || actor >= self.actor_count() || updates.is_empty() {
+            return Err(ERR_HYDRATION_WRONG_STATE);
+        }
+        if self.seen_store_updates.len() + updates.len() > MAX_REPLAY_ENTRIES_PER_MOUNT {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let mut keys = BTreeSet::new();
+        for update in updates {
+            let key = self.store_key(actor, live, grants, update)?;
+            if !keys.insert(key) {
+                return Err(ERR_REPLAY_DUPLICATE_EFFECT);
+            }
+        }
+        for key in keys {
+            self.seen_store_updates.insert(key);
+            self.record_replay_admitted();
+        }
+        Ok(())
+    }
+}
+
+/// Scoped registration constructs matching policy vectors and never grants
+/// a target other than zero. Immediate registrations have independent slots.
+pub enum HostGrantIndex {
+    Scoped(BTreeMap<(u32, u32), usize>),
+    Dual(BTreeMap<(usize, usize, usize), (usize, usize)>),
+}
+
+impl HostGrantIndex {
+    pub fn slots(&self, actor: usize, kind: usize, target: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Scoped(index) if target == 0 => {
+                let key = (u32::try_from(actor).ok()?, u32::try_from(kind).ok()?);
+                index.get(&key).map(|&slot| (slot, slot))
+            }
+            Self::Scoped(_) => None,
+            Self::Dual(index) => index.get(&(actor, kind, target)).copied(),
+        }
+    }
+}
+
 /// Borrowed view of the broker's immutable cached host-operation grant table for
 /// `REPLAY_KIND_HISTORY` and `REPLAY_KIND_SESSION` admission.
 pub struct HostOpReplayContext<'a> {
     pub actor_live: bool,
     pub policy: &'a HostOpPolicy,
-    pub grant_index: &'a BTreeMap<(usize, usize, usize), (usize, usize)>,
+    pub grant_index: &'a HostGrantIndex,
     pub op_meta: &'a BTreeMap<usize, (u8, String)>,
 }
 
@@ -544,6 +647,27 @@ pub fn admit_replay_entry(
     ctx: ReplayAdmissionContext<'_>,
     bytes: &[u8],
 ) -> i32 {
+    admit_source(
+        gate,
+        actor_idx,
+        ctx,
+        ReplaySource::Wire(bytes),
+        |_, _, _| true,
+    )
+}
+
+pub(crate) enum ReplaySource<'a> {
+    Wire(&'a [u8]),
+    Resolved(ReplayEntryInput),
+}
+
+pub(crate) fn admit_source(
+    gate: &mut HydrationGate,
+    actor_idx: u32,
+    ctx: ReplayAdmissionContext<'_>,
+    source: ReplaySource<'_>,
+    consume: impl FnOnce(u32, &str, bool) -> bool,
+) -> i32 {
     let ReplayAdmissionContext {
         session_policy,
         relay_reads,
@@ -564,9 +688,12 @@ pub fn admit_replay_entry(
         return ERR_DOM_OWNERSHIP_VIOLATION;
     }
 
-    let entry = match decode_replay_entry(bytes) {
-        Ok(e) => e,
-        Err(code) => return code,
+    let entry = match source {
+        ReplaySource::Resolved(entry) => entry,
+        ReplaySource::Wire(bytes) => match decode_replay_entry(bytes) {
+            Ok(e) => e,
+            Err(code) => return code,
+        },
     };
 
     match entry {
@@ -649,6 +776,9 @@ pub fn admit_replay_entry(
                 }
                 _ => return ERR_REPLAY_INVALID_ENTRY,
             }
+            if !consume(effect_id, &op_name, false) {
+                return ERR_REPLAY_INVALID_ENTRY;
+            }
             // Commit state only after every validation succeeds.
             gate.seen_effect_ids.insert((actor_usize, effect_id));
             if registered_grant_ops.is_none() {
@@ -667,33 +797,18 @@ pub fn admit_replay_entry(
             let Some((live_actors, approved_reads)) = relay_reads else {
                 return ERR_UNINITIALIZED;
             };
-            if relay_seq == 0
-                || !is_valid_op_name(&store_name)
-                || !is_valid_op_name(&field_name)
-                || value_json.is_empty()
-            {
-                return ERR_REPLAY_INVALID_ENTRY;
-            }
-            if live_actors.get(actor_usize).copied() != Some(true) {
-                return ERR_REPLAY_UNAUTHORIZED_STORE;
-            }
-            let has_read_grant = approved_reads
-                .iter()
-                .any(|g| g.reader_actor == actor_usize && g.store_id == store_id);
-            if !has_read_grant {
-                return ERR_REPLAY_UNAUTHORIZED_STORE;
-            }
-            let dedup_key = (actor_usize, store_id, relay_seq, field_name);
-            if gate.seen_store_updates.contains(&dedup_key) {
-                return ERR_REPLAY_DUPLICATE_EFFECT;
-            }
-            if gate.seen_store_updates.len() >= MAX_REPLAY_ENTRIES_PER_MOUNT {
-                return ERR_LIMIT_EXCEEDED;
-            }
-            if let Err(code) = parse_and_check_json_atoms(&value_json) {
-                return code;
-            }
-            gate.seen_store_updates.insert(dedup_key);
+            let update = StoreObservation {
+                store_id,
+                relay_seq,
+                store_name: &store_name,
+                field_name: &field_name,
+                value_json: &value_json,
+            };
+            let key = match gate.store_key(actor_usize, live_actors, approved_reads, update) {
+                Ok(k) => k,
+                Err(code) => return code,
+            };
+            gate.seen_store_updates.insert(key);
             gate.record_replay_admitted();
             STATUS_ADMITTED
         }
@@ -738,8 +853,8 @@ pub fn admit_replay_entry(
                 return ERR_REPLAY_OP_MISMATCH;
             }
             // Verify per-actor dual-approved host-op grant through Verus-verified `admit_host_op`.
-            let Some(&(declared_slot, approved_slot)) =
-                ctx.grant_index.get(&(actor_usize, op_kind, target_id))
+            let Some((declared_slot, approved_slot)) =
+                ctx.grant_index.slots(actor_usize, op_kind, target_id)
             else {
                 return ERR_REPLAY_UNAUTHORIZED_GRANT;
             };
@@ -776,6 +891,13 @@ pub fn admit_replay_entry(
                     }
                 }
                 _ => return ERR_REPLAY_INVALID_ENTRY,
+            }
+            if !consume(
+                effect_id,
+                &op_name,
+                kind == REPLAY_KIND_HISTORY && outcome == REPLAY_HOST_OUTCOME_OK,
+            ) {
+                return ERR_REPLAY_INVALID_ENTRY;
             }
             gate.seen_effect_ids.insert((actor_usize, effect_id));
             gate.record_replay_admitted();

@@ -145,6 +145,24 @@ noninterference claim.
   evaluation starts with a fresh budget while unrelated expressions omit
   `$run`. Flow-contract lowering evaluates shared bodies with per-call-site
   symbolic arguments.
+- **Collection and text operations (L4, C1).** Web/SES, shared WIR and both
+  isolated modes follow the [operation table](language-conformance.md#l4--operation-rules-and-migration).
+  Invalid counts and indices reject the expression with `VALUE_REJECTED`
+  before conversion to an integer. Only a valid missing position yields
+  absence. A split checks each piece before retaining it, including when
+  consumed immediately. Application profiles retain these operation bounds.
+  A bounded substring must also fit the ordinary text byte budget.
+  Aggregate and sliced WIR use the existing call tag. The compiler prefixes
+  the six operations with `$result:<nodes>:<bytes>:<depth>:<complete_depth>:<type_index>:`.
+  The actor checks transient results before their consumers can run, including
+  present option wrappers, union payloads and UTF-8 string bytes. Complete
+  values enforce their own depth limit. Older plain calls retain public
+  operation defaults. The compiler encodes operand limits as
+  `$bounds:<operation>:<list_items>` or
+  `$bounds:substring:<named_text_bytes>:<text_bytes>`. The specialized
+  `split_zone` and `split_currency` operations preserve formatting types.
+  The JSON conversion codecs retain their own 1,000-item and 4,096-byte
+  plain text ceilings. Provider and document transport policies remain separate.
 - **Deterministic Tier 1–3 type conversions (Option C — Hybrid):** Pure,
   deterministic conversions between native primitives (`number`, `text`, `bool`)
   and external/wire named scalars (`integer`, `decimal`, `date`, `instant`,
@@ -283,12 +301,14 @@ admission, including denying `print_page`):
   loading only its own sliced `actor-{i}.wir` module with only no-op WASI
   preview1 shims and zero `fetch`/DOM/`window` imports; explicit legacy
   `actor_isolation: "shared"` mode remains supported with per-actor broker
-  grants. The WASM linear-memory isolation boundary separates **Actor VM(s) <->
-  Unified Broker WASM (`fetch_broker_wasm.wasm`, `244,544 B` `wasm32-wasip1` /
-  `223,142 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
+  grants via an isolated legacy emitter (`src/backends/wasm/dom_shell/legacy.rs`).
+  The WASM linear-memory isolation boundary separates **Actor VM(s) <->
+  Unified Broker WASM (`fetch_broker_wasm.wasm`, `312,317 B` `wasm32-wasip1` /
+  `292,050 B` `wasm32-unknown-unknown`) <-> Confined Capability WASM
   (`gateway_capability_wasm.wasm`, `74,565 B`, fresh per-invocation WASM
   instance)**. `crates/wodget-dom-vocab/` defines the single versioned closed
-  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`)
+  DOM/SVG/URL vocabulary (`DOM_VOCAB_ABI_VERSION = 1`, `WFRM_ABI_VERSION = 1`,
+  `TRANSPORT_ABI_VERSION = 1`)
   and canonical collision-free radio `data-wodget-cid` encoding (injective
   percent-encoding `<= 256 B` with deterministic `cid1:a{actor}:{sha256}`
   fallback), recorded in `manifest.json` and checked fail-closed at startup in
@@ -299,14 +319,14 @@ admission, including denying `print_page`):
   tag/node-kind mismatches on already-adopted hydration binds so non-strict SSR
   falls back cleanly to CSR while security/ownership rejections remain fatal;
   opaque `OP_SYNC_HOST` subtrees protected against child/attr writes;
-  `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
-  template and slot subtree is validated by `broker_adopt_subtree` with
+  immediate `broker_reset_actor_dom` called on reset/fallback/unmount), every SSR swap
+  template and slot subtree is validated by Rust subtree admission with
   per-namespace monotonic synthetic adopt IDs (`>= 0x8000_0000`) before
   ownership binding (`HydrationMismatchError`, Trusted Types compatible),
   `HydrationGate` (`Hydrating -> AwaitingConfirm -> Live | Failed`) blocks
   listeners, `SyncHost`, focus/dialog/popover, `syncImgSrc`, and effect
   dispatches until every actor adopts and `confirmReplay(receipt) === true`
-  (including across `await resetActorSlot`), SSR replay rows route through
+  (including across `await resetActorSlot`), immediate SSR replay rows route through
   `broker_admit_replay_entry`, and `dom-shell.mjs` delegates neutral response
   evaluation (`broker_evaluate_neutral_response`, zero JS fallback),
   value-oblivious credential policy/injection checks
@@ -319,6 +339,472 @@ admission, including denying `print_page`):
   falling back to `routes[].grant`). All DOM-broker, SSR `adopt`,
   `HydrationGate`, and `dom-shell.mjs` integration contracts are C1 test
   evidence only (`W-A1..W-A5`).
+- **Shell source boundary (C1).** The compiler embeds reviewed JS, HTML
+  and CSS from `src/backends/wasm/dom_shell/assets/` and streaming HTML
+  from `crates/wodget-ssr/src/shell/` with `include_str!`. Rust selects
+  features, supplies typed wire values and escapes dynamic HTML data.
+  The fetch source inventory includes both trees recursively, including
+  the generated Oxc cache. Cache hits require a matching raw source
+  digest. Executed JS, including generated writers and readers, remains
+  outside the formal scope. Moving a fragment does not move its authority.
+- **Pre-Stage 6C isolated host session (C1).** The
+  `candidate-host` broker exports the WHST v1 interface described in
+  [the implementation spec](pre-stage-6c-dom-shell-spec.md). One session owns
+  an isolated DOM namespace table. The immediate and staged paths read
+  opacity from the node record and child counts from the direct edges.
+  During preparation a restored edge cancels a removal. Clearing a parent
+  hides all its previous children, including when the ID is reused.
+  A new attachment after that clear is visible to the opaque host check.
+  Removing a hydrated subtree retires all tracked descendants in Rust.
+  WHST projects only actor handles in the root-first removal list. Synthetic
+  adoption IDs such as the separators between adjacent text nodes have no
+  shell handles. They cannot be direct bind-node or remove-node targets.
+  The shell still checks ownership and containment for every projected handle.
+  Ordered namespace queries use actor keys even after retiring a row.
+  The diagnostic opaque host count scans the published nodes on demand.
+  The candidate WHST v1 codec may replace a final string of 1,024
+  bytes or more in CreateText, SetText, SetAttr and SyncHost with
+  a u32 offset and u32 byte length. The tag carries bit 0x100. Only
+  the validated final operand uses the range. The browser checks it
+  against the owned actor snapshot and decodes it before the first
+  mutation. No deferred action keeps the byte view. Earlier experimental
+  builds require their matching pinned shell and broker together.
+  Before binding, the staged loader snapshots the manifest's host operations
+  and per-actor grants together. It submits names and adapters once. The
+  broker assigns canonical operation IDs, checks each scoped grant and
+  derives replay eligibility. Duplicate grants, unknown names or adapters,
+  mismatched actor counts and a second installation fail closed. The same
+  cached admission check governs live operations. The scoped index
+  maps (actor, operation) to one position in both identically ordered
+  vectors. It denies every nonzero target for live calls and replay.
+  Immediate grants retain separate positions and explicit targets.
+  The effective manifest's
+  authority, accurate encoding and faithful adapter dispatch remain host
+  premises. This C1 check cannot authenticate a substituted manifest.
+  Staged shells without a network driver omit the binary request and
+  variable-length response methods used only by network calls and the
+  immediate interpreter. They retain event and grant writers and the
+  local observation reader for tags and the actor entry slot. Network
+  and immediate profiles keep the full codec.
+  The actor and broker validators and actor fault handlers are complete
+  browser functions selected per profile. Staged broker names are the
+  only data substitution within these checks.
+  The staged loader takes its common and isolated broker functions from
+  the Rust packaging tables. The staged loader checks each required
+  relay export once per validation and always checks the isolated actor
+  interface. The immediate replay buffer and admission
+  exports are absent from the staged WASM. Early streaming registration
+  and final binding each submit a named slot table. Both use
+  `DomBrokerState::new`, including `surfaces::validate_slot_table`.
+  The staged pair omits the separate unnamed table call and unused
+  hydration-state reader. A common browser traversal reports the actual
+  subtree for early swaps, held swaps and final adoption.
+  Staged lazy modules and their own digests are selected together with
+  the staged shell. `VIEW` accepts observed scenes, actions and editor
+  samples. Rust checks IDs and action targets, chooses tile addresses,
+  checks final drop ownership and computes document changes. Each open
+  editor receives a monotone handle scoped to this session. Its history
+  has a 64-entry cap per stack and a combined 256 KiB logical budget.
+  UTF-16 offsets count atomic inline runs as one. The host supplies the
+  current document, clipboard, focus, selection and hit tests, renders the
+  reply, and closes the handle on disposal. Session disposal drops all
+  editor histories. The web and immediate emitters keep their own model.
+  The opt-in shell and broker ship together. Attribute operands carry
+  one trailing disposition byte after either representation of the value.
+  LAYOUT emits validated tree operations using the static emitter's
+  vocabulary. STYLE and ASSET admit declarations and observed URL facts.
+  FAULT_SCOPE requires a matching generation, settled frame and isolated
+  live roots. A broken channel still forces local shutdown.
+  Staged stream capture caps retained rows at 1,024 and charged UTF-16
+  units at 1,048,576 before binding. EDIT_ORDER resolves subsequent
+  control and scoped radio supersession. Strict admission separately
+  checks all three snapshots. RECOVER_SCOPE shares replacement eligibility
+  with the actual reset and disallows replacing a sibling's inspection.
+  Before loading actor programs, `ACTOR_PLAN` reconciles ordered names,
+  resource identities, WIR headers, capability masks and observed function
+  exports. BIND checks the same names. The browser still has to snapshot
+  inputs, reject conflicting pins before IO, authenticate the bootstrap
+  binaries and report the actual instances faithfully.
+  ACTOR_PLAN opts into extended descriptor tags (bit 9) and a next-turn
+  receipt. Legacy unplanned callers keep their original layouts. ORDERED
+  carries a checked effect observation and returns the next ordinal on
+  success. Staged ADOPT includes observed DOM facts in inspection order,
+  compared with the exact retained ticket. The host still has to recheck
+  node identity and report mutations during actual binding.
+  FETCH_TABLES constructs the three existing admission packets and public
+  credential declarations. CAPABILITY_PLAN intersects host and approved
+  import pins. DATA_CREDIT tracks provider batches by live effect. Host
+  object descriptors, proxy behavior and primitive facts remain premises.
+  DOM_INPUT selects payload mode and eligible options. DOM_PREFIX accepts
+  a declared prefix or requests fresh entropy. The optional candidate-core
+  build omits editor semantics. A staged editor requires the full broker
+  with `broker_host_editor_version` equal to 1.
+  Before binding, `NETWORK_PLAN` compiles observed operation, capability
+  kind and route declarations into driver, limit and evaluator records.
+  It returns required header names and body-hash flags for collection.
+  The browser must submit those records unchanged to bind and provide the
+  real response facts. Planning has no authority to issue a request.
+  Provider result shapes, diagnostic precedence and exception classes
+  are read-only observations. The host retains the actual data-only value
+  and thrown error. Existing admission and result matching still apply.
+  Read-only `SERVICE` decisions handle history parsing and formatting,
+  typed query decoding with first-value precedence, activation eligibility
+  and refusal codes, preference keys and byte budgets. The host reports
+  current location, native activation, hook availability and storage values.
+  Raw external links follow the shared SSR syntax before comparing the
+  canonical browser hostname and declared hosts. This rejects explicit
+  ports, including `:443` even when the browser erases the port. Browser
+  effects, actual grants and server authorization remain separate.
+  The same service path calculates countdown carry, clock and one-shot
+  delays, shortcut eligibility, thresholds and ordered visibility changes.
+  The host owns native handles, clock readings, observer identity, equality
+  of opaque tokens, synchronous cancellation and disposal.
+  The read-only `CONTROL` observation may run during a pending patch.
+  Rust chooses option matches, missing and required status, draft validity,
+  calendar syntax, form issue precedence and the nearest decimal range
+  point. Midpoint ties select the upper point. Control identities, option
+  order, current validity flags, input strings, native numeric readings,
+  focus and writes remain host observations and effects. Unplanned stepped
+  ranges retain browser formatting to twelve significant digits.
+  Early and mounted binds use the same Rust declaration decoder. The
+  named format starts with an impossible actor count (`u32::MAX`),
+  the actual count, counted names and a counted declarations array.
+  Rust checks actor identities, unique slot names and the 64-per-actor
+  and 1,023-total declaration limits. It preserves explicit assignments,
+  then fills unused default names in actor order up to table capacity.
+  The bound response distinguishes actual declarations from implicit
+  slots. Only actual declarations require live surface elements. Explicit
+  legacy slot tables retain their previous layout.
+  Before initialization the staged channel accepts one named table
+  (`EARLY_SLOTS`). For each `EARLY_SWAP`, Rust reads the slot name from
+  the observed subtree, resolves the owner and validates in a fresh
+  namespace. No nodes, bindings or effects are published. The first
+  successful initialization keeps the table during capability preload.
+  A failed initialization, reinitialization, reset, disposal or DOM bind
+  discards it. Once bound, only `CHECK_SWAP` with a
+  current actor binding can use the mounted table. Strict confirmation
+  skips the prebind phase. Staged retirement already clears actor state
+  and requires no immediate DOM reset export. Browser callbacks remain
+  responsible for the actual fragment, its target and the swap timing.
+  During strict staged SSR, every actor's replay plan must arrive in slot
+  order before the broker accepts an initial replay frame. The broker
+  rejects non-contiguous numbered batches, reuse across source lists and
+  disagreement about transaction ID presence or value within a batch.
+  Plans are bounded by 1,024 observations per bound actor. Non-strict
+  hydration retains per-actor planning and recovery.
+  A zero width requires a pending effect match on binding, turn, operation,
+  body and optional local ID. Rust resolves host class or registered
+  query grants, admits the observed payload and returns actor delivery
+  bytes in one call. Positive widths require the exact store batch.
+  The broker resolves store IDs from the relay registry and publishes
+  duplicate keys only after every row passes. One admitted step permits
+  one response frame. The immediate replay entry point rejects a bound
+  channel. During a hold the host submits observed replay attributes
+  and neighboring root prefixes to `INDEX_REPLAY`. `READ_REPLAY` checks
+  raw script JSON for the selected binding, validates strict envelopes,
+  partitions legacy arrays and derives plan bytes and recovery rows.
+  The host must report the actual DOM, slot names and full script contents,
+  preserve the returned rows and plan, send admitted bytes unchanged and
+  report the real confirmation outcome. The decoder uses the transport
+  JSON depth bound of 64 and the channel input bound.
+  For strict mounts `CHECK_EDITS` takes three complete journal snapshots
+  after actor binding, before and after confirmation and after preload.
+  They replace one another. Rust charges at least 16 bytes for text,
+  16 plus selected UTF-8 bytes for selects and 32 for toggles. An invalid
+  phase, more than 256 rows or more than 65,536 bytes prevents release
+  even if the caller ignores a rejection. The host still reports actual
+  byte lengths and owns early capture, input identity and focus restoration.
+  A valid prepare stages a complete WFRM,
+  keeping intents and telemetry private. Only the exact pending ticket and
+  full applied count publish ownership. Rust computes per-actor counter
+  deltas, reconciliation and DOM commit flags, and the four cross-actor
+  totals at that same transition. A stats read observes the published
+  totals and active effects together, even during a pending write.
+  Session disposal and nested rejection preserve the last totals.
+  The browser publishes the decoded counters and resource mappings
+  before synchronous abort callbacks and invokes the existing commit
+  hook once with the captured frame values. A WFRM suffix
+  must contain exactly seven complete little-endian words. No prefix
+  or trailing bytes can publish it. Every byte of the 36-byte ticket
+  participates in the acknowledgement. The browser snapshots each
+  response before acting on it. Its tag and byte reader have the same
+  lifetime. Consume both before reusing the same request kind. A nested
+  observation cannot overwrite the pending Prepare snapshot. Stale and rejected
+  replies cannot advance published counters. See the
+  [counter rules](pre-stage-6c-dom-shell-spec.md#published-counters).
+  Failed or inconsistent acknowledgements
+  retire that binding. A stale ticket cannot consume a pending batch. Actor
+  state and browser writes may already have advanced. Drop an uncertain mount
+  without retrying. The CSR fixture accepts only root, element, text, listener,
+  insert and removal commands plus timer intents for a recording sink.
+  The fixture uses isolated profile 2 and records opaque timer handles
+  from the same reply as live CSR. The broker accepts profiles 2–4 and
+  rejects the retired fixture profile 1. The development API `WasmBundle::attach_staged_csr`
+  checks local broker signatures and the static ABI version,
+  then publishes `host_abi_version`, the shell and artifact digests together.
+  A WHST manifest must also declare `actor_isolation: "per_actor"`.
+  Missing, null, shared and no-actor modes fail before runtime loads.
+  Only the immediate loader accepts older implicit isolation declarations.
+  The staged loader plans contiguous actor descriptors, broker and
+  actor WASM, and per-actor WIR slices before fetching runtime bytes.
+  It checks declared and overridden resource identities for conflicting
+  pins, then shares matching loads within the mount. Actor instances
+  remain distinct. Inline actor and broker WASM buffers, including
+  entries in override maps, are copied before awaiting the manifest.
+  Each byte source still passes the length and digest checks.
+  Staged minified sources and their digests share a cache entry keyed by
+  normalized isolated features. All six lazy adapter flags share one
+  loader shape. A separate staged shell without the loader rejects
+  declared lazy features or adapter refs before instantiation. An
+  isolated staged shell without capability drivers rejects transport
+  bindings. The staged emitter binds disabled helpers locally. Same-named
+  page properties cannot select omitted features via a lookup from the
+  shell. The module audit checks free identifiers against an explicit
+  set of language and browser globals. This check assumes the existing
+  host and browser premises. The local shell still registers the empty grant lists, enters actors,
+  and passes ambient probes through the broker. Every attachment
+  validates the selected runtime files. Browser and native event writers expand the
+  same ordered field declarations in `wodget-dom-vocab`. The independent
+  actor decoder preserves the existing tag, length and little-endian
+  field conventions. For nested input the staged broker checks the
+  pending writer ticket and the live target generation independently.
+  It permits noncancelable focus observations with a listener ID and
+  fewer than 256 entries already captured, including the consumed prefix
+  during a drain. An ineligible observation with current identities
+  disposes the session before an acknowledgement can publish. The
+  shell stops the mount on stale identities or capture failure. It
+  detaches an interrupted channel before a setter can read stats again.
+  Event sampling, queue length and listener identity remain browser
+  premises.
+  Drain rechecks generation and listener identity. Actor-only cleanup
+  requires active roots, no enclosing actor or foreign descendants and
+  containment of connected handles. A displaced handle, a lost retirement
+  response or an inconsistent cleanup scope stops the
+  entire session. Cleanup leaves a mixed or inactive subtree in place.
+  A nested click during
+  a required write interrupts publication. Static synchronous listener
+  flags apply at capture. The host cannot reconstruct user activation.
+  A custom runtime catalog may explicitly request WHST v1 on the broker
+  entry in a compiler with `wasm-validate`. An actor entry cannot select
+  the host ABI. Local files must match their pins and the required
+  export signatures. An external catalog is a pin declaration. The
+  browser must check the loaded bytes and exports. A mismatched shell
+  and manifest fail before mount on either protocol. The CLI, browser compiler,
+  editor and MCP select the staged catalog for isolated WASM. The shared VM, actor-free
+  programs and explicit isolated rollback use the immediate catalog.
+  Rust callers select staged isolation with `WasmEmitOptions::staged_isolation`.
+  The staged broker image
+  omits 16 immediate or diagnostic entry points. The requested protocol
+  selects the required signatures even on a warm parse cache. A staged
+  image cannot serve a shared or immediate shell. The ordinary image
+  retains its interface. Both use the existing admissions.
+  Live CSR rejects adoption. Profile 3
+  adds static relay dictionaries and a continuation cursor. A single
+  broker drain groups writes within each frame, calls the existing checked
+  router, and releases ordered batches before deferred effects. The
+  browser delivers one recipient batch per continuation. The session
+  binds a store or invalidation delivery to the current recipient
+  generation, entry point and drain cursor. A matching frame transfers
+  responsibility to its pending ticket. An explicit empty reply settles
+  the delivery. An actor error or trap retires the recipient. Neither a
+  stale reply nor a duplicate advances the drain. The session
+  charges up to 65,536 items and 32 MiB cumulatively per drain, including
+  repeated deliveries and deferred work. This charge bounds payloads,
+  separately from allocator overhead and the router's pass limit.
+  Overflow stops the mount. A stale cursor cannot consume another item.
+  Every live timer, host subscription and transport handle starts with
+  observation ordinal one. Rust advances it only for accepted observations
+  on a surviving row. Older ordinals and missing handles are stale. Gaps,
+  exhausted counters and invalid transitions fail closed. The browser
+  drops the corresponding counter at release and before invoking abort.
+  Accepted timer, value, error and stream completion observations issue
+  a single actor call. The reply uses mode 6, the recipient binding, the
+  expected turn and a fresh monotone u64 cursor. It cannot be replaced
+  by a normal event frame or a relay reply. An explicit empty result
+  consumes the call. As for relay deliveries, negative actor returns and
+  traps retire the recipient. A protocol fault stops the mount. This
+  applies to actor delivery errors separately from provider refusals.
+  Profile 4 registers the operation, slot, kind, driver, streaming
+  limits and neutral response rules. A response names a live handle,
+  observation ordinal and dispatch attempt. Rust selects the slot
+  from the binding and checks that its operation kind agrees.
+  The table rejects duplicate slots, unrecognized kinds, more than
+  65,536 rules per table and trailing bytes. Individual observations
+  may not supply replacement rules. Stream start (20) checks observed
+  status and headers before opening item delivery. A rejected start
+  cannot be retried on that attempt. Response (11) consumes the
+  attempt once and returns a value, failure, end, mismatch or unknown
+  outcome. A direct JSON value or deferred trusted capability result
+  requires a matching completion (19) for the same receipt. A WASM
+  capability reports its completion with the response. The separate
+  refusal event is unavailable on these neutral routes. Existing broker grant and call
+  admissions still apply. Acquire
+  credentials before Issue, materialize outbound headers only on success
+  and recheck the handle immediately before calling the transport. Host
+  credential values stay in the browser. For staged requests the
+  existing Rust credential checker admits the public declaration once
+  before acquisition and checks the supplied names and masked values
+  before Issue. Preserve duplicate names until the checker decides.
+  For a credentialed request, set bit 7 of the transport tag on
+  `broker_check_request_budget` and supply a u32 route limit. Only
+  the candidate accepts this form. A successful reply carries tag 1,
+  the little-endian u32 base charge and a boolean for unbounded
+  complete neutral requests. A denial returns 0 alone. Retain the
+  one-byte reply for ordinary calls. The browser measures the UTF-8
+  header pairs and payload sizes, checks u32 widths and passes the
+  receipt to the masked injection check. Rust charges the body plus
+  the larger of the field values and absolute URL with headers.
+  Wire admission separately bounds the relative URL plus the body.
+  Reject unrepresentable charges before the callback. The browser
+  materializes only the checked pairs after Issue.
+  Each direct, WASM or JS driver
+  creates a separate browser request for each attempted fetch. One
+  `finally` block closes its deadline and parent abort listener, including
+  on failures during header conversion, credential resolution or Issue.
+  Increment dispatch and in-flight counts only at the call to the
+  transport, after staged send admission. Closing an unsent request
+  cannot decrement another request's count. The broker assigns a serial per
+  dispatch within a handle, with at most 65,536 unresolved attempts per
+  mount. A refusal settles only that attempt. On a neutral trusted-host
+  mutation, a refusal alone does not confirm the provider's completion.
+  A missing or mismatched provider result leaves the outcome uncertain.
+  A mismatch bars another send, response or completion on that handle.
+  The broker reports `unknown_completion` on failure with an unresolved
+  mutation or that unconfirmed trusted result. A matching failure code
+  cannot settle a different attempt. Abort does not establish a
+  remote outcome.
+
+  On the staged path, direct and confined drivers share one dispatch
+  and return sequence. They report local failure codes. Only the broker
+  decides if the final error must become `unknown_completion`. For
+  plain HTTP, the compiler emits the refusal codes from the same Rust
+  function that supplies fallback codes for neutral evaluation. The
+  browser reports the actual status and applies that table for plain
+  responses. For direct Wire v2 mutations the compiler and staged broker
+  share the allowed status effects. The broker validates the registered
+  rows, selects the unique status before reading the body, and settles
+  a declared refusal at that point. Only a matching attempt at body
+  completion can receive a variant selector. A malformed positive
+  result or an unlisted status leaves the mutation unresolved. The
+  browser supplies the actual status, strict UTF-8 and trimming facts,
+  preserves raw JSON and faithfully maps the selector to the pinned
+  variant name. The actor checks the typed payload. A direct
+  neutral response with a typed `not_applied` verdict settles the attempt
+  even if the ensuing value fails to decode. A confined capability
+  supplies its completion with the HTTP evidence. A mismatch there
+  cannot establish refusal. A header budget failure before neutral
+  evaluation supplies no refusal evidence.
+
+  A direct NDJSON stream receives delivery credits for
+  complete nonblank lines, including a valid final line at EOF. Chunks
+  fit the 16 MiB input limit. Pending lines are limited to 4 MiB and the
+  aggregate staging check uses 32 MiB. For a dispatched confined actor
+  stream the browser reports physical packet lengths. Rust charges
+  native staging, cumulative bytes, each slice including an empty
+  packet and each decoded item. The browser supplies the reported
+  slice to the capability and reports the synchronous result. One
+  item credit permits one value delivery. Both browser EOF and decoder
+  completion are required for normal completion. Bytes following
+  completion or an unconsumed slice prevent success. Browser-reported
+  lengths, exact slice delivery and decoder results remain premises.
+  For buffered responses, including trusted provider fetches, Rust
+  charges cumulative bytes, staging and logical chunks to the dispatch
+  serial before the shell copies each packet. A failure stops that
+  reader and prevents value delivery. A direct wire refusal seen before
+  reading the body still settles its mutation. For a single-result
+  confined chunk decoder, Rust matches the joined length at browser
+  EOF, assigns slice lengths and item ordinals and withholds successful
+  delivery until all slices and exactly one item have been reported.
+  An applicable neutral receipt is still required. The browser selects
+  the decoder from the actual capability exports, drives its ABI and
+  preserves the first result. Faithful reporting of these observations
+  remains a host premise. Browser responsibilities
+  include reporting header facts and packet lengths, keeping raw bytes,
+  cancelling and closing readers. Release on cancel, retirement or
+  terminal delivery also drops reader storage and attempt IDs. The host
+  still supplies response metadata, performs the actual reader calls and
+  runs injected drivers. These remain explicit C1 dependencies.
+  The development API `WasmBundle::attach_staged_ssr` enables isolated
+  SSR. The high bind bit requests strict confirmation. Hydration begins
+  before any live turn. The broker charges adjacent store updates with
+  the same nonzero batch ID as one step and charges standalone updates
+  and responses individually. It limits each actor to 1,024 replay steps
+  and requires the declared replay steps before inspection.
+  Replay frames must have zero patches. Rust holds
+  unmatched local intents and resolves replay entries by operation and
+  body, using the explicit effect ID when present. Existing grant,
+  replay and data admission checks still apply before actor delivery.
+  A match reserves one actor, local ID and operation until admission.
+  An admitted history value retains a subscription for release without a
+  second initial delivery. A cancelled subscription cannot start at release.
+  The session charges replay intents including cancellations against
+  65,536 rows. Held browser commands have a separate cumulative limit
+  of 131,072 rows and 32 MiB of charged payload including headers.
+  Overflow rejects preparation before any browser write.
+  Inspect returns only bind requests under a ticket. The browser observes
+  slot roots, positions, attributes, comments and opaque boundaries.
+  Adopt consumes that ticket and validates all observed roots and the
+  retained frame against a private actor namespace. An acknowledgement
+  publishes that namespace. Effects stay held until the existing
+  `HydrationGate` confirms the complete mount. Each actor's held work
+  can be taken once. Strict rejection drops pending work. A non-strict
+  replacement retains the registered actor and surface assignment and
+  changes generation before accepting the new actor's frames. Recovery
+  from a rejected early swap uses a fresh CSR mount only in non-strict
+  mode before any actor runs. Scratch swap validation publishes no state.
+  Recovery
+  snapshots use the broker's approved reader table and cumulative
+  32 MiB and 65,536 entry limits. Sequence offset overflow aborts the
+  drain. The host remains responsible for reloading the same admitted
+  program, checking object identity and restoring journaled edits.
+  Existing host grants register operation names and history watches before
+  binding. A bound session refuses grant and relay reinitialization.
+  Every host call still requires cached broker admission before dispatch.
+  At most 65,536 live effect rows share the mount. A u32 handle is never
+  reused. Replacing a local ID cancels the old handle. A matching timer
+  or single response consumes its row once. History values retain the row
+  until cancellation, failure, retirement or disposal. Stale observations
+  yield no actor input. Browser containment
+  failures are fatal to the binding. Focus and dialog activation follow
+  acknowledgement. These ordering changes require parity review before rollout.
+  The loader remains responsible for authentic instance binding and faithful
+  delivery. Default bundles still use the 6B immediate validation protocol.
+- **Pre-Stage 6B DOM shell slimming (`src/backends/wasm/dom_shell/{legacy,documents,canvas,canvas_board,force_graph,tile_map,drag}.rs`, `crates/fetch-broker-wasm/src/transport.rs`, `docs/pre-stage-6b-benchmarks.md`):**
+  - *Lazy content-pinned rich host-view & drag adapters:* `document_editor`
+    (`adapters/documents.mjs`), `canvas_points` (`adapters/canvas.mjs`),
+    `canvas_board` (`adapters/canvas-board.mjs`), `force_graph`
+    (`adapters/force-graph.mjs`), `tile_map` (`adapters/tile-map.mjs`), and
+    `drag` (`adapters/drag.mjs`) are extracted out of `dom-shell.mjs` (zero
+    compile-time JS string splicing in `dom_shell.rs`; apps pay 0 bytes in
+    `dom-shell.mjs` for rich adapters) into standalone ES modules recorded with
+    exact `(module, feature, bytes, sha256)` pins in `manifest.runtime.adapters`
+    and `manifest.artifacts`. `dom-shell.mjs` loads a declared adapter lazily
+    only after `HydrationGate === Live` when mounted behind opaque
+    `OP_SYNC_HOST` or drag attributes, verifying byte length and SHA-256 before
+    ES module import (`ADAPTER_DIGEST_MISMATCH` / `ADAPTER_UNDECLARED` fail
+    closed). Supported across `wodget-ssr`, `wodget serve`, `site` (including
+    offline sandboxed preview via `hostEnv.adapterModules`), and `wodget-wasm`.
+  - *Broker-delegated transport lowering & budgets:* Canonical URL/path/query/header
+    construction, Wire/Neutral plan lowering, value-oblivious request byte
+    budgets (`broker_check_request_budget`), response header count/byte
+    measurement (`broker_measure_response_headers`), and stream-start rule
+    matching (`broker_match_stream_start`) execute in panic-free Rust inside
+    `fetch_broker_wasm.wasm` (`crates/fetch-broker-wasm/src/transport.rs`,
+    versioned by `broker_transport_abi_version() -> 1` and validated at compile
+    time in `RuntimeCatalog` + `wasmparser` packaging and at startup in
+    `dom-shell.mjs`, `broker_transport_input_ptr` +
+    `broker_lower_transport_request`). The fixed
+    JS kernel marshals broker outputs, injects host `credential_headers` onto
+    cloned outbound headers strictly post-`Issue` (raw credential values never
+    enter WASM), executes `snapshottedFetch`, and streams bounded bytes back.
+  - *Isolated `LEGACY` shared-VM shell path:* All duplicated `--no-per-actor-isolation`
+    and 0-actor `not_applicable` single-VM branches are separated into
+    `src/backends/wasm/dom_shell/legacy.rs`. The audited default per-actor
+    `dom-shell.mjs` kernel covers ONLY isolated per-actor execution and rejects
+    `actor_isolation: "shared"` / `"not_applicable"` fail-closed with
+    `ACTOR_ISOLATION_MISMATCH`, while explicit `--no-per-actor-isolation`
+    retains full compatibility. All Pre-Stage 6B deliverables are C1 test
+    evidence only (formal Verus proofs for `transport.rs` deferred to Stage 7B/7E).
 - **Hardened transport, broker lifecycle, Wire/Neutral lowering, actor-scoped host ops, and runtime settlement:**
   `manifest.origins` assigns distinct `origin_id >= 2` entries to approved
   third-party origins (`ORIGIN_SAME = 1`, `ORIGIN_NONE = 0` fail-closed
@@ -470,7 +956,8 @@ admission, including denying `print_page`):
   evidence in `tests/wasm_parity.rs`, `tests/wasm_target.rs`,
   `tests/tile_map.rs`, and `tests/canvas_board.rs` under `LAB-048`).
 - WASM application value policy is selected at compilation and carried by WIR and the
-  approved manifest. Bounded programs and historical WIR retain their original VM limits.
+  approved manifest. Bounded programs and historical WIR retain their VM
+  storage limits. L4 checks operation bounds independently of storage.
   Complete actors accept whole application JSON values through ordinary and tagged response
   delivery and value-bearing events. Collection operations preserve complete lists subject
   to explicit program and execution limits. Both profiles retain type and authority checks.
@@ -794,6 +1281,18 @@ admission, including denying `print_page`):
       `manifest.runtime.wir: Option<String>` gate `app.wir` fetching and
       `actor_load_program` so future AOT `.wasm` apps omit `app.wir`
       (`CAP_NEEDS_WIR = 0`, `runtime.wir = None`).
+      On failed event dispatch the actor rolls back the turn. The shell
+      reads the optional `actor_last_diagnostic() -> u32` only immediately
+      after `actor_dispatch_event` returns `ERR_RUNTIME`. Codes 1 and 2
+      mean `VALUE_REJECTED` and `MATH_DOMAIN` respectively. Zero, unknown
+      codes, older actors without the export and other negative returns
+      produce a generic `actor_dispatch_event` error. No free-form actor
+      message crosses this boundary. The shell increments `eventCount` for
+      each returned dispatch, records each negative return once and applies
+      no patch frame for it. Each `recordError` also increments `errorCount`.
+      The last 32 entries remain available in `getStats().lastErrors`.
+      The [language cases](language-conformance.md) check the result after
+      rejection and use a second action to read back committed state.
     - **P2 (Interpreter-independent `SSR-HTML-v1`):** `HtmlWriter` and marker
       rules are decoupled from `VdomEngine` internals.
     - **P3 (Opaque `WFRM` hydration opcodes):** `dom-shell.mjs` binds DOM nodes
@@ -1514,6 +2013,15 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
 
 ## IDE, Language Server (`wodget lsp`), and Agent MCP Server (`wodget mcp`) Boundary
 
+- **Language call metadata (L5, C1).** The [free call catalog](../src/language/calls.rs)
+  supplies callback shape, binding rules, signatures and profile availability
+  to the frontend, IDE and read-only MCP resource `wodget://docs/builtins`.
+  Schema 1 reports source arity including the callback as one argument.
+  A supported profile still requires a well-typed program, approved bindings
+  and the corresponding host features. Anchor calls require a registered target.
+  Declarations and import aliases precede fallback names. An inline callback
+  cannot bypass that binding. Typed overload resolution remains authoritative.
+  No new syntax, wire tag, runtime import or policy grant follows from the catalog.
 - **Shared pure-Rust incremental analysis core (`src/ide/`, `crates/wodget-ide/`):**
   - `wodget::ide` (re-exported by standalone IO-free crate `crates/wodget-ide/`)
     operates exclusively on in-memory `WorkspaceSnapshot` values with SHA-256
@@ -1649,6 +2157,196 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
     timeouts with RAII browser/profile teardown.
   - All IDE/LSP/MCP/browser-preview guarantees are **C1 test evidence only**;
     no formal proofs or whole-browser security claims apply.
+
+## STATIC-CSS-AND-WCAG-TOOLING
+
+C1 static CSS containment/security tooling and 3-tier WCAG 2.2 AA compliance
+tooling (`docs/css-i18n-a11y-spec.md`, Parts A and C; strictly C1 test evidence
+only, carrying no whole-browser, whole-compiler, or formal accessibility proof
+claim):
+
+- **Compile-time `scoped style { ... }`, `isolated_style`, typed `tokens { ... }`, and `--strict-css` (`crates/wodget-dom-vocab/src/lib.rs`, `src/backends/web/styles/{scoped,tokens,strict}.rs`, `src/backends/web/styles.rs`, `src/backends/web/admission.rs`, `src/backends/web/css.rs`, `src/backends/wasm/{bundle,mod}.rs`):**
+  - `crates/wodget-dom-vocab` admits the controlled `data-w-s` compile-time
+    scope token attribute under strict ASCII token validation
+    (`is_safe_scope_token_value`, max 32 bytes, lowercase alphanumeric + `-`/`_`),
+    preserving `DOM_VOCAB_ABI_VERSION = 1` and all reserved `data-wodget*`
+    protections. Author-authored `data-w-s` attributes (static or dynamic,
+    ASCII case-insensitive) are rejected fail-closed before compiler scope
+    stamping (`STYLE_SCOPE_RESERVED_ATTR`) and in dynamic admission.
+  - `scoped style { ... }` inside components and actor `style`/`scoped style`
+    blocks (for non-isolated actors) stamp deterministic SHA-256
+    `data-w-s="s<10-hex>"` attributes onto owned AST elements (including
+    component-owned `<slot>` fallback descendants while preserving caller
+    ownership of supplied fills) before IR lowering, producing identical DOM
+    attributes in SSR HTML, WASM VDOM, and Classic Web with zero runtime JS
+    cost. Selectors are rewritten cleanly across combinators, pseudo-classes,
+    pseudo-elements, `@media`, `@container`, and `@keyframes`, while
+    global-targeting selectors (`:root`, `html`, `body`) and `@parameter`
+    declarations inside scoped/actor style blocks are rejected
+    (`SCOPED_STYLE_GLOBAL_SELECTOR`).
+  - Actors declaring `isolated_style` emit `contain: layout style paint;` on
+    their static `[data-wodget-slot="..."]` (or `[data-compartment="..."]`) root
+    and confine actor CSS rules to their slot root, ordered before child
+    component `scoped style` rules so parent slot styles cannot clobber child
+    component scoped rules.
+  - Typed `tokens { light { ... } dark { ... } }` blocks statically parse hex
+    (`#rgb`, `#rrggbb`) and `rgb(...)` color tokens, enforce declaration
+    budgets and validated `var(--...)` resolution (`STYLE_VALUE`), resolve
+    `var(--alias[, fallback])` chains transitively per effective theme (`light`
+    and `dark = light overlaid with dark` in cascade order, clearing inherited
+    light colors whenever dark overrides a token to a non-color/unresolved value
+    and recording unresolved contrast honestly as `"unresolved"` in the WCAG
+    ledger rather than `"pass"`), and emit `:root` and
+    `@media (prefers-color-scheme: dark)` CSS custom properties identically in
+    Classic Web and WASM.
+  - Opt-in `--strict-css` (enforced uniformly across Classic Web and all public
+    WASM emit entry points including `emit_bundle`, `emit_bundle_with_approval`,
+    `emit_neutral`, `emit_wasm_linked_checked`, and `compile_wasm_neutral`)
+    rejects attribute-value exfiltration selectors (`[attr^=...]`, `[attr*=...]`,
+    `[attr$=...]`, `[attr~=...]`, etc.), external unapproved `url(...)`, and
+    unconfined `position: fixed` / non-trivial `z-index` layering outside
+    explicitly declared `<actor-slot name="..." overlay="true" />` slots (with
+    multi-surface actors permitted only when every targeted slot is declared
+    `overlay="true"`, never via slot-name heuristics) or positive top-level
+    native `dialog` / `[popover]` (`[popover]`, `[popover="auto"|"manual"|"hint"]`,
+    admitted through the regular CSS selector grammar across global, scoped, and
+    isolated styles) rightmost target compounds (rejecting `:not(dialog)`,
+    `:not([popover])`, `:has([popover])`, invalid popover values, quoted
+    attribute values, and descendant escapes; evaluating BOTH all case-sensitive
+    custom property definitions AND any `var(--name, fallback)` fallback with
+    fail-closed bounds), while admitting `@keyframes`, `transition`,
+    `@container`, and CSS logical properties.
+  - A shared custom-property definition model (`collect_custom_properties`)
+    unifies light/dark `tokens {}`, ordinary and scoped `style {}` custom
+    properties, and typed `@parameter` declarations across variable-reference
+    validation, `translate` Z-component expansion, typed-parameter alias
+    propagation / redefinition rejection, and `--strict-css` indirection checks.
+    Typed `@parameter` declarations are restricted to top-level global scope
+    and rejected inside `@media`, `@container`, mixed `@media`/`@container`
+    nesting, `@keyframes`, and scoped/actor blocks across Classic Web and WASM.
+  - The syntax-only formatter (`src/language/formatter/mod.rs`) supports global
+    `style`, component `scoped style`, actor `style`/`scoped style`,
+    `isolated_style`, `<actor-slot name="..." overlay="true" />`, and flat or
+    nested `tokens { light { ... } dark { ... } }` blocks with semantic
+    round-trip and idempotency checks.
+- **Tier 1 Static WCAG 2.2 AA Checker, Tier 3 `wcag-ledger.json`, Accessible Primitives, and Tier 2 Real-Chromium Suite (`src/analysis/{a11y,a11y_contrast,a11y_keyboard,a11y_names}.rs`, `src/main.rs`, `libraries/ui/{dialog,accordion,menu,tree-view,live-announcer,a11y}.wodget`, `src/backends/wasm/dom_shell/{core,hydrate}.rs`, `src/backends/web/dialogs.rs`, `tests/{wcag_a11y,a11y_primitives,css_wcag_browser}.rs`, `crates/wodget-ssr/tests/css_wcag_ssr_browser.rs`):**
+  - Static checker evaluates all 11 WCAG 2.2 AA rules (`A11Y_IMG_ALT`,
+    `A11Y_SVG_LABEL`, `A11Y_CONTROL_LABEL`, `A11Y_INTERACTIVE_NAME`,
+    `A11Y_TABLE_HEADER`, `A11Y_HEADING_ORDER`, `A11Y_CLICKABLE_NON_INTERACTIVE`,
+    `A11Y_POSITIVE_TABINDEX`, `A11Y_ARIA_VOCAB`, `A11Y_PAGE_METADATA`,
+    `A11Y_TOKEN_CONTRAST`) in both AST and lowered IR across `if`, `match`,
+    `each`, and `slot` fallbacks:
+    - `A11Y_PAGE_METADATA` reports an authored main landmark inside the
+      default generated main. The AST checker also recognizes a static
+      `role="main"`. Existing DOM admission rules still apply. Custom
+      layouts require one authored main landmark. Web, WASM and SSR use a
+      neutral `div#app` in that case so the layout supplies the landmark.
+    - `A11Y_TOKEN_CONTRAST` (`src/analysis/a11y_contrast.rs`, UTF-8-safe
+      `var(...)` parsing in `src/backends/web/styles/tokens.rs`) parses real
+      emitted selectors (including `scoped::rewrite_selector` output), evaluates
+      exact CSS specificity `(a, b, c)`, source order, two-layer `:root`/
+      `<html>` vs `<body>` inheritance (never collapsing `body` into `:root`),
+      real DOM-stack element matching across global/scoped/actor-isolated rules,
+      and split foreground/background rules (including ancestor backgrounds),
+      uses memoized and work-budgeted conditional variable resolution
+      (`DEFAULT_CONTRAST_WORK_BUDGET`, never caching active cycles) to avoid
+      exponential blowup, emits source-located diagnostics for statically
+      established failures, and records ambiguous conditional
+      (`@media`/`@container`), over-budget, cross-selector, or non-opaque/
+      unsupported color combinations honestly as `unresolved` in Tier 3 (never
+      reporting pass from a stale token value).
+    - `A11Y_CLICKABLE_NON_INTERACTIVE` (`src/analysis/a11y_keyboard.rs`) uses
+      bounded polarity-, source-, effect-, and focus-aware analysis keyed to
+      actual `event.key` / `KeyEvent` / `TextKeyEvent` sources (following
+      bounded helper calls): custom clickable controls require interactive
+      semantics, reachable keyboard focus (`tabindex="0"` or non-constant-negative
+      roving `tabindex`), and positive-polarity Enter/Space activation whose
+      effects overlap `on:click` (rejecting negated conditions, unconditioned
+      effects, no-ops, and key literals in unrelated data); managed composites
+      require both reachable entry and actual DOM focus movement (`focus_requested`
+      or `focus` host adapter invocation) or Arrow-key updates to a state
+      referenced by dynamic `aria-activedescendant`, with uncertain handlers
+      recorded in Tier 3 `composite_widgets` and never granted a verified pass.
+    - `A11Y_CONTROL_LABEL` & `A11Y_INTERACTIVE_NAME` (`src/analysis/a11y_names.rs`)
+      use three-way accessible-name evaluation (`NonEmpty | Empty | Unresolved`)
+      with scoped `aria-labelledby` target resolution (cycle-guarded, rejecting
+      conditionally-absent targets and empty referenced subtrees) and DOM-aligned
+      `scopeId` boundaries for static `id`/`for` matching (matching
+      `src/backends/web/dom.rs` `localId` scoping across components, fragments,
+      and `#each` rows while preserving exported ref aliases, keyed refs,
+      wrapping labels, and independent `aria-label` fallbacks). Known reachable
+      empty names fail; unknown runtime names appear with `"unresolved"` Tier 1
+      rule status and `tier3_human_review.unresolved_names` entries, preventing
+      `tier1_static.passed` from silently reporting `true`.
+    - `A11Y_HEADING_ORDER` and the Tier 3 heading inventory traverse headings in
+      composed document order, resolving `<actor-slot name="..." />` to its
+      checked actor surface in place and computing a finite 7-bit heading
+      fixpoint across repeated `#each` iterations without duplicate diagnostics
+      or duplicate Tier 3 entries.
+    - Every finding attaches `wcag_sc` and `quick_fix` diagnostic metadata
+      (warnings by default; hard compile errors under `--require-wcag-aa`).
+  - `--a11y-report <path>` finalizes the ledger via `WcagLedger::finalize_for_mode`
+    (stamping `severity: "error"` on genuine violations when `--require-wcag-aa`
+    is set and `"warning"` in default mode) and writes deterministic
+    `wcag-ledger.json` before `--require-wcag-aa` rejection (only when
+    `violation_count > 0`, preserving unresolved-only parity) and before
+    publishing output directories across `check`, `compile`, `compile-web`,
+    `compile-wasm`, `compile-wasm-embed`, and `--target=wasm providers-compile`.
+    It combines Tier 1 static results, Tier 2 structured Chromium layout slots
+    (explicit per-check status `pass | fail | partial | unresolved | not_run`
+    plus `scope`/`conditions` metadata with strict aggregate rollup that never
+    claims `"pass"` when any check is `fail`, `unresolved`, `partial`, or
+    `not_run`), and a Tier 3 human-review checklist of actual app `alt` texts,
+    headings, link names, error copy, composite widgets, unresolved static
+    contrast items, and unresolved dynamic accessible names (`unresolved_names`).
+  - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
+    `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
+    compose native `<dialog>`/Popover/`inert`, pure actor state, roving
+    `tabindex`, Arrow/Home/End/Escape/typeahead navigation, focus restoration
+    on modal close, `[hidden] { display: none; }` collapse guarantees on menu
+    and accordion panels, an input-driven early-stopping ancestor visibility
+    fixpoint with hoisted `visible_rows` in `<TreeView>` (supporting deep
+    16+-level hierarchies without a hardcoded depth cap while deterministically
+    hiding collapsed subtrees, missing parents, non-expandable parents, and
+    cycles and omitting `aria-expanded` on leaf nodes), and live-region updates
+    (`aria-live="polite"|"assertive"` plus implicit `role="status"|"alert"|"log"`)
+    gated across `OP_SET_TEXT`, `OP_SET_ATTR`, `OP_REMOVE_ATTR`, and
+    `OP_INSERT_CHILD` (including newly created live-region roots and ordinary
+    subtrees containing nested live regions) behind `HydrationGate === Live`
+    with bounded per-parent logical pending child tracking
+    (`MAX_PENDING_DEFERRED_NODES = 16384`), unified structural-before-listener/activation
+    hydration flush order in both per-actor and legacy paths, actor-root parent
+    admission via `canInsertIntoParent` (keeping `canMutatePatchNode` rejecting
+    actor roots), disposal, stale-node, and `AI-03` ownership guards in
+    `dom_shell/{core,hydrate}.rs`.
+  - Automated headless Chromium tests verify zero cross-actor style bleed,
+    SSR/WASM hydrated computed-style parity, `HydrationGate` live-region
+    deferral across both batched production and genuine multi-frame pending
+    paths (including 80+ bulk siblings, newly inserted live subtrees, interactive
+    controls inside deferred subtrees, negative `confirmReplay => false`, and
+    post-disposal controls), independent per-property regression enforcement
+    with explicit coverage thresholds and narrowly documented per-element
+    baselines on `examples/crm` and `examples/document-editor` (allowing
+    improvements and rejecting any newly failing element even at unchanged
+    total counts), 320px reflow (1.4.10) separately from independent-baseline
+    200% root text scaling (1.4.4 — verifying actual rendered text & control
+    scaling with no auto-scaled shortcut) and `640x400@2x` viewport/DPR
+    emulation (switched dynamically via CDP after capturing the 100% baseline
+    and honestly recorded as `partial` because CDP does not expose native
+    browser page zoom), comprehensive `TreeWalker(SHOW_TEXT)` contrast with
+    exact nested stacking-group opacity compositing (applying each opacity
+    boundary once to both background and text samples, excluding disabled
+    incidental controls transparently, and reporting gradients/images/filters/
+    blend modes honestly as `unresolved`, 1.4.3), genuine unfocused-baseline vs
+    focused delta rejecting unchanged permanent outlines and transparent
+    indicators across full CDP `Tab` sweeps beyond 6 stops with honest coverage
+    reporting (2.4.7) separately from `elementFromPoint` focus obstruction
+    (2.4.11), full visible interactive target population via rendered geometry
+    and computed styles including `position: fixed` controls (2.5.8),
+    action-triggered status mutation with explicit Tier 3 AT scope (4.1.3), and
+    16-level deep `<TreeView>` + primitive keyboard/focus restoration (C1 test
+    evidence only; full WCAG compliance cannot be claimed from static checks or
+    browser fixtures alone).
 
 
 

@@ -104,6 +104,7 @@ fn assert_common_wasm_files(response: &Value) -> Value {
 
 fn assert_hello_world_wasm_per_actor(response: &Value) {
     let manifest = assert_common_wasm_files(response);
+    assert_eq!(manifest["host_abi_version"], 1);
 
     assert_eq!(manifest["actor_isolation"], "per_actor");
     assert_eq!(
@@ -238,6 +239,7 @@ fn assert_matches_cli_bundle(
     let policy = Policy::from_json(policy_json).unwrap();
     let options = WasmEmitOptions {
         per_actor_isolation,
+        staged_isolation: true,
         ..WasmEmitOptions::default()
     };
     let cli_bundle =
@@ -1176,4 +1178,81 @@ fn grouped_restriction_reports_from_and_preserves_single_rule_compatibility() {
             ])
         );
     }
+}
+
+#[test]
+fn wasm_target_emits_lazy_adapters_separately_and_loads_them_only_when_used() {
+    let minimal_policy = json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": {
+            "main": {"reads": [], "uses": []}
+        }
+    })
+    .to_string();
+    let minimal_src = r#"app "Minimal" {
+        layout workspace;
+        actor main {
+            state label: text = "ok";
+            view { <p>{label}</p> }
+        }
+    }"#;
+    let min_res = run(json!({
+        "target": "wasm",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": minimal_src},
+        "policy": minimal_policy,
+    }));
+    assert_eq!(min_res["status"], "compiled", "{min_res}");
+    let min_files = min_res["files"].as_object().unwrap();
+    let min_manifest: Value =
+        serde_json::from_str(min_files["manifest.json"].as_str().unwrap()).unwrap();
+    assert!(
+        !min_files.keys().any(|k| k.starts_with("adapters/")),
+        "minimal app must emit 0 adapter modules"
+    );
+    assert!(
+        min_manifest["runtime"].get("adapters").is_none(),
+        "minimal manifest must omit empty runtime.adapters"
+    );
+
+    let map_src = read("examples/map.wodget");
+    let map_policy = read("examples/map-policy.json");
+    let map_res = run(json!({
+        "target": "wasm",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": map_src},
+        "policy": map_policy,
+    }));
+    assert_eq!(map_res["status"], "compiled", "{map_res}");
+    let map_files = map_res["files"].as_object().unwrap();
+    let map_manifest: Value =
+        serde_json::from_str(map_files["manifest.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        map_manifest["dom_shell_features"]["has_canvas"],
+        json!(true)
+    );
+    let canvas_ref = &map_manifest["runtime"]["adapters"]["canvas_points"];
+    assert_eq!(canvas_ref["module"], json!("./adapters/canvas.mjs"));
+    assert_eq!(canvas_ref["feature"], json!("has_canvas"));
+    let canvas_js = map_files
+        .get("adapters/canvas.mjs")
+        .and_then(Value::as_str)
+        .expect("map app must emit standalone adapters/canvas.mjs");
+    assert!(canvas_js.contains("export function mountAdapter("));
+    assert_eq!(
+        canvas_ref["bytes"].as_u64().unwrap() as usize,
+        canvas_js.len()
+    );
+    assert!(is_sha256_hex(canvas_ref["sha256"].as_str().unwrap()));
+    assert_eq!(
+        map_manifest["artifacts"]["adapters/canvas.mjs"]["sha256"],
+        canvas_ref["sha256"]
+    );
+    let plain = min_files["dom-shell.mjs"].as_str().unwrap();
+    let rich = map_files["dom-shell.mjs"].as_str().unwrap();
+    assert!(!plain.contains("function loadSriModuleScript("));
+    assert!(rich.contains("function loadSriModuleScript("));
+    assert!(!rich.contains("export function mountAdapter("));
 }

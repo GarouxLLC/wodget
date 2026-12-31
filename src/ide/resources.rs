@@ -165,6 +165,12 @@ pub const EXAMPLE_NAMES: &[&str] = &[
 pub fn list_resources() -> Vec<ResourceDescriptor> {
     let mut resources = vec![
         ResourceDescriptor {
+            uri: "wodget://docs/builtins".into(),
+            name: "Wodget builtins".into(),
+            description: "Free call signatures, callback bindings and language profiles.".into(),
+            mime_type: "application/json".into(),
+        },
+        ResourceDescriptor {
             uri: "wodget://docs/overview".into(),
             name: "Wodget Language Overview".into(),
             description: "Syntax, web-uix-1 profile, actors, stores, layout slots, and combinators.".into(),
@@ -208,6 +214,20 @@ pub fn list_resources() -> Vec<ResourceDescriptor> {
 
 /// Reads a compiler-generated MCP resource by URI.
 pub fn read_resource(uri: &str) -> Result<ResourceContent, IdeError> {
+    if uri == "wodget://docs/builtins" {
+        let calls: Vec<_> = crate::language::calls::ALL.iter().filter(|c| c.available(true)).map(|c| serde_json::json!({
+            "name": c.name, "signature": c.signature, "callback": c.callback,
+            "min_arity": c.min_arity(), "max_arity": c.arity,
+            "profiles": if c.available(false) { vec!["web-legacy","web-uix-1"] } else { vec!["web-uix-1"] },
+            "reserved_function": {"web-legacy": c.reserved_function(false), "web-uix-1": c.reserved_function(true)},
+            "reserved_module": c.reserved_module(),
+        })).collect();
+        return Ok(ResourceContent {
+            uri: uri.into(),
+            mime_type: "application/json".into(),
+            text: serde_json::json!({"schema_version": 1, "calls": calls}).to_string(),
+        });
+    }
     if uri == "wodget://docs/overview" {
         return Ok(ResourceContent {
             uri: uri.to_owned(),

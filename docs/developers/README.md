@@ -17,7 +17,7 @@ with strict `confirmReplay` hydration receipts), static layout skeletons and
 headless actors, and a strict `'wasm-unsafe-eval'` Content Security Policy with
 zero JavaScript `'unsafe-eval'`. Both `check` and `compile-wasm` /
 `compile-wasm-embed` check a flow contract when you pass `--flow-contract=FILE`.
-Explicit `--shared-actor-runtime` opt-out and classic JavaScript + SES output
+Explicit `--no-per-actor-isolation` opt-out and classic JavaScript + SES output
 (`compile-web`) remain available for compatibility.
 
 The aim is to make rapid agent-driven development compatible with a small,

@@ -766,7 +766,10 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
     let default_shell = fs::read_to_string(default_out.join("dom-shell.mjs")).unwrap();
     let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
     assert_eq!(default_shell, explicit_shell);
-    assert!(default_shell.contains("broker_begin_relay_drain"));
+    assert_eq!(default_manifest.host_abi_version, Some(1));
+    // Both loaders inspect the export. Only the staged bridge calls it.
+    assert!(default_shell.contains(".broker_host_step("));
+    assert!(!default_shell.contains("broker_begin_relay_drain"));
     let default_html = fs::read_to_string(default_out.join("index.html")).unwrap();
     assert!(!default_html.contains("href=\"/app.wir\""));
 
@@ -782,10 +785,12 @@ fn per_actor_isolation_cli_defaults_on_and_supports_explicit_flags_and_rejection
     assert!(!legacy_manifest.dom_shell_features.has_per_actor_isolation);
     assert_eq!(legacy_manifest.runtime.actor_modules, None);
     assert_eq!(legacy_manifest.relays, None);
+    assert_eq!(legacy_manifest.host_abi_version, None);
     assert!(!legacy_manifest_raw.contains("\"actor_modules\""));
     assert!(!legacy_manifest_raw.contains("\"relays\""));
     assert!(!legacy_out.join("actor-0.wir").exists());
     let legacy_shell = fs::read_to_string(legacy_out.join("dom-shell.mjs")).unwrap();
+    assert!(!legacy_shell.contains(".broker_host_step("));
     assert!(!legacy_shell.contains("drainRelayQueue"));
     assert!(!legacy_shell.contains("broker_begin_relay_drain"));
     let legacy_html = fs::read_to_string(legacy_out.join("index.html")).unwrap();

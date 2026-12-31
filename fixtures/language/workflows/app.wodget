@@ -1,0 +1,94 @@
+app "Sales desk" {
+  layout workspace;
+  type Day = date;
+  type Money = decimal { precision: 12; scale: 2; };
+  record Deal { id: text; name: text; stage: text; }
+  record Invoice { due: text; amount: text; }
+  record Total { stage: text; count: number; }
+
+  fn advance(row: Deal) -> Deal =
+    Deal { id: row.id, name: row.name, stage: "Won" };
+
+  actor main {
+    state deals: list<Deal> = [
+      { id: "a", name: "Aster", stage: "Open" },
+      { id: "b", name: "Birch", stage: "Won" },
+      { id: "c", name: "Cedar", stage: "Open" }
+    ];
+    state query: text = "";
+    derive visible: list<Deal> = filter(deals, d => contains(lower_ascii(d.name), lower_ascii(query)));
+    action win(id: text) {
+      set deals = map(deals, d => if d.id == id then advance(d) else d);
+    }
+    action reopen(id: text) {
+      set deals = map(deals, d => if d.id == id then Deal { id: d.id, name: d.name, stage: "Open" } else d);
+    }
+
+    form invoice: Invoice = { due: "2028-02-29", amount: "19.50" };
+    derive day: option<Day> = Day(invoice.draft.due);
+    derive price: option<Money> = Money::parse(invoice.draft.amount);
+    state saved: text = "No invoice saved";
+    state submissions: number = 0;
+    action save() {
+      set saved = match (day) {
+        Some(date_value) => match (price) {
+          Some(money_value) => text(date_value) + " USD " + text(money_value);
+          None => saved;
+        };
+        None => saved;
+      };
+      set submissions = submissions + 1;
+    }
+
+    derive totals: list<Total> =
+      map(distinct_by(deals, d => d.stage), first => Total {
+        stage: first.stage,
+        count: length(filter(deals, d => d.stage == first.stage))
+      });
+    derive markdown: text = "## Pipeline\n\n" +
+      join(map(totals, t => "- " + t.stage + " (" + text(t.count) + ")"), "\n");
+
+    view {
+      <div>
+        <h1>Sales desk</h1>
+        <p data-runtime-status="true"></p>
+        <h2>Deals</h2>
+        <label>Find by name<input class="search" bind:value={query}></label>
+        <p role="status" class="matches">{text(length(visible))} matches</p>
+        <ul>
+          {#each visible as row key row.id}
+            <li class="deal"><span class="summary">{row.name} {row.stage}</span>
+              {#if row.stage == "Open"}
+                <button class="win" on:click={win(row.id)}>Mark {row.name} won</button>
+              {:else}
+                <button class="reopen" on:click={reopen(row.id)}>Reopen {row.name}</button>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+
+        <h2>Invoice</h2>
+        <label>Due date (YYYY-MM-DD)<input class="due" bind:value={invoice.draft.due}></label>
+        <label>Amount (USD)<input class="amount" bind:value={invoice.draft.amount}></label>
+        <p role="status" class="feedback">{if !has_value(day) then "Enter a valid date" else if !has_value(price) then "Enter a valid amount" else "Ready to save"}</p>
+        <button class="save" on:click={save()}>Save invoice</button>
+        <p>Submissions processed <span class="submissions">{text(submissions)}</span></p>
+        <p role="status" class="saved">{saved}</p>
+
+        <h2>Pipeline across all deals</h2>
+        <ul>
+          {#each totals as total key total.stage}
+            <li>
+              <svg aria-hidden="true" viewBox="0 0 90 10" width="90" height="10">
+                <rect x="0" y="0" width={total.count * 30} height="10" fill="#17529a"></rect>
+              </svg>
+              <span class="total">{total.stage} {text(total.count)}</span>
+            </li>
+          {/each}
+        </ul>
+        <h3>Markdown source</h3>
+        <pre class="markdown">{markdown}</pre>
+      </div>
+    }
+  }
+}

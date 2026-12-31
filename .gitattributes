@@ -2,6 +2,11 @@
 # produce identical results on Windows and Linux checkouts.
 * text=auto eol=lf
 
+# The final empty line of a JS fragment can separate declarations in the
+# assembled source. Keep that byte in the fragment and in its source hash.
+src/backends/wasm/dom_shell/assets/**/*.mjs text eol=lf whitespace=-blank-at-eof
+src/backends/wasm/dom_shell/assets/precomputed/*.mjs linguist-generated=true
+
 # Pinned byte snapshots and generated digests must survive checkout unchanged.
 LICENSE -text -whitespace
 fixtures/formatting/tables.json -text

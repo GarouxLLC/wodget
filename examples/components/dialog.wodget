@@ -1,0 +1,39 @@
+module {
+  import "./theme.wodget";
+  import {
+    Dialog
+  } from "../../libraries/ui/dialog.wodget";
+  export component DialogDemo {
+    event focus_requested: element_ref<focusable>;
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    ref trigger: element_ref<focusable>;
+    state open: bool = false;
+    action show() {
+      set open = true;
+    }
+    action close(reason: text) {
+      set open = false;
+    }
+    view {
+      <div class="demo">
+        <button type="button" class="demo-button" ref={trigger} on:click={show()}>Keyboard shortcuts</button>
+        <Dialog
+          title="Keyboard shortcuts"
+          open={open}
+          return_to={trigger}
+          on:dismissed={close(event)}
+          on:focus_requested={forward(event)}
+        >
+          <fill name="body">
+            <p>Press Escape to close this dialog. Focus returns to the shortcuts button.</p>
+          </fill>
+          <fill name="footer">
+            <button class="demo-button" type="button" on:click={close("done")}>Done</button>
+          </fill>
+        </Dialog>
+      </div>
+    }
+  }
+}

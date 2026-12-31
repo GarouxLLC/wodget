@@ -3908,68 +3908,40 @@ pub mod encode {
             } => {
                 e.write_u8(0);
                 e.write_u32(*listener_id);
-                match payload {
-                    EventPayload::None { mods } => {
-                        e.write_u8(0);
-                        e.write_u8(*mods);
-                    }
-                    EventPayload::Input {
-                        value,
-                        checked,
-                        number,
-                    } => {
-                        e.write_u8(1);
-                        e.write_str(value);
-                        e.write_bool(*checked);
-                        e.write_opt(number, |enc, &n| enc.write_f64(n));
-                    }
-                    EventPayload::Key {
-                        key,
-                        code,
-                        mods,
-                        repeat,
-                        composing,
-                        value,
-                        time_stamp,
-                    } => {
-                        e.write_u8(2);
-                        e.write_str(key);
-                        e.write_str(code);
-                        e.write_u8(*mods);
-                        e.write_bool(*repeat);
-                        e.write_bool(*composing);
-                        e.write_str(value);
-                        e.write_f64(*time_stamp);
-                    }
-                    EventPayload::Pointer {
-                        mods,
-                        x,
-                        y,
-                        button,
-                        buttons,
-                        pointer_id,
-                    } => {
-                        e.write_u8(3);
-                        e.write_u8(*mods);
-                        e.write_f64(*x);
-                        e.write_f64(*y);
-                        e.write_i32(*button);
-                        e.write_u32(*buttons);
-                        e.write_i32(*pointer_id);
-                    }
-                    EventPayload::Toggle { open } => {
-                        e.write_u8(4);
-                        e.write_bool(*open);
-                    }
-                    EventPayload::Cancel { reason } => {
-                        e.write_u8(5);
-                        e.write_str(reason);
-                    }
-                    EventPayload::Json { json } => {
-                        e.write_u8(6);
-                        e.write_str(json);
-                    }
+                macro_rules! write_field {
+                    (str, $v:ident) => {
+                        e.write_str($v)
+                    };
+                    (bool, $v:ident) => {
+                        e.write_bool(*$v)
+                    };
+                    (optional_f64, $v:ident) => {
+                        e.write_opt($v, |enc, &n| enc.write_f64(n))
+                    };
+                    (f64, $v:ident) => {
+                        e.write_f64(*$v)
+                    };
+                    (u8, $v:ident) => {
+                        e.write_u8(*$v)
+                    };
+                    (u32, $v:ident) => {
+                        e.write_u32(*$v)
+                    };
+                    (i32, $v:ident) => {
+                        e.write_i32(*$v)
+                    };
                 }
+                macro_rules! write_payload {
+                    ($($tag:literal $kind:ident { $($field:ident : $wire:ident),+ })+) => {
+                        match payload {
+                            $( EventPayload::$kind { $($field),+ } => {
+                                e.write_u8($tag);
+                                $( write_field!($wire, $field); )+
+                            } )+
+                        }
+                    };
+                }
+                wodget_dom_vocab::dom_event_payloads!(write_payload);
             }
             EventInput::DragDrop {
                 source_node_id,

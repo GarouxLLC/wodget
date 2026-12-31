@@ -1,7 +1,7 @@
 {
   "chat-ses": {
     "app.css": "4358fadb7c7ca5171fde32fb1e934b08a1e1900c3cfb16424f903a658a6aad9e",
-    "app.js": "32ef011b5d7432aa49bc1a4cfaa66604fea36515fd871a7bf1218609693c8da9",
+    "app.js": "fd6a7786b7b934f6bd1739ba8f0be745542576f4c341dda7e26145fd378eb943",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "66da1f8825466e6b626c58c40882073b5288dfc218ceb21aef611c00d38b1dd6",
@@ -10,7 +10,7 @@
   },
   "crm-ses": {
     "app.css": "a4e32b1df84cb0446f7a4c6127f792d49ab5fa2314cecabd10ff27f98500c077",
-    "app.js": "56b92f7ec1ded616bee8f2292db751b15da27f7591fff5178883b8aede70a238",
+    "app.js": "8b268467c0752bd2906edeac9e93c350abd6f47226c9594ea1ea504e1b69a33f",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "70ee4c1f34c7779dc56175b8f41593b922dbfc9b19389480b1fea2588a60fa89",
@@ -20,7 +20,7 @@
   },
   "map-ses": {
     "app.css": "9479ce42a09ac2f3fa1f26a567dbb3af165eacd7c9f76b1a3cd55b123e8be00d",
-    "app.js": "10958d80b0a4e4f134d974ba14415117d9a7f2c5f297a5104a8453c39bfdf0e3",
+    "app.js": "7c2166b27bc1bcdb41ea7597d888e6eb720ad771e0df5c730c1a2dd7707417a2",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "347626258a96ed4b64f1063efe1f7693011d441020b73f9637a284140eb43f1b",
@@ -29,7 +29,7 @@
   },
   "tutorial-ses": {
     "app.css": "22beb77476cf807e8f16f10e24f6ecfde3cb11ef4cd6c00b7b2d3b9b0a28f32c",
-    "app.js": "90a72e6715a495fdf2b4d9502cad2e5a4c39ae52e786397fe1cb8157599dd7b9",
+    "app.js": "7ca588d8f3df687383115c8bf2f368d4460fde49e284c69cc6077da0a937bc3c",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "c5c95d17c6058918b745f9d9a8de2904e234bded7c2d5df29d227fdb15cbb675",
@@ -38,7 +38,7 @@
   },
   "tutorial-static": {
     "app.css": "22beb77476cf807e8f16f10e24f6ecfde3cb11ef4cd6c00b7b2d3b9b0a28f32c",
-    "app.js": "5d216f9b3fab98b5e7540f807bccab4db82d3a00f0450eafdc05c56972470068",
+    "app.js": "f7c8f293ea5c521e5db4a21104b18f5144953f530af790559f1cd2fd8687ae7f",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "c81afca6698984e651805e931c42a4f3bc8d4eeab5c8c1a29c35f21d38fcbd34",

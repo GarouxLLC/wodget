@@ -1,0 +1,124 @@
+module {
+  import {
+    key_is,
+    has_key,
+    first_key,
+    last_key,
+    next_key,
+    previous_key
+  } from "./selection.wodget";
+  export record AccordionItem<K: Key> {
+    key: K;
+    heading: text;
+    disabled: bool;
+  }
+  fn enabled_keys<K: Key>(items: list<AccordionItem<K>>) -> list<K> = map(filter(items, item => !item.disabled), item => item.key);
+  fn active_key<K: Key>(items: list<AccordionItem<K>>, active: option<K>) -> option<K> = if any(enabled_keys::<K>(items), k => key_is::<K>(k, active)) then active else first_key::<K>(enabled_keys::<K>(items));
+  fn handles(key: KeyEvent) -> bool = !key.composing && !key.alt && !key.ctrl && !key.meta && (key.key == "ArrowDown" || key.key == "ArrowUp" || key.key == "Home" || key.key == "End");
+  export component Accordion<K: Key> {
+    prop items: list<AccordionItem<K>>;
+    prop expanded: option<K>;
+    prop label: text;
+    prop disabled: bool = false;
+    refs triggers: element_ref<focusable> keyed K;
+    refs panels: element_ref<element> keyed K;
+    state active: option<K> = null;
+    event changed: option<K>;
+    event focus_requested ? : element_ref<focusable>;
+    slot panel(value: AccordionItem<K>, expanded: bool);
+    scoped style {
+      .ui-accordion {
+        display: grid;
+        gap: 6px;
+      }
+      .ui-accordion-item {
+        border: 1px solid #4a554a;
+        border-radius: 6px;
+      }
+      .ui-accordion-trigger {
+        inline-size: 100%;
+        min-block-size: 36px;
+        padding-inline: 14px;
+        padding-block: 10px;
+        text-align: start;
+        background: #ffffff;
+        color: #1a1f1a;
+        border: 0;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .ui-accordion-trigger:focus-visible {
+        outline: 3px solid #0f5f54;
+        outline-offset: -3px;
+      }
+      .ui-accordion-panel {
+        padding-inline: 14px;
+        padding-block: 10px;
+        border-block-start: 1px solid #4a554a;
+      }
+      .ui-accordion-panel[hidden] {
+        display: none;
+      }
+    }
+    action toggle(key: K) {
+      if ( !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = key;
+        if (key_is::<K>(key, expanded)) {
+          emit changed(null);
+        } else {
+          emit changed(key);
+        }
+      }
+    }
+    action focused(key: K, within: bool) {
+      if (within && !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = key;
+      }
+    }
+    action keyboard(key: KeyEvent) {
+      if ( !disabled && handles(key)) {
+        set active = active_key::<K>(items, active);
+        set active = if key.key == "Home" then first_key::<K>(enabled_keys::<K>(items)) else if key.key == "End" then last_key::<K>(enabled_keys::<K>(items)) else if key.key == "ArrowUp" then previous_key::<K>(enabled_keys::<K>(items), active, true) else next_key::<K>(enabled_keys::<K>(items), active, true);
+        match (active) {
+          Some(target) => {
+            emit focus_requested(triggers[target]);
+          }
+          None => {}
+        }
+      }
+    }
+    view {
+      <section class="ui-accordion" aria-label={label}>
+        {#each items as item key item.key}
+          <div class="ui-accordion-item">
+            <button
+              type="button"
+              class="ui-accordion-trigger"
+              ref={triggers[item.key]}
+              disabled={disabled || item.disabled}
+              aria-expanded={key_is::<K>(item.key, expanded)}
+              aria-controls={panels[item.key]}
+              tabindex={if !disabled && !item.disabled && key_is::<K>(item.key, active_key::<K>(items, active)) then 0 else -1}
+              on:click={toggle(item.key)}
+              on:keydown={keyboard(event)}
+              event:keydown={prevent: !disabled && handles(event), stop: false}
+              on:focuswithin={focused(item.key, event.within)}
+            >{item.heading}</button>
+            <div
+              class="ui-accordion-panel"
+              ref={panels[item.key]}
+              role="region"
+              aria-labelledby={[triggers[item.key]]}
+              hidden={!key_is::<K>(item.key, expanded)}
+              inert={!key_is::<K>(item.key, expanded)}
+            >
+              <slot name="panel" value={item} expanded={key_is::<K>(item.key, expanded)}>
+                <p>{item.heading}</p>
+              </slot>
+            </div>
+          </div>
+        {/each}
+      </section>
+    }
+  }
+}

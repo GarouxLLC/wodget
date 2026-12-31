@@ -430,26 +430,19 @@ component in `libraries/ui`, each with the code that drives it.
 
 For a larger text export, declare a named text type and write
 `join::<ExportText>(lines, "\n")`. Use `item_at`, `drop`, `map_indexed`, and
-`zip_with` for ordinary collection composition. These are general data operations,
-not document-review keywords. The document-reader extension supplies
-owned ranges and decorations; your actor decides whether a decoration is a search
-result, comment, or suggested edit and owns any saving/copying capability.
-
-Stored annotations can be checked with
-`document_range_valid(document, revision, range)` before passing decorations to
-the reader. Selection quotes come from document content, not CSS or rendered
-fallback text. Reusable CommentComposer supports an explicit numeric `reset`
-generation for discarding invalid drafts.
+`zip_with` for ordinary collection composition. Pass `OutlineItem` records
+to the [DocumentOutline component](../../libraries/ui/document-outline.wodget).
+The actor handles the `chosen` event and decides how to navigate. The
+[editor app](../../examples/document-editor/app.wodget) uses the
+`document_editor` view adapter to edit typed records. Keep the current
+revision and selection together and reconcile annotations on change.
 
 ### Anchoring related controls
 
-A popover can follow an author reference (`anchor={button_ref}`) or a semantic
-reader target (`anchor={range_anchor(reader_ref, selected_range)}` or
-`anchor={key_anchor(reader_ref, selected_key)}`). Keep its open flag and ordinary
-range/key in actor state; forward the resulting view-only `anchor` through a
-component prop. Handle `on:anchorlost` to reconcile semantic retirement. Offscreen
-clipping is silent and resumes automatically. F6/Shift+F6 provides host-local
-keyboard navigation. See `examples/document-interaction.wodget`; no DOM identity or rectangle is exposed to source code.
+A popover can follow an author reference (`anchor={button_ref}`) or the
+editor selection (`anchor={selection_anchor(editor_ref)}`). Keep the open
+flag in actor state. Handle `on:anchorlost` to close the popover. Offscreen
+clipping is silent and resumes automatically.
 
 Editor selection anchors use the retained committed model selection and same-actor
 editor reference. F6 enters controls without discarding that selection; Shift+F6

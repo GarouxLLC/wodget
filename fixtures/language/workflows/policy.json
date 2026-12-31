@@ -1,0 +1,10 @@
+{
+  "schema_version": 3,
+  "scalars": {
+    "Day": {"kind":"date"},
+    "Money": {"kind":"decimal", "precision":12, "scale":2}
+  },
+  "data": {},
+  "capabilities": {},
+  "actors": {"main":{"reads":[], "uses":[]}}
+}

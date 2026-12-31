@@ -38,7 +38,7 @@ actor in its own WebAssembly linear memory:
   `getStats()`), clears `globalThis.__WODGET_WASM__` on identity match, and reports
   browser WASM memory allocation failures with a stable `WASM_MEMORY_ALLOCATION_FAILED`
   diagnostic.
-- **Explicit shared opt-out:** Pass `--shared-actor-runtime` (with a build warning) to
+- **Explicit shared opt-out:** Pass `--no-per-actor-isolation` (with a build warning) to
   emit the legacy single-VM `app.wir` bundle when targeting environments with tighter
   per-tab WebAssembly memory reservation budgets.
 

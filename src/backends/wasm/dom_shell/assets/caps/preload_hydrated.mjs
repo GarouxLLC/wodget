@@ -1,0 +1,2 @@
+
+  if (!confirmReplay) await preloadWasmCapabilities();

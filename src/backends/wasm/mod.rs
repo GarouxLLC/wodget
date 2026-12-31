@@ -32,23 +32,23 @@ pub use bundle::{
     recover_managed_bundle, resolve_generation_archive_path, resolve_generation_dir,
     unpin_generation, verify_generation_archive_integrity,
 };
-pub use dom_shell::DomShellFeatures;
+pub use dom_shell::{DomShellFeatures, EmittedAdapterModule};
 pub use ir_encode::{
     WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, encode_actor_slice, encode_actor_slice_default,
     encode_checked, encode_program, encode_wir,
 };
 pub use manifest::{
     ACTOR_CAP_HYDRATE, ACTOR_CAP_ISOLATED_BIND, ACTOR_CAP_NEEDS_WIR, ACTOR_CAP_SSR_HTML,
-    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, ArtifactDigest, CapabilityBindingEntry,
-    CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION, DerivedBroker,
-    FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
+    ActorGrantEntry, ActorIsolationMode, ActorModuleRef, AdapterModuleRef, ArtifactDigest,
+    CapabilityBindingEntry, CapabilityManifest, DEFAULT_MAX_RELAY_PASSES, DOM_VOCAB_ABI_VERSION,
+    DerivedBroker, FlowContractManifest, HostOpConfig, LayoutManifestNode, MANIFEST_SCHEMA_VERSION,
     NeutralResponseCompletion, NeutralResponseRule, NeutralStreamLimits, QueryParamSpec,
     RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RUNTIME_ABI_VERSION, RUNTIME_CATALOG_SCHEMA_VERSION,
     RelayFlowEdge, RelayInvalidationEdge, RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
     RouteRule, RuntimeCatalog, RuntimeCatalogEntry, RuntimeRefs, SurfaceManifestEntry,
-    WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping,
-    WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities, derive_broker,
-    derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
+    TRANSPORT_ABI_VERSION, WFRM_ABI_VERSION, WasmManifest, WireBodyPlan, WireFieldRule, WireGrant,
+    WireParamMapping, WirePlan, WireRequestPlan, WireResponseRule, compute_required_capabilities,
+    derive_broker, derive_broker_with_neutral, derive_relay_manifest, render_layout_html,
 };
 
 use crate::{
@@ -93,7 +93,11 @@ pub fn compile_wasm(
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
     let program = parser::parse(source)?;
-    let checked = check::check_profile(&program, policy, profile)?;
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
+    let checked = check::check_profile_with_options(&program, policy, profile, check_options)?;
     emit_bundle(&checked, Some(policy), options)
 }
 
@@ -110,14 +114,23 @@ pub fn compile_wasm_with_contract(
         diagnostic,
         report: None,
     })?;
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
     let checked = match contract {
-        Some(opts) => check::check_profile_with_contract(&program, policy, profile, opts)?,
-        None => check::check_profile(&program, policy, profile).map_err(|diagnostic| {
-            ContractFailure {
+        Some(opts) => check::check_profile_with_contract_and_options(
+            &program,
+            policy,
+            profile,
+            opts,
+            check_options,
+        )?,
+        None => check::check_profile_with_options(&program, policy, profile, check_options)
+            .map_err(|diagnostic| ContractFailure {
                 diagnostic,
                 report: None,
-            }
-        })?,
+            })?,
     };
     emit_bundle(&checked, Some(policy), options).map_err(|diagnostic| ContractFailure {
         diagnostic,
@@ -202,6 +215,36 @@ pub fn compile_wasm_neutral_linked_with_contract(
             diagnostic: locate_linked_diagnostic(diagnostic, linked),
             report: None,
         })?;
+    if options.strict_css {
+        crate::css::strict::validate_program(&checked.checked.program).map_err(|diagnostic| {
+            ContractFailure {
+                diagnostic: locate_linked_diagnostic(diagnostic, linked),
+                report: None,
+            }
+        })?;
+        checked.checked.check_options.strict_css = true;
+    }
+    if options.require_wcag_aa {
+        let locale = policy
+            .formatting
+            .as_ref()
+            .map(|f| f.locale.as_str())
+            .unwrap_or("en");
+        let (a11y_diags, ledger) = crate::analysis::a11y::analyse_ir(
+            &checked.checked.program,
+            &checked.checked.ir,
+            locale,
+            true,
+        );
+        if let Some(first) = a11y_diags.into_iter().next() {
+            return Err(ContractFailure {
+                diagnostic: locate_linked_diagnostic(first, linked),
+                report: None,
+            });
+        }
+        checked.checked.a11y_ledger = ledger;
+        checked.checked.check_options.require_wcag_aa = true;
+    }
 
     if let Some(opts) = contract {
         let mut source_for_sites = linked.program.clone();
@@ -380,10 +423,16 @@ pub fn compile_wasm_linked(
     contract: Option<ContractOptions<'_>>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, ContractFailure> {
+    let check_options = check::CheckOptions {
+        strict_css: options.strict_css,
+        require_wcag_aa: options.require_wcag_aa,
+    };
     let checked = match contract {
-        Some(opts) => linked.check_profile_with_contract(policy, profile, opts)?,
+        Some(opts) => {
+            linked.check_profile_with_contract_and_options(policy, profile, opts, check_options)?
+        }
         None => linked
-            .check_profile(policy, profile)
+            .check_profile_with_options(policy, profile, check_options)
             .map_err(|diagnostic| ContractFailure {
                 diagnostic,
                 report: None,

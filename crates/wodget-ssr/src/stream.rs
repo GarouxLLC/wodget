@@ -12,6 +12,7 @@
 //!   deferred to the browser client and NEVER executed during `GET` SSR.
 //! - Timed-out queries are cancelled in the broker and omitted from replay JSON
 //!   so the browser hydrates and fetches them cleanly.
+use std::fmt::Write as _;
 
 use crate::{
     capabilities::{
@@ -1078,15 +1079,14 @@ pub(crate) fn base_per_actor_replay_framing_bytes(
     actor_count: usize,
 ) -> io::Result<usize> {
     let escaped_prefix_len = escape_attr(dom_prefix).len();
-    const SCRIPT_STATIC: usize = "<script type=\"application/json\" data-wodget-replay=\"a".len()
-        + "\" data-wodget-prefix=\"".len()
-        + "\">".len()
-        + "</script>".len();
+    // Measure the same template as the writer with empty dynamic fields.
+    let framing_bytes = format!(include_str!("shell/actor_replay.html"), "", "").len()
+        + include_str!("shell/end_script.html").len();
     let mut total: usize = 0;
     for actor_idx in 0..actor_count {
         let idx_digits = decimal_digits_usize(actor_idx);
         let json_base = empty_per_actor_replay_json_bytes(actor_idx)?;
-        let per_actor = SCRIPT_STATIC
+        let per_actor = framing_bytes
             .checked_add(escaped_prefix_len)
             .and_then(|v| v.checked_add(idx_digits))
             .and_then(|v| v.checked_add(json_base))
@@ -1450,6 +1450,21 @@ pub(crate) fn validate_manifest_portable_paths(manifest: &WasmManifest) -> io::R
             if let Some(wir_rel) = m.wir.as_deref() {
                 validate_portable_manifest_path("runtime.actor_modules.wir", wir_rel)?;
             }
+        }
+    }
+    for (key, adapter) in &manifest.runtime.adapters {
+        if key.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "runtime.adapters contains empty adapter key",
+            ));
+        }
+        validate_portable_manifest_path("runtime.adapters.module", &adapter.module)?;
+        if adapter.bytes == 0 || !is_strict_sha256_hex(&adapter.sha256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("runtime.adapters.{key} has invalid bytes or sha256 pin"),
+            ));
         }
     }
     for asset in manifest.assets.values() {
@@ -2235,6 +2250,44 @@ fn surface_compartment_map(manifest: &WasmManifest) -> BTreeMap<&str, &str> {
     map
 }
 
+fn write_slot(
+    out: &mut String,
+    slot: &str,
+    compartments: &BTreeMap<&str, &str>,
+    chunks: &BTreeMap<&str, &SsrChunk>,
+) {
+    let owner = compartments
+        .get(slot)
+        .map(|name| format!(include_str!("shell/compartment.html"), escape_attr(name)))
+        .unwrap_or_default();
+    write!(
+        out,
+        include_str!("shell/slot.html"),
+        escape_attr(slot),
+        owner,
+        chunks.get(slot).map_or("", |chunk| chunk.html.as_str())
+    )
+    .unwrap();
+}
+
+fn write_actor_root(out: &mut String, manifest: &WasmManifest, chunk: &SsrChunk) {
+    let actor = escape_attr(&chunk.actor_name);
+    let marker = if manifest.profile == "web-uix-1" {
+        format!(include_str!("shell/actor_marker.html"), actor)
+    } else {
+        String::new()
+    };
+    write!(
+        out,
+        include_str!("shell/actor.html"),
+        actor,
+        marker,
+        escape_attr(&chunk.slot_id),
+        chunk.html
+    )
+    .unwrap();
+}
+
 fn write_layout_tree_with_chunks(
     nodes: &[LayoutManifestNode],
     chunks_by_slot: &BTreeMap<&str, &SsrChunk>,
@@ -2247,19 +2300,7 @@ fn write_layout_tree_with_chunks(
                 out.push_str(&escape_attr(text));
             }
             LayoutManifestNode::Slot { slot_id } => {
-                out.push_str("<div data-wodget-slot=\"");
-                out.push_str(&escape_attr(slot_id));
-                out.push('"');
-                if let Some(&actor_name) = slot_compartments.get(slot_id.as_str()) {
-                    out.push_str(" data-compartment=\"");
-                    out.push_str(&escape_attr(actor_name));
-                    out.push('"');
-                }
-                out.push('>');
-                if let Some(chunk) = chunks_by_slot.get(slot_id.as_str()) {
-                    out.push_str(&chunk.html);
-                }
-                out.push_str("</div>");
+                write_slot(out, slot_id, slot_compartments, chunks_by_slot);
             }
             LayoutManifestNode::Element {
                 tag,
@@ -2658,6 +2699,27 @@ impl SsrBundle {
                 }
             }
         }
+        for (key, adapter) in &manifest.runtime.adapters {
+            let clean_mod = clean_rel_ref(&adapter.module);
+            if !assets.contains_key(clean_mod) {
+                let bytes = read_src_bounded(clean_mod, MAX_ASSET_BYTES)?;
+                if bytes.len() != adapter.bytes || sha256_hex(&bytes) != adapter.sha256 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "ADAPTER_DIGEST_MISMATCH: runtime.adapters.{key} (`{clean_mod}`) does not match manifest digest"
+                        ),
+                    ));
+                }
+                assets.insert(
+                    clean_mod.to_owned(),
+                    ServedAsset {
+                        bytes,
+                        mime: "text/javascript; charset=utf-8".to_owned(),
+                    },
+                );
+            }
+        }
         for asset in manifest.assets.values() {
             validate_asset_mime(&asset.mime)?;
             let asset_key = clean_rel_ref(&asset.path).to_owned();
@@ -2771,7 +2833,9 @@ impl SsrBundle {
                 .find(|a| clean_rel_ref(&a.path) == clean)
                 .map(|a| a.mime.clone())
                 .unwrap_or_else(|| {
-                    if clean.ends_with(".json") {
+                    if clean.ends_with(".mjs") || clean.ends_with(".js") {
+                        "text/javascript; charset=utf-8".to_owned()
+                    } else if clean.ends_with(".json") {
                         "application/json; charset=utf-8".to_owned()
                     } else if clean.ends_with(".svg") {
                         "image/svg+xml".to_owned()
@@ -2787,6 +2851,26 @@ impl SsrBundle {
                     mime,
                 },
             );
+        }
+
+        for (key, adapter) in &manifest.runtime.adapters {
+            let clean_mod = clean_rel_ref(&adapter.module);
+            let Some(served) = assets.get(clean_mod) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ADAPTER_MISSING: runtime.adapters.{key} (`{clean_mod}`) missing from bundle extra_text_files"
+                    ),
+                ));
+            };
+            if served.bytes.len() != adapter.bytes || sha256_hex(&served.bytes) != adapter.sha256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ADAPTER_DIGEST_MISMATCH: runtime.adapters.{key} (`{clean_mod}`) does not match manifest digest"
+                    ),
+                ));
+            }
         }
 
         let stream_swap_mjs = bundle
@@ -4256,32 +4340,36 @@ pub(crate) fn format_shell_chunk(
     let autostart_str = if page.autostart { "true" } else { "false" };
 
     let mut out = String::with_capacity(4096);
-    out.push_str("<!doctype html><html lang=\"en\" data-wodget-autostart=\"");
-    out.push_str(autostart_str);
-    out.push_str("\" data-wodget-manifest=\"");
-    out.push_str(&escape_attr(&format!("{asset_base}manifest.json")));
-    out.push_str("\" data-app-base=\"");
-    out.push_str(&escape_attr(app_base));
-    out.push_str("\" data-wodget-asset-base=\"");
-    out.push_str(&escape_attr(asset_base));
-    out.push('"');
+    write!(
+        out,
+        include_str!("shell/document.html"),
+        autostart_str,
+        escape_attr(&format!("{asset_base}manifest.json")),
+        escape_attr(app_base),
+        escape_attr(asset_base)
+    )
+    .unwrap();
     if let Some(host) = req.host.as_ref() {
         for (name, value) in &host.html_data_attrs {
             let lower = name.to_ascii_lowercase();
             if is_valid_html_data_attr_name(&lower) && is_valid_html_data_attr_value(value) {
-                out.push(' ');
-                out.push_str(&lower);
-                out.push_str("=\"");
-                out.push_str(&escape_attr(value));
-                out.push('"');
+                write!(
+                    out,
+                    include_str!("shell/attribute.html"),
+                    lower,
+                    escape_attr(value)
+                )
+                .unwrap();
             }
         }
     }
-    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"");
-    out.push_str(&escape_attr(resolved_csp));
-    out.push_str("\"><title>");
-    out.push_str(&escape_text(&manifest.title));
-    out.push_str("</title>");
+    write!(
+        out,
+        include_str!("shell/head.html"),
+        escape_attr(resolved_csp),
+        escape_text(&manifest.title)
+    )
+    .unwrap();
 
     // Font preloads (deduplicated & sorted matching bundle.rs), rooted at `asset_base`.
     let font_preloads: BTreeSet<(&str, &str)> = manifest
@@ -4291,14 +4379,13 @@ pub(crate) fn format_shell_chunk(
         .map(|a| (a.path.as_str(), a.mime.as_str()))
         .collect();
     for (path, mime) in font_preloads {
-        out.push_str("<link rel=\"preload\" as=\"font\" href=\"");
-        out.push_str(&escape_attr(&format!(
-            "{asset_base}{}",
-            clean_rel_ref(path)
-        )));
-        out.push_str("\" type=\"");
-        out.push_str(&escape_attr(mime));
-        out.push_str("\" crossorigin>");
+        write!(
+            out,
+            include_str!("shell/font.html"),
+            escape_attr(&format!("{asset_base}{}", clean_rel_ref(path))),
+            escape_attr(mime)
+        )
+        .unwrap();
     }
 
     // Stylesheets & modulepreloads rooted at `asset_base`.
@@ -4312,21 +4399,33 @@ pub(crate) fn format_shell_chunk(
     } else {
         manifest.runtime.dom_shell.as_str()
     });
-    out.push_str("<link rel=\"stylesheet\" href=\"");
-    out.push_str(&escape_attr(&format!("{asset_base}{css_rel}")));
-    out.push_str("\">");
+    write!(
+        out,
+        include_str!("shell/stylesheet.html"),
+        escape_attr(&format!("{asset_base}{css_rel}"))
+    )
+    .unwrap();
     for stylesheet in &page.stylesheets {
-        out.push_str("<link rel=\"stylesheet\" href=\"");
-        out.push_str(&escape_attr(stylesheet));
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/stylesheet.html"),
+            escape_attr(stylesheet)
+        )
+        .unwrap();
     }
-    out.push_str("<link rel=\"modulepreload\" href=\"");
-    out.push_str(&escape_attr(&format!("{asset_base}{dom_shell_rel}")));
-    out.push_str("\">");
+    write!(
+        out,
+        include_str!("shell/module_preload.html"),
+        escape_attr(&format!("{asset_base}{dom_shell_rel}"))
+    )
+    .unwrap();
     if let Some(ref bootstrap) = page.bootstrap_module {
-        out.push_str("<link rel=\"modulepreload\" href=\"");
-        out.push_str(&escape_attr(bootstrap));
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/module_preload.html"),
+            escape_attr(bootstrap)
+        )
+        .unwrap();
     }
 
     let stream_swap_rel = manifest
@@ -4337,9 +4436,12 @@ pub(crate) fn format_shell_chunk(
         .filter(|s| !s.is_empty())
         .or_else(|| bundle.stream_swap_mjs.as_ref().map(|_| "stream-swap.mjs"));
     if let Some(swap_rel) = stream_swap_rel {
-        out.push_str("<link rel=\"preload\" as=\"script\" href=\"");
-        out.push_str(&escape_attr(&format!("{asset_base}{swap_rel}")));
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/script_preload.html"),
+            escape_attr(&format!("{asset_base}{swap_rel}"))
+        )
+        .unwrap();
     }
 
     // Fetch preloads for actor_modules (P8) or shared actor_wasm, broker_wasm, and optional wir (Option B P1!), rooted at `asset_base`.
@@ -4353,9 +4455,12 @@ pub(crate) fn format_shell_chunk(
         for m in modules {
             let clean_wasm = clean_rel_ref(&m.wasm);
             if !clean_wasm.is_empty() && preloaded_fetch.insert(clean_wasm) {
-                out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-                out.push_str(&escape_attr(&format!("{asset_base}{clean_wasm}")));
-                out.push_str("\">");
+                write!(
+                    out,
+                    include_str!("shell/fetch.html"),
+                    escape_attr(&format!("{asset_base}{clean_wasm}"))
+                )
+                .unwrap();
             }
             if let Some(wir_rel) = m
                 .wir
@@ -4364,16 +4469,22 @@ pub(crate) fn format_shell_chunk(
                 .filter(|s| !s.is_empty())
                 && preloaded_fetch.insert(wir_rel)
             {
-                out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-                out.push_str(&escape_attr(&format!("{asset_base}{wir_rel}")));
-                out.push_str("\">");
+                write!(
+                    out,
+                    include_str!("shell/fetch.html"),
+                    escape_attr(&format!("{asset_base}{wir_rel}"))
+                )
+                .unwrap();
             }
         }
         let broker_rel = clean_rel_ref(&manifest.runtime.broker_wasm);
         if !broker_rel.is_empty() && preloaded_fetch.insert(broker_rel) {
-            out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-            out.push_str(&escape_attr(&format!("{asset_base}{broker_rel}")));
-            out.push_str("\">");
+            write!(
+                out,
+                include_str!("shell/fetch.html"),
+                escape_attr(&format!("{asset_base}{broker_rel}"))
+            )
+            .unwrap();
         }
         if manifest.actor_isolation != Some(ActorIsolationMode::PerActor)
             && modules.iter().any(|m| m.needs_wir && m.wir.is_none())
@@ -4385,22 +4496,31 @@ pub(crate) fn format_shell_chunk(
                 .filter(|s| !s.is_empty())
             && preloaded_fetch.insert(wir_rel)
         {
-            out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-            out.push_str(&escape_attr(&format!("{asset_base}{wir_rel}")));
-            out.push_str("\">");
+            write!(
+                out,
+                include_str!("shell/fetch.html"),
+                escape_attr(&format!("{asset_base}{wir_rel}"))
+            )
+            .unwrap();
         }
     } else {
         let actor_rel = clean_rel_ref(&manifest.runtime.actor_wasm);
         if !actor_rel.is_empty() {
-            out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-            out.push_str(&escape_attr(&format!("{asset_base}{actor_rel}")));
-            out.push_str("\">");
+            write!(
+                out,
+                include_str!("shell/fetch.html"),
+                escape_attr(&format!("{asset_base}{actor_rel}"))
+            )
+            .unwrap();
         }
         let broker_rel = clean_rel_ref(&manifest.runtime.broker_wasm);
         if !broker_rel.is_empty() {
-            out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-            out.push_str(&escape_attr(&format!("{asset_base}{broker_rel}")));
-            out.push_str("\">");
+            write!(
+                out,
+                include_str!("shell/fetch.html"),
+                escape_attr(&format!("{asset_base}{broker_rel}"))
+            )
+            .unwrap();
         }
         if let Some(wir_rel) = manifest
             .runtime
@@ -4409,33 +4529,49 @@ pub(crate) fn format_shell_chunk(
             .map(clean_rel_ref)
             .filter(|s| !s.is_empty())
         {
-            out.push_str("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"");
-            out.push_str(&escape_attr(&format!("{asset_base}{wir_rel}")));
-            out.push_str("\">");
+            write!(
+                out,
+                include_str!("shell/fetch.html"),
+                escape_attr(&format!("{asset_base}{wir_rel}"))
+            )
+            .unwrap();
         }
     }
 
     // Inline JSON manifest data block (non-executable application/json, scoped to URL, escaped for </script>)
-    out.push_str("<script type=\"application/json\" data-wodget-manifest=\"");
-    out.push_str(&escape_attr(&format!("{asset_base}manifest.json")));
-    out.push_str("\">");
-    out.push_str(&escape_json_for_html_script(&bundle.manifest_json));
-    out.push_str("</script>");
+    write!(
+        out,
+        include_str!("shell/manifest.html"),
+        escape_attr(&format!("{asset_base}manifest.json")),
+        escape_json_for_html_script(&bundle.manifest_json)
+    )
+    .unwrap();
 
     // Load stream-swap.mjs synchronously in <head> (CSP script-src 'self', zero
     // inline scripts) so the pre-hydration edit journal and MutationObserver are
     // guaranteed installed before <body> controls are parsed or interactive.
     if let Some(swap_rel) = stream_swap_rel {
-        out.push_str("<script src=\"");
-        out.push_str(&escape_attr(&format!("{asset_base}{swap_rel}")));
-        out.push_str("\"></script>");
+        write!(
+            out,
+            include_str!("shell/swap_script.html"),
+            escape_attr(&format!("{asset_base}{swap_rel}"))
+        )
+        .unwrap();
     }
 
-    out.push_str("</head><body><main id=\"app\" class=\"");
-    out.push_str(&escape_attr(&manifest.layout));
-    out.push_str("\" data-wodget-ssr=\"true\" data-wodget-dom-prefix=\"");
-    out.push_str(&escape_attr(&req.dom_prefix));
-    out.push_str("\">");
+    let root_tag = if manifest.layout_tree.is_empty() {
+        "main"
+    } else {
+        "div"
+    };
+    write!(
+        out,
+        include_str!("shell/main.html"),
+        escape_attr(&manifest.layout),
+        escape_attr(&req.dom_prefix),
+        root_tag = root_tag
+    )
+    .unwrap();
 
     let slot_compartments = surface_compartment_map(manifest);
     if !manifest.layout_tree.is_empty() {
@@ -4457,60 +4593,25 @@ pub(crate) fn format_shell_chunk(
         let mut emitted_slots: BTreeSet<&str> = BTreeSet::new();
         for surf in &manifest.surfaces {
             emitted_slots.insert(surf.slot_id.as_str());
-            out.push_str("<div data-wodget-slot=\"");
-            out.push_str(&escape_attr(&surf.slot_id));
-            out.push('"');
-            if let Some(&actor_name) = slot_compartments.get(surf.slot_id.as_str()) {
-                out.push_str(" data-compartment=\"");
-                out.push_str(&escape_attr(actor_name));
-                out.push('"');
-            }
-            out.push('>');
-            if let Some(chunk) = chunks_by_slot.get(surf.slot_id.as_str()) {
-                out.push_str(&chunk.html);
-            }
-            out.push_str("</div>");
+            write_slot(&mut out, &surf.slot_id, &slot_compartments, &chunks_by_slot);
         }
         for chunk in chunks {
             if emitted_slots.contains(chunk.slot_id.as_str()) {
                 continue;
             }
-            out.push_str("<div data-actor-root=\"");
-            out.push_str(&escape_attr(&chunk.actor_name));
-            out.push_str("\" data-compartment=\"");
-            out.push_str(&escape_attr(&chunk.actor_name));
-            out.push('"');
-            if manifest.profile == "web-uix-1" {
-                out.push_str(" data-ifc-actor=\"");
-                out.push_str(&escape_attr(&chunk.actor_name));
-                out.push('"');
-            }
-            out.push_str(" data-wodget-slot=\"");
-            out.push_str(&escape_attr(&chunk.slot_id));
-            out.push_str("\">");
-            out.push_str(&chunk.html);
-            out.push_str("</div>");
+            write_actor_root(&mut out, manifest, chunk);
         }
     } else {
         for chunk in chunks {
-            out.push_str("<div data-actor-root=\"");
-            out.push_str(&escape_attr(&chunk.actor_name));
-            out.push_str("\" data-compartment=\"");
-            out.push_str(&escape_attr(&chunk.actor_name));
-            out.push('"');
-            if manifest.profile == "web-uix-1" {
-                out.push_str(" data-ifc-actor=\"");
-                out.push_str(&escape_attr(&chunk.actor_name));
-                out.push('"');
-            }
-            out.push_str(" data-wodget-slot=\"");
-            out.push_str(&escape_attr(&chunk.slot_id));
-            out.push_str("\">");
-            out.push_str(&chunk.html);
-            out.push_str("</div>");
+            write_actor_root(&mut out, manifest, chunk);
         }
     }
-    out.push_str("</main>");
+    write!(
+        out,
+        include_str!("shell/end_main.html"),
+        root_tag = root_tag
+    )
+    .unwrap();
     Ok(out)
 }
 
@@ -4522,12 +4623,12 @@ pub(crate) fn serialized_option_a_replay_script_bytes(
     if replay_entries.is_empty() {
         return Ok(0);
     }
-    const SCRIPT_STATIC: usize = "<script type=\"application/json\" data-wodget-replay=\"".len()
-        + "\">".len()
-        + "</script>".len();
+    // Measure the same template as the writer with empty dynamic fields.
+    let framing_bytes = format!(include_str!("shell/replay.html"), "").len()
+        + include_str!("shell/end_script.html").len();
     let prefix_len = escape_attr(dom_prefix).len();
     let json_bytes = counted_escaped_json_bytes(&replay_entries)?;
-    SCRIPT_STATIC
+    framing_bytes
         .checked_add(prefix_len)
         .and_then(|v| v.checked_add(json_bytes))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "replay script byte overflow"))
@@ -4545,24 +4646,17 @@ pub(crate) fn format_update_chunk_string(
     let mut out = String::with_capacity(512);
     for chunk in chunks {
         let escaped_slot = escape_attr(&chunk.slot_id);
-        out.push_str("<template data-wodget-swap=\"");
-        out.push_str(&escaped_slot);
-        out.push_str("\" data-wodget-prefix=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
-        out.push_str(&chunk.html);
-        out.push_str("</template><meta data-wodget-swap-end=\"");
-        out.push_str(&escaped_slot);
-        out.push_str("\" data-wodget-prefix=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/swap.html"),
+            escaped_slot, escaped_prefix, chunk.html
+        )
+        .unwrap();
     }
     let mut replay_bytes = 0usize;
     if !replay_entries.is_empty() {
         let before = out.len();
-        out.push_str("<script type=\"application/json\" data-wodget-replay=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
+        write!(out, include_str!("shell/replay.html"), escaped_prefix).unwrap();
         let json_start = out.len();
         {
             let mut jw = HtmlScriptJsonStringWriter::new(&mut out);
@@ -4572,7 +4666,7 @@ pub(crate) fn format_update_chunk_string(
         }
         let json_end = out.len();
         observe(&out[json_start..json_end])?;
-        out.push_str("</script>");
+        out.push_str(include_str!("shell/end_script.html"));
         replay_bytes = out.len() - before;
     }
     Ok((out, replay_bytes))
@@ -4608,17 +4702,23 @@ pub(crate) fn format_final_chunk(bundle: &SsrBundle, page: &ResolvedPageOptions)
     } else {
         bundle.manifest.runtime.dom_shell.as_str()
     });
-    let mut out = String::from("<meta name=\"wodget-stream-complete\" content=\"true\">");
+    let mut out = String::from(include_str!("shell/complete.html"));
     if let Some(ref bootstrap) = page.bootstrap_module {
-        out.push_str("<script type=\"module\" src=\"");
-        out.push_str(&escape_attr(bootstrap));
-        out.push_str("\"></script>");
+        write!(
+            out,
+            include_str!("shell/module.html"),
+            escape_attr(bootstrap)
+        )
+        .unwrap();
     } else if page.autostart {
-        out.push_str("<script type=\"module\" src=\"");
-        out.push_str(&escape_attr(&format!("{asset_base}{dom_shell_rel}")));
-        out.push_str("\"></script>");
+        write!(
+            out,
+            include_str!("shell/module.html"),
+            escape_attr(&format!("{asset_base}{dom_shell_rel}"))
+        )
+        .unwrap();
     }
-    out.push_str("</body></html>");
+    out.push_str(include_str!("shell/end_document.html"));
     out
 }
 
@@ -8386,17 +8486,12 @@ pub(crate) fn format_swap_only_chunk_string(
     let mut out = String::with_capacity(512);
     for chunk in chunks {
         let escaped_slot = escape_attr(&chunk.slot_id);
-        out.push_str("<template data-wodget-swap=\"");
-        out.push_str(&escaped_slot);
-        out.push_str("\" data-wodget-prefix=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
-        out.push_str(&chunk.html);
-        out.push_str("</template><meta data-wodget-swap-end=\"");
-        out.push_str(&escaped_slot);
-        out.push_str("\" data-wodget-prefix=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/swap.html"),
+            escaped_slot, escaped_prefix, chunk.html
+        )
+        .unwrap();
     }
     Ok(out)
 }
@@ -8443,11 +8538,12 @@ pub(crate) fn format_per_actor_replay_scripts_with_observer(
             store_updates: &st.store_updates,
             store_revisions: &st.store_revisions,
         };
-        out.push_str("<script type=\"application/json\" data-wodget-replay=\"a");
-        out.push_str(&actor_idx.to_string());
-        out.push_str("\" data-wodget-prefix=\"");
-        out.push_str(&escaped_prefix);
-        out.push_str("\">");
+        write!(
+            out,
+            include_str!("shell/actor_replay.html"),
+            actor_idx, escaped_prefix
+        )
+        .unwrap();
         let json_start = out.len();
         {
             let mut jw = HtmlScriptJsonStringWriter::new(&mut out);
@@ -8458,7 +8554,7 @@ pub(crate) fn format_per_actor_replay_scripts_with_observer(
         }
         let json_end = out.len();
         observe(&out[json_start..json_end])?;
-        out.push_str("</script>");
+        out.push_str(include_str!("shell/end_script.html"));
     }
     Ok(out)
 }
@@ -13317,15 +13413,18 @@ app "SsrConcTwo" {
         let _ = fs::remove_dir_all(&dir);
         iso2.write_to(&dir).unwrap();
 
-        let done = Arc::new(AtomicBool::new(false));
-        let reads = Arc::new(AtomicUsize::new(0));
+        // Start a fresh load on each reader per publication, without letting
+        // a tight loop of shared locks starve the publisher.
+        const PUBLICATIONS: usize = 18;
+        let mut start_reads = Vec::new();
         let mut readers = Vec::new();
         for idx in 0..4 {
             let dir = dir.clone();
-            let done = Arc::clone(&done);
-            let reads = Arc::clone(&reads);
+            let (start, requests) = std::sync::mpsc::sync_channel(0);
+            start_reads.push(start);
             readers.push(thread::spawn(move || {
-                while !done.load(Ordering::Relaxed) || reads.load(Ordering::Relaxed) < 12 {
+                let mut reads = 0;
+                for () in requests {
                     let loaded = if idx % 2 == 0 {
                         SsrBundle::load_from_dir(&dir)
                             .expect("SsrBundle::load_from_dir must never observe mixed generation")
@@ -13362,12 +13461,16 @@ app "SsrConcTwo" {
                         }
                         other => panic!("unexpected actor_isolation: {other:?}"),
                     }
-                    reads.fetch_add(1, Ordering::Relaxed);
+                    reads += 1;
                 }
+                reads
             }));
         }
 
-        for i in 0..18 {
+        for i in 0..PUBLICATIONS {
+            for start in &start_reads {
+                start.send(()).expect("SSR reader must still be active");
+            }
             let b = match i % 3 {
                 0 => &shared2,
                 1 => &iso1,
@@ -13376,11 +13479,10 @@ app "SsrConcTwo" {
             let out = b.write_to_with_outcome(&dir).unwrap();
             assert!(out.cleanup_warnings.is_empty());
         }
-        done.store(true, Ordering::Relaxed);
+        drop(start_reads);
         for h in readers {
-            h.join().expect("SSR reader panicked");
+            assert_eq!(h.join().expect("SSR reader panicked"), PUBLICATIONS);
         }
-        assert!(reads.load(Ordering::Relaxed) >= 12);
         let _ = fs::remove_dir_all(&dir);
     }
 }

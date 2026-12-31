@@ -551,6 +551,33 @@ impl Parser {
         }
         result
     }
+    // Only commit to callback syntax after seeing the arrow. In particular,
+    // map_indexed(a, (b)) can be an ordinary user function call.
+    fn callback_head(&self) -> Option<(usize, bool)> {
+        let kind = |i: usize| self.tokens.get(i).map(|token| &token.kind);
+        let mut i = self.at;
+        let parens = matches!(kind(i), Some(Kind::Symbol('(')));
+        i += usize::from(parens);
+        let mut bindings = 0;
+        while matches!(kind(i), Some(Kind::Ident(_))) {
+            bindings += 1;
+            i += 1;
+            if !parens || !matches!(kind(i), Some(Kind::Symbol(','))) {
+                break;
+            }
+            i += 1;
+        }
+        if parens {
+            if !matches!(kind(i), Some(Kind::Symbol(')'))) {
+                return None;
+            }
+            i += 1;
+        }
+        (matches!(kind(i), Some(Kind::Symbol('=')))
+            && matches!(kind(i + 1), Some(Kind::Symbol('>'))))
+        .then_some((bindings, parens))
+    }
+
     fn symbol(&mut self, c: char) -> Result<(), Diagnostic> {
         if c == '>' && self.peek() == &Kind::Operator(">=".into()) {
             self.angle_splits
@@ -831,6 +858,7 @@ impl Parser {
             title,
             layout: String::new(),
             layout_nodes: vec![],
+            tokens: vec![],
             queries: vec![],
             styles: vec![],
             data: vec![],
@@ -953,6 +981,7 @@ impl Parser {
             layout: String::new(),
             layout_nodes: vec![],
             queries: vec![],
+            tokens: vec![],
             styles: vec![],
             data: vec![],
             capabilities: vec![],
@@ -1143,6 +1172,7 @@ impl Parser {
                 "record",
                 "union",
                 "type",
+                "tokens",
                 "style",
                 "querydef",
                 "behavior",
@@ -1151,7 +1181,7 @@ impl Parser {
             ]
             .contains(&declaration.as_str())
         {
-            return Err(self.error("libraries may declare components, pure functions, types, queries, behaviors, assets, fonts, styles and imports/exports"));
+            return Err(self.error("libraries may declare components, pure functions, types, queries, behaviors, assets, fonts, styles, tokens and imports/exports"));
         }
         match declaration.as_str() {
             "asset" => {
@@ -1466,6 +1496,16 @@ impl Parser {
                     self.symbol(';')?;
                 }
             }
+            "tokens" => {
+                let (source, line, column, offset) = self.block()?;
+                p.tokens.push(crate::css::tokens::parse_at(
+                    &source,
+                    line,
+                    column,
+                    offset,
+                    declaration_span.through(self.end()),
+                )?);
+            }
             "style" => {
                 let (source, line, column, offset) = self.block()?;
                 match crate::css::parse_at(&source, line, column, offset) {
@@ -1776,6 +1816,7 @@ impl Parser {
             props: vec![],
             events: vec![],
             slots: vec![],
+            styles: vec![],
             view: vec![],
         };
         let mut seen = false;
@@ -1925,6 +1966,15 @@ impl Parser {
                     required,
                 });
             }
+            "scoped" => {
+                self.keyword("style")?;
+                let (source, line, column, offset) = self.block()?;
+                let mut parsed = crate::css::parse_at(&source, line, column, offset)?;
+                for style in &mut parsed {
+                    style.scope_token_requested = true;
+                }
+                c.styles.extend(parsed);
+            }
             "view" => {
                 if *seen {
                     return Err(self.error("duplicate component view"));
@@ -1994,7 +2044,15 @@ impl Parser {
     fn actor(&mut self) -> Result<Actor, Diagnostic> {
         let span = self.previous_span();
         let name = self.ident()?;
-        self.actor_body(name, None, span, false)
+        let isolated_style = if self.peek() == &Kind::Ident("isolated_style".into()) {
+            self.take();
+            true
+        } else {
+            false
+        };
+        let mut actor = self.actor_body(name, None, span, false)?;
+        actor.isolated_style |= isolated_style;
+        Ok(actor)
     }
     fn behavior(&mut self) -> Result<Behavior, Diagnostic> {
         let t = &self.tokens[self.at];
@@ -2102,6 +2160,8 @@ impl Parser {
             derived: vec![],
             actions: vec![],
             resources: vec![],
+            styles: vec![],
+            isolated_style: false,
             view: vec![],
             headless,
             surfaces: vec![],
@@ -2109,7 +2169,9 @@ impl Parser {
         let mut seen_view = false;
         while !self.eat('}') {
             if self.recover {
-                if self.peek() == &Kind::End || is_top_level_starter(self.peek()) {
+                if self.peek() == &Kind::End
+                    || (is_top_level_starter(self.peek()) && !is_actor_member_starter(self.peek()))
+                {
                     self.push_diagnostic(self.error("expected '}'"));
                     break;
                 }
@@ -2402,6 +2464,33 @@ impl Parser {
                     return Err(self.error("headless actor cannot declare interactions"));
                 }
                 a.interactions.push(self.interaction()?);
+            }
+            "isolated_style" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare isolated_style"));
+                }
+                self.symbol(';')?;
+                a.isolated_style = true;
+            }
+            "scoped" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare scoped style"));
+                }
+                self.keyword("style")?;
+                let (source, line, column, offset) = self.block()?;
+                let mut parsed = crate::css::parse_at(&source, line, column, offset)?;
+                for style in &mut parsed {
+                    style.scope_token_requested = true;
+                }
+                a.styles.extend(parsed);
+            }
+            "style" if behavior.is_none() => {
+                if headless {
+                    return Err(self.error("headless actor cannot declare style"));
+                }
+                let (source, line, column, offset) = self.block()?;
+                let parsed = crate::css::parse_at(&source, line, column, offset)?;
+                a.styles.extend(parsed);
             }
             "view" => {
                 if headless {
@@ -3077,21 +3166,34 @@ impl Parser {
                         },
                     }
                 } else if self.eat('(') {
+                    use super::calls::Callback;
+                    let call = super::calls::lookup(&name);
                     let mut args = vec![];
                     if !self.eat(')') {
                         loop {
-                            if ((name == "map_indexed" && args.len() == 1)
-                                || (name == "zip_with" && args.len() == 2))
-                                && self.tokens.get(self.at..self.at + 7).is_some_and(|tokens| {
-                                    matches!(tokens[0].kind, Kind::Symbol('('))
-                                        && matches!(tokens[1].kind, Kind::Ident(_))
-                                        && matches!(tokens[2].kind, Kind::Symbol(','))
-                                        && matches!(tokens[3].kind, Kind::Ident(_))
-                                        && matches!(tokens[4].kind, Kind::Symbol(')'))
-                                        && matches!(tokens[5].kind, Kind::Symbol('='))
-                                        && matches!(tokens[6].kind, Kind::Symbol('>'))
-                                })
+                            let callback = if let Some((bindings, parenthesized)) =
+                                self.callback_head()
                             {
+                                let Some(spec) =
+                                    call.filter(|spec| spec.callback != Callback::Ordinary)
+                                else {
+                                    return Err(self.error(&format!("{name} does not support inline callbacks. Use a collection operation such as map(items, item => value)")));
+                                };
+                                let valid_shape = match spec.callback {
+                                    Callback::Single => bindings == 1 && !parenthesized,
+                                    Callback::Pair | Callback::Fold => {
+                                        bindings == 2 && parenthesized
+                                    }
+                                    Callback::Ordinary => false,
+                                };
+                                if !valid_shape || args.len() + 1 != spec.arity {
+                                    return Err(self.error(&format!("expected {}", spec.signature)));
+                                }
+                                Some(spec.callback)
+                            } else {
+                                None
+                            };
+                            if callback == Some(Callback::Pair) {
                                 self.symbol('(')?;
                                 let first = self.ident()?;
                                 self.symbol(',')?;
@@ -3121,7 +3223,8 @@ impl Parser {
                                     span: span.through(self.end()),
                                 });
                             }
-                            if name == "fold" && args.len() == 2 && self.eat('(') {
+                            if callback == Some(Callback::Fold) {
+                                self.symbol('(')?;
                                 let accumulator = self.ident()?;
                                 self.symbol(',')?;
                                 let binding = self.ident()?;
@@ -3143,30 +3246,7 @@ impl Parser {
                                     span: span.through(self.end()),
                                 });
                             }
-                            if args.len() == 1
-                                && [
-                                    "map",
-                                    "filter",
-                                    "take_while",
-                                    "drop_while",
-                                    "any",
-                                    "all",
-                                    "find",
-                                    "sort_by",
-                                    "sort_desc_by",
-                                    "distinct_by",
-                                ]
-                                .contains(&name.as_str())
-                                && matches!(self.peek(), Kind::Ident(_))
-                                && self
-                                    .tokens
-                                    .get(self.at + 1)
-                                    .is_some_and(|t| t.kind == Kind::Symbol('='))
-                                && self
-                                    .tokens
-                                    .get(self.at + 2)
-                                    .is_some_and(|t| t.kind == Kind::Symbol('>'))
-                            {
+                            if callback == Some(Callback::Single) {
                                 let binding = self.ident()?;
                                 self.symbol('=')?;
                                 self.symbol('>')?;
@@ -3705,10 +3785,15 @@ fn parse_layout_nodes(
                             )));
                         }
                         if tag == "actor-slot" {
-                            if attr_name != "name" {
-                                return Err(
-                                    self.error("actor-slot only permits the `name` attribute")
-                                );
+                            if attr_name != "name" && attr_name != "overlay" {
+                                return Err(self.error(
+                                    "actor-slot only permits the `name` and `overlay` attributes",
+                                ));
+                            }
+                            if attr_name == "overlay" && value != "true" && value != "false" {
+                                return Err(self.error(
+                                    "actor-slot `overlay` attribute must be \"true\" or \"false\"",
+                                ));
                             }
                         } else if !is_allowed_layout_attr(&attr_name) {
                             return Err(self.error(&format!(
@@ -3719,10 +3804,16 @@ fn parse_layout_nodes(
                     }
                     self.charge_node()?;
                     if tag == "actor-slot" {
-                        let name = attrs
-                            .into_iter()
-                            .find(|(k, _)| k == "name")
-                            .map(|(_, v)| v)
+                        let mut name: Option<String> = None;
+                        let mut overlay = false;
+                        for (k, v) in attrs {
+                            if k == "name" {
+                                name = Some(v);
+                            } else if k == "overlay" {
+                                overlay = v == "true";
+                            }
+                        }
+                        let name = name
                             .ok_or_else(|| self.error("actor-slot requires a `name` attribute"))?;
                         if !is_valid_slot_name(&name) {
                             return Err(self.error(
@@ -3745,6 +3836,7 @@ fn parse_layout_nodes(
                         }
                         out.push(LayoutNode::ActorSlot {
                             name,
+                            overlay,
                             span: start_span.through(self.offset + self.at),
                         });
                     } else {
@@ -3834,6 +3926,7 @@ fn is_top_level_starter(kind: &Kind) -> bool {
                     | "query"
                     | "type"
                     | "layout"
+                    | "tokens"
                     | "style"
                     | "asset"
                     | "font"
@@ -3862,6 +3955,9 @@ fn is_actor_member_starter(kind: &Kind) -> bool {
                     | "resource"
                     | "action"
                     | "interaction"
+                    | "style"
+                    | "isolated_style"
+                    | "scoped"
                     | "view"
             )
     )
@@ -3886,6 +3982,7 @@ fn is_component_member_starter(kind: &Kind) -> bool {
                     | "prop"
                     | "event"
                     | "slot"
+                    | "scoped"
                     | "view"
             )
     )
@@ -3958,7 +4055,11 @@ fn lex_recovering(input: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Token> 
         };
         let raw_view_or_style = out.len() >= 2
             && is_boundary(out.len() - 2)
-            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "view" || s == "style");
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "view" || s == "style" || s == "tokens");
+        let raw_scoped_style = out.len() >= 3
+            && is_boundary(out.len() - 3)
+            && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "scoped")
+            && matches!(&out[out.len() - 1].kind, Kind::Ident(s) if s == "style");
         let raw_layout = out.len() >= 3
             && is_boundary(out.len() - 3)
             && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "layout")
@@ -3968,10 +4069,11 @@ fn lex_recovering(input: &str, diagnostics: &mut Vec<Diagnostic>) -> Vec<Token> 
             && matches!(&out[out.len() - 3].kind, Kind::Ident(s) if s == "view")
             && matches!(&out[out.len() - 2].kind, Kind::Ident(s) if s == "in")
             && matches!(&out[out.len() - 1].kind, Kind::Ident(_));
-        let raw = raw_view_or_style || raw_layout || raw_surface_view;
+        let raw = raw_view_or_style || raw_scoped_style || raw_layout || raw_surface_view;
         let kind = if c == '{' && raw {
-            let css = raw_view_or_style
-                && matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style");
+            let css = raw_scoped_style
+                || (raw_view_or_style
+                    && matches!(&out.last().unwrap().kind, Kind::Ident(s) if s == "style" || s == "tokens"));
             let mut depth = 1usize;
             let mut quoted = false;
             let mut quote_char = '"';

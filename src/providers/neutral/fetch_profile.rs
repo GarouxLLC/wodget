@@ -718,7 +718,10 @@ mod tests {
                     .replace('\\', "/");
                 if path.is_dir() {
                     walk(root, &relative, paths);
-                } else if path.extension().is_some_and(|v| v == "rs") {
+                } else if path.extension().is_some_and(|v| v == "rs")
+                    || relative.starts_with("src/backends/wasm/dom_shell/assets/")
+                    || relative.starts_with("crates/wodget-ssr/src/shell/")
+                {
                     paths.insert(relative);
                 }
             }

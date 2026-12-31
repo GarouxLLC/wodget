@@ -45,6 +45,13 @@ pub const DOM_VOCAB_ABI_VERSION: u32 = wodget_dom_vocab::DOM_VOCAB_ABI_VERSION;
 /// `fetch-broker-wasm`, and `dom-shell.mjs`.
 pub const WFRM_ABI_VERSION: u32 = 1;
 
+/// Versioned broker transport ABI shared between `fetch-broker-wasm`
+/// (`broker_transport_abi_version`, `broker_transport_input_ptr`,
+/// `broker_lower_transport_request`, `broker_check_request_budget`,
+/// `broker_measure_response_headers`, `broker_match_stream_start`),
+/// `RuntimeCatalog`, `manifest.json`, and `dom-shell.mjs`.
+pub const TRANSPORT_ABI_VERSION: u32 = 1;
+
 /// Actor capability bitflags matching `actor-wasm-runtime/src/ir_bin.rs` and
 /// `dom_shell/core.rs`.
 pub const ACTOR_CAP_NEEDS_WIR: u32 = 1 << 0;
@@ -232,6 +239,16 @@ pub enum LayoutManifestNode {
     },
 }
 
+/// Content-pinned lazy-loaded ES module adapter reference (`OP_SYNC_HOST`
+/// rich host views and drag interaction adapter).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterModuleRef {
+    pub module: String,
+    pub feature: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
 /// Relative URLs/paths to the WASM runtime modules and app artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeRefs {
@@ -245,6 +262,8 @@ pub struct RuntimeRefs {
     pub stream_swap: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_modules: Option<Vec<ActorModuleRef>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapters: BTreeMap<String, AdapterModuleRef>,
 }
 
 /// Flow-contract check status and canonical identity recorded in `manifest.json`.
@@ -517,6 +536,11 @@ pub struct RuntimeCatalogEntry {
     pub bytes: usize,
     pub sha256: String,
     pub abi_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_abi_version: Option<u32>,
+    /// Development-only protocol selection. Legal only on a broker entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi_version: Option<u32>,
 }
 
 /// Versioned runtime identity catalog used to resolve and pin externally hosted
@@ -533,6 +557,16 @@ pub struct RuntimeCatalog {
 }
 
 impl RuntimeCatalog {
+    /// Isolated WHST release pair. The shared VM needs the immediate broker.
+    pub fn staged() -> Self {
+        let mut catalog = Self::builtin();
+        let broker = catalog.broker.as_mut().expect("built-in broker");
+        broker.bytes = 623_844;
+        broker.sha256 = "e8de778abb185535679587506f28e6f19011cc699d381c44023c30eac4d436dc".into();
+        broker.host_abi_version = Some(u32::from(wodget_dom_vocab::host::VERSION));
+        catalog
+    }
+
     /// Built-in release WASM runtime identities matching the unified
     /// `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm` binaries.
     pub fn builtin() -> Self {
@@ -540,17 +574,21 @@ impl RuntimeCatalog {
             schema_version: RUNTIME_CATALOG_SCHEMA_VERSION,
             actor: Some(RuntimeCatalogEntry {
                 filename: "actor_wasm_runtime.wasm".to_owned(),
-                bytes: 678_939,
-                sha256: "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
+                bytes: 686_651,
+                sha256: "6debe8689bd78c818c29b2f6cfbe2763255a5909eff049a348d2f4b97d68b7ca"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: None,
+                host_abi_version: None,
             }),
             broker: Some(RuntimeCatalogEntry {
                 filename: "fetch_broker_wasm.wasm".to_owned(),
-                bytes: 201_211,
-                sha256: "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
+                bytes: 307_775,
+                sha256: "f443c64ec14334ada3c25a3f7abd640431a51e123f84b81335cf57ef9bddd7d0"
                     .to_owned(),
                 abi_version: RUNTIME_ABI_VERSION,
+                transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+                host_abi_version: None,
             }),
         }
     }
@@ -579,6 +617,10 @@ pub struct WasmManifest {
     pub dom_vocab_abi_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wfrm_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_abi_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_abi_version: Option<u32>,
     pub runtime_profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_capabilities: Option<u32>,
@@ -3909,77 +3951,7 @@ fn lower_layout_nodes(nodes: &[crate::ast::LayoutNode]) -> Vec<LayoutManifestNod
         .collect()
 }
 
-const MAX_LAYOUT_DEPTH: usize = 32;
-const MAX_LAYOUT_NODES: usize = 512;
-const MAX_LAYOUT_SLOTS: usize = 64;
-
-fn is_valid_layout_slot_id(slot_id: &str) -> bool {
-    let bytes = slot_id.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-}
-
-fn is_allowed_layout_tag(tag: &str) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "div"
-            | "section"
-            | "main"
-            | "header"
-            | "footer"
-            | "nav"
-            | "aside"
-            | "article"
-            | "span"
-            | "p"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "ul"
-            | "ol"
-            | "li"
-            | "figure"
-            | "figcaption"
-    )
-}
-
-fn is_allowed_layout_attr(name: &str) -> bool {
-    if name.is_empty() || name.len() > 64 {
-        return false;
-    }
-    if matches!(name, "class" | "id" | "role") {
-        return true;
-    }
-    if let Some(suffix) = name.strip_prefix("aria-") {
-        return !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    }
-    if let Some(suffix) = name.strip_prefix("data-") {
-        if name == "data-wodget"
-            || name.starts_with("data-wodget-")
-            || matches!(
-                name,
-                "data-actor-root" | "data-compartment" | "data-ifc-actor"
-            )
-        {
-            return false;
-        }
-        return !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
-    }
-    false
-}
+use wodget_dom_vocab::layout::*;
 
 fn write_layout_html_nodes<'a>(
     nodes: &'a [LayoutManifestNode],
@@ -4170,6 +4142,8 @@ pub(crate) fn build_manifest_checked(
         }),
         dom_vocab_abi_version: Some(DOM_VOCAB_ABI_VERSION),
         wfrm_abi_version: Some(WFRM_ABI_VERSION),
+        transport_abi_version: Some(TRANSPORT_ABI_VERSION),
+        host_abi_version: None,
         runtime_profile,
         required_capabilities,
         dom_shell_features,
@@ -4875,20 +4849,21 @@ app "UnusedOpAI06" {
         let builtin = RuntimeCatalog::builtin();
         let actor = builtin.actor.as_ref().expect("builtin actor");
         assert_eq!(actor.filename, "actor_wasm_runtime.wasm");
-        assert_eq!(actor.bytes, 678_939);
+        assert_eq!(actor.bytes, 686_651);
         assert_eq!(
             actor.sha256,
-            "f73125ff66f631bc5f19abed9e55889f0e5d034d0c1287acfd66558a81f5dc0c"
+            "6debe8689bd78c818c29b2f6cfbe2763255a5909eff049a348d2f4b97d68b7ca"
         );
         assert_eq!(actor.abi_version, RUNTIME_ABI_VERSION);
 
         let broker = builtin.broker.as_ref().expect("builtin broker");
         assert_eq!(broker.filename, "fetch_broker_wasm.wasm");
-        assert_eq!(broker.bytes, 201_211);
+        assert_eq!(broker.bytes, 307_775);
         assert_eq!(
             broker.sha256,
-            "0fb76e9d920d4b155bdee15ec4eb40a6eaa5d23f34de5e4456839f55e54c0f49"
+            "f443c64ec14334ada3c25a3f7abd640431a51e123f84b81335cf57ef9bddd7d0"
         );
         assert_eq!(broker.abi_version, RUNTIME_ABI_VERSION);
+        assert_eq!(broker.transport_abi_version, Some(TRANSPORT_ABI_VERSION));
     }
 }

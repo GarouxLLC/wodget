@@ -100,7 +100,7 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
     // Startup ABI version checks fail closed on mismatch.
     let validate_broker = slice_between(
         &shell,
-        "function validateBrokerInstanceExports(ex, requirePhase45Surface, cfg = null)",
+        "function validateBrokerInstanceExports(ex, cfg = null)",
         "function parseRequiredCapabilities(",
     );
     for required_export in [
@@ -167,11 +167,23 @@ fn dom_shell_wires_stateful_wfrm_broker_and_abi_version_checks() {
     // Declared slot initialization validates via both broker_validate_slot_table (AI-03) and broker_init_dom_slots.
     let init_surfaces = slice_between(
         &shell,
-        "function initDeclaredSurfaces()",
+        "function registerBrokerDomSlots(",
         "domSlotsInitialized = true;",
     );
     assert!(init_surfaces.contains("broker_validate_slot_table"));
-    assert!(init_surfaces.contains("broker_init_dom_slots"));
+    assert!(init_surfaces.contains("registerFrameSlots("));
+    assert!(shell.contains("return callWasm(brokerEx, 'broker', 'broker_init_dom_slots', bytes)"));
+    let declaration = slice_between(
+        &shell,
+        "function initDeclaredSurfaces()",
+        "function clearPureAncestors(",
+    );
+    assert_eq!(
+        declaration
+            .matches("registerBrokerDomSlots(declaredSurfaces, declaredActorCount)")
+            .count(),
+        2
+    );
 }
 
 #[test]

@@ -302,7 +302,7 @@ into three distinct planes with **0 B `app.js`** and **0 B `ses.js`**:
    dedicated WASM linear memory per actor** loaded only with its own WIR slice
    (no aggregate `app.wir`), with cross-actor shared-store writes and
    invalidations routed atomically through the broker (`AI-05` / `AI-06`).
-   Passing `--shared-actor-runtime` explicitly opts out to the legacy single-VM
+   Passing `--no-per-actor-isolation` explicitly opts out to the legacy single-VM
    `app.wir` mode. Separate WebAssembly linear memories also isolate the
    **Unified Broker WASM** and each **Confined Capability WASM** invocation.
 2. **Verus-Verified Unified WASM Broker (`fetch_broker_wasm.wasm`)**:

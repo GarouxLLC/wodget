@@ -147,6 +147,91 @@ fn eval_call(vm: &mut Vm, name: &str, args: Vec<Value>) -> Result<Value, String>
 }
 
 #[test]
+fn result_budgets_count_options_record_values_and_utf8_bytes() {
+    let types = vec![
+        TypeSpec::Option(Box::new(TypeSpec::Record(vec![(
+            "name".into(),
+            TypeSpec::Text,
+        )]))),
+        TypeSpec::List(Box::new(TypeSpec::Text)),
+    ];
+    let rows = Value::list(vec![Value::record(vec![(
+        "name".into(),
+        Value::Text("é".into()),
+    )])]);
+    let mut vm = make_vm(ValueProfile::Bounded, types.clone(), vec![]);
+    let args = vec![rows.clone(), Value::Num(0.0)];
+    assert!(eval_call(&mut vm, "$result:3:2:2:2:0:item_at", args.clone()).is_ok());
+    for name in [
+        "$result:2:2:2:2:0:item_at",
+        "$result:3:1:2:2:0:item_at",
+        "$result:3:2:1:2:0:item_at",
+        "$result:3:2:2:2:9:item_at",
+        "$result:3:2:2",
+    ] {
+        assert_eq!(
+            eval_call(&mut vm, name, args.clone()).unwrap_err(),
+            "VALUE_REJECTED",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$result:1:1:1:1:0:item_at",
+            vec![rows, Value::Num(1.0)]
+        )
+        .unwrap(),
+        Value::Null
+    );
+    let text = vec![Value::Text("éé".into()), Value::Text(String::new())];
+    assert_eq!(
+        eval_call(&mut vm, "$result:3:3:1:1:1:split", text).unwrap_err(),
+        "VALUE_REJECTED"
+    );
+    let mut complete = make_vm(ValueProfile::Complete, types, vec![]);
+    assert!(eval_call(&mut complete, "$result:1:1:1:2:0:item_at", args.clone()).is_ok());
+    assert_eq!(
+        eval_call(&mut complete, "$result:1:1:1:1:0:item_at", args).unwrap_err(),
+        "VALUE_REJECTED"
+    );
+}
+
+#[test]
+fn collection_overrides_reject_malformed_bounds_and_arguments() {
+    let mut vm = make_vm(ValueProfile::Complete, vec![], vec![]);
+    let xs = Value::list(vec![Value::Num(1.0)]);
+    for name in [
+        "$bounds:take",
+        "$bounds:take:0",
+        "$bounds:take:1:2",
+        "$bounds:take:4294967296",
+        "$bounds:item_at:2000",
+    ] {
+        assert_eq!(
+            eval_call(&mut vm, name, vec![xs.clone(), Value::Num(1.0)]).unwrap_err(),
+            "VALUE_REJECTED",
+            "{name}"
+        );
+    }
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.5, 3.0] {
+        assert_eq!(
+            eval_call(&mut vm, "$bounds:drop:2", vec![xs.clone(), Value::Num(n)]).unwrap_err(),
+            "VALUE_REJECTED"
+        );
+    }
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$bounds:substring:10",
+            vec![Value::Text("abc".into()), Value::Num(1.0), Value::Num(1.0)]
+        )
+        .unwrap_err(),
+        "VALUE_REJECTED"
+    );
+}
+
+#[test]
 fn wir_backwards_compatibility_and_v9_roundtrip() {
     // 1. Bounded program without type_table/zone_tables emits exact WIR v7.
     let prog_v7 = Program {

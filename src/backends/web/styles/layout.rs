@@ -56,7 +56,42 @@ pub(super) fn property(key: &str, value: &str) -> Option<bool> {
         | "inset-inline-end"
         | "inset-block-start"
         | "inset-block-end" => signed_spacing(value, 1),
-        "border-block" | "border-inline" => super::property("border", value).is_ok(),
+        "border-block"
+        | "border-inline"
+        | "border-inline-start"
+        | "border-inline-end"
+        | "border-block-start"
+        | "border-block-end" => super::property("border", value).is_ok(),
+        "inline-size" | "block-size" | "min-inline-size" | "min-block-size" => {
+            value == "auto" || super::dimension(value)
+        }
+        "max-inline-size" | "max-block-size" => value == "none" || super::dimension(value),
+        "contain" => {
+            ["none", "strict", "content"].contains(&value) || {
+                let parts: Vec<_> = value.split_whitespace().collect();
+                !parts.is_empty()
+                    && parts.len() <= 4
+                    && parts
+                        .iter()
+                        .all(|p| ["size", "inline-size", "layout", "style", "paint"].contains(p))
+            }
+        }
+        "container-type" => ["normal", "size", "inline-size"].contains(&value),
+        "container-name" => {
+            value == "none"
+                || (!value.is_empty() && value.split_whitespace().all(super::identifier))
+        }
+        "container" => {
+            let parts: Vec<_> = value.split('/').map(str::trim).collect();
+            match parts.as_slice() {
+                [name] => *name == "none" || super::identifier(name),
+                [name, ty] => {
+                    (*name == "none" || super::identifier(name))
+                        && ["normal", "size", "inline-size"].contains(ty)
+                }
+                _ => false,
+            }
+        }
         "border-left-color" | "border-right-color" | "border-top-color" | "caret-color" => {
             value == "auto" && key == "caret-color" || color(value)
         }

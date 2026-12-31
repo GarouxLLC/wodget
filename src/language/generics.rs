@@ -183,7 +183,7 @@ impl<'a> Engine<'a> {
         {
             let key = (d.kind(), d.name().to_owned());
             if !d.parameters().is_empty()
-                && (super::modules::BUILTINS.contains(&d.name())
+                && (super::modules::reserved_name(d.name())
                     || super::builtins::reserved(d.name())
                     || d.kind() == Kind::Component
                         && !d.name().starts_with(|c: char| c.is_ascii_uppercase()))
@@ -197,7 +197,7 @@ impl<'a> Engine<'a> {
                     || source.scalars.contains_key(&parameter.name)
                     || source.records.iter().any(|r| r.name == parameter.name)
                     || source.unions.iter().any(|r| r.name == parameter.name)
-                    || super::modules::BUILTINS.contains(&parameter.name.as_str())
+                    || super::modules::reserved_name(&parameter.name)
                 {
                     return Err(
                         error("type parameters must be distinct and cannot shadow types")
@@ -615,7 +615,7 @@ impl Mapper<'_, '_> {
         }
         // Typed builtins retain their explicit result type for ordinary resolution.
         if kind == Kind::Function
-            && matches!(name.as_str(), "join" | "document_outline" | "decode_json")
+            && matches!(name.as_str(), "join" | "decode_json")
             && !self.engine.definitions.contains_key(&(kind, name.clone()))
         {
             return Ok(());

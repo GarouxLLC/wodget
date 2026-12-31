@@ -1,0 +1,1 @@
+const preloadWasmCapabilities=undefined,runWasmCapability=undefined;

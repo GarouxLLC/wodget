@@ -135,7 +135,7 @@ cargo run --locked -- --runtime-dir=dist-runtime --flow-contract=examples/hello-
 cargo run --locked -- --runtime-dir=dist-runtime --enable-ssr compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-ssr
 
 # Explicit legacy shared-VM opt-out (single app.wir instead of per-actor slices)
-cargo run --locked -- --runtime-dir=dist-runtime --shared-actor-runtime compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-shared
+cargo run --locked -- --runtime-dir=dist-immediate --no-per-actor-isolation compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-shared
 
 # Embeddable WebAssembly module bundle (omits index.html)
 cargo run --locked -- --runtime-dir=dist-runtime compile-wasm-embed examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello-embed
@@ -201,7 +201,7 @@ Primary WebAssembly compilation (`compile-wasm` / `compile-wasm-embed`) emits:
 
 | File | Standalone (`compile-wasm`) | Embed (`compile-wasm-embed`) | Meaning |
 | --- | --- | --- | --- |
-| `actor-<idx>.wir` (default) / `app.wir` (`--shared-actor-runtime`) | Yes | Yes | Deterministic `WIR1` binary IR per isolated actor (default) or aggregate shared bundle (`--shared-actor-runtime`) with deduplicated `StringTable`, layout-slot bindings, and checked output/stream-item `TypeSpec` schemas. See [SSR, per-actor isolation, and AOT](ssr-and-aot.md). |
+| `actor-<idx>.wir` (default) / `app.wir` (`--no-per-actor-isolation`) | Yes | Yes | Deterministic `WIR1` binary IR per isolated actor (default) or aggregate shared bundle (`--no-per-actor-isolation`) with deduplicated `StringTable`, layout-slot bindings, and checked output/stream-item `TypeSpec` schemas. See [SSR, per-actor isolation, and AOT](ssr-and-aot.md). |
 | `stream-swap.mjs` | Optional (`--enable-ssr`) | Optional (`--enable-ssr`) | CSP-safe streaming HTML swap and pre-hydration input journal helper emitted when `--enable-ssr` is enabled. |
 | `app.css` | Yes | Yes | Checked styles in cascade order plus backend defaults (including drag/focus rules and `@font-face`). |
 | `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell exporting `mount(rootEl, hostEnv)` and `verifyWasmCapability(spec)` with only the host adapters the program uses. |

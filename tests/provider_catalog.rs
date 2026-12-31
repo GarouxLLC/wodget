@@ -208,6 +208,9 @@ fn legacy_artifacts() -> BTreeMap<&'static str, BTreeMap<String, String>> {
 
 #[test]
 fn legacy_artifact_baseline() {
+    // L4 changed app.js in all five fixtures. Both Web modes embed the
+    // shared value helpers for bounded collections and JSON conversion.
+    // The other tracked artifact hashes remain unchanged.
     let actual = legacy_artifacts();
     let baseline = Path::new("fixtures/provider-neutral/legacy-artifacts.json");
     let expected: BTreeMap<String, BTreeMap<String, String>> =

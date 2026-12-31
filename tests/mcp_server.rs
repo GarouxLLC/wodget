@@ -595,6 +595,7 @@ fn full_mcp_session_exercises_all_13_core_tools_resources_and_prompts() {
         .collect();
     for expected in [
         "wodget://docs/overview",
+        "wodget://docs/builtins",
         "wodget://docs/flow-contracts",
         "wodget://docs/dom-vocabulary",
         "wodget://docs/capabilities",
@@ -616,6 +617,7 @@ fn full_mcp_session_exercises_all_13_core_tools_resources_and_prompts() {
 
     for uri in [
         "wodget://docs/overview",
+        "wodget://docs/builtins",
         "wodget://docs/flow-contracts",
         "wodget://docs/dom-vocabulary",
         "wodget://docs/capabilities",

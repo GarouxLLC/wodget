@@ -1,0 +1,2 @@
+      historyWatchers.clear();
+      navGuards.clear();

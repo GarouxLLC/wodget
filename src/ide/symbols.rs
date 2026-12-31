@@ -248,6 +248,7 @@ pub struct WorkspaceIndex {
     pub(crate) alias_targets: BTreeMap<SymbolId, SymbolId>,
     pub(crate) local_scopes: Vec<LocalScopeEntry>,
     pub(crate) lexical_value_reads: Vec<LexicalValueRead>,
+    builtin_calls: BTreeMap<String, BTreeSet<usize>>,
 }
 
 /// Query selector for [`inspect_symbol`] and [`find_references`].
@@ -649,6 +650,24 @@ pub fn hover(
     let text = snapshot.effective_file(&norm_file)?;
     let sf = SourceFile::new(norm_file.clone(), text);
     let (word, word_span) = word_at_position(&sf, line, column)?;
+
+    if index
+        .builtin_calls
+        .get(&norm_file)
+        .is_some_and(|starts| starts.contains(&word_span.start_byte))
+        && let Some(call) = crate::language::calls::lookup(&word)
+        && call.available(snapshot.profile() == crate::web::profile::Profile::Uix1)
+    {
+        return Some(HoverResult {
+            symbol: word,
+            kind: "builtin".into(),
+            contents: call.detail(),
+            span: word_span,
+            ty: None,
+            owner: None,
+            flow_contract_rules: Vec::new(),
+        });
+    }
 
     // Check if hovering a layout slot.
     if let Some(slot) = index.layout_slots.iter().find(|s| {
@@ -4050,6 +4069,40 @@ fn walk_expr_refs(
     expr: &Expr,
     index: &mut WorkspaceIndex,
 ) -> Option<ResolvedType> {
+    // Index actual call tokens only. A name in a string, a field or a local
+    // declaration must never acquire hover text from a builtin.
+    let call_name = match &expr.kind {
+        ExprKind::Call(name, _) | ExprKind::Transform { name, .. } => Some(name.as_str()),
+        ExprKind::PairTransform { name, .. } => Some(name.as_str()),
+        ExprKind::Length(_) => Some("length"),
+        ExprKind::Fold { .. } => Some("fold"),
+        _ => None,
+    };
+    if let Some(name) = call_name
+        && crate::language::calls::lookup(name).is_some()
+        && ctx.lookup_module_binding(index, name).is_none()
+    {
+        let tokens = tokens_in_span(&ctx.file.tokens, expr.span);
+        let local;
+        let tokens = if tokens.is_empty()
+            && let Some(r) = expr.span.range
+        {
+            local = lex_range_tokens(&ctx.file.source, r.start, r.end);
+            local.as_slice()
+        } else {
+            tokens
+        };
+        if let Some(token) = tokens
+            .iter()
+            .find(|t| matches!(&t.kind, TokKind::Ident(w) if w == name))
+        {
+            index
+                .builtin_calls
+                .entry(ctx.file.path.clone())
+                .or_default()
+                .insert(token.start);
+        }
+    }
     match &expr.kind {
         ExprKind::Name(name) => {
             let toks = tokens_for_ast_span(&ctx.file.source, &ctx.file.tokens, expr.span);
@@ -4149,8 +4202,8 @@ fn walk_expr_refs(
             let toks = tokens_for_ast_span(&ctx.file.source, &ctx.file.tokens, expr.span);
             let (callee_id, via_alias) = ctx.resolve_module_symbol(index, callee);
             if let Some(ctok) = toks
-                .first()
-                .filter(|t| matches!(&t.kind, TokKind::Ident(w) if w == callee))
+                .iter()
+                .find(|t| matches!(&t.kind, TokKind::Ident(w) if w == callee))
             {
                 index.references.push(SymbolReference {
                     symbol: callee.clone(),
@@ -4177,16 +4230,15 @@ fn walk_expr_refs(
                         _ => None,
                     }
                 }),
-                "patch" | "reverse" | "take" | "sort_by" | "sort_desc_by" | "distinct_by" => {
-                    arg_tys.first().cloned().flatten()
-                }
+                "patch" | "reverse" | "take" | "drop" | "sort_by" | "sort_desc_by"
+                | "distinct_by" => arg_tys.first().cloned().flatten(),
                 "append" => arg_tys.first().cloned().flatten(),
                 "flatten" => match arg_tys.first().cloned().flatten() {
                     Some(ResolvedType::List(inner)) => Some(*inner),
                     _ => None,
                 },
-                "form_value" => match arg_tys.first().cloned().flatten() {
-                    Some(ResolvedType::Form(inner)) => Some(*inner),
+                "item_at" => match arg_tys.first().cloned().flatten() {
+                    Some(ResolvedType::List(inner)) => Some(ResolvedType::Option(inner)),
                     _ => None,
                 },
                 _ => None,
@@ -4456,7 +4508,7 @@ fn walk_expr_refs(
                 _ => None,
             };
             let (t1, t2) = if name.as_str() == "map_indexed" {
-                (Some(ResolvedType::Primitive), first_elem)
+                (first_elem, Some(ResolvedType::Primitive))
             } else {
                 (first_elem, second_elem)
             };

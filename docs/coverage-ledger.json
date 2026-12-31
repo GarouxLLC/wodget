@@ -23,7 +23,7 @@
       "id": "B04",
       "disposition": "proved",
       "reference": "FM-04, FM-05, FM-06",
-      "rationale": "JSON/NDJSON/Wire transport channel bounds, path guards, streaming budgets, panic-free codec, and neutral response settlement are verified (conditional on W-A1..W-A5/F-A1..F-A6)."
+      "rationale": "JSON/NDJSON/Wire transport channel bounds, path guards, streaming budgets, panic-free codec, and neutral response settlement are verified (conditional on W-A1..W-A5/F-A1..F-A6); Pre-Stage 6B additionally moves canonical URL/path/query/header construction, Wire/Neutral plan lowering, request byte budgets, response header measurement, and stream-start rule matching into crates/fetch-broker-wasm/src/transport.rs (C1-tested, formal Verus proofs deferred to Stage 7B/7E)."
     },
     {
       "id": "B05",
@@ -76,8 +76,8 @@
     {
       "id": "B13",
       "disposition": "c1_tested",
-      "reference": "tests/uix_styles.rs, tests/typed_styles.rs",
-      "rationale": "Closed CSS admission and selector rules are C1 tested while cross-root geometry and occlusion remain excluded under W-A5."
+      "reference": "tests/uix_styles.rs, tests/typed_styles.rs, tests/scoped_css_and_tokens.rs, tests/css_wcag_browser.rs",
+      "rationale": "Closed CSS admission, compile-time scoped style tokens, isolated_style containment, typed tokens, --strict-css rules, and multi-actor Chromium zero-bleed isolation are C1 tested while cross-root geometry and occlusion remain excluded under W-A5."
     },
     {
       "id": "B14",
@@ -107,13 +107,13 @@
       "id": "B18",
       "disposition": "c1_tested",
       "reference": "tests/drag_engine.rs, tests/wasm_actor_isolation.rs",
-      "rationale": "Owned drag sessions, revision-checked drops, shadow previews, and actor-scoped drag surfaces are verified by C1 suites."
+      "rationale": "Owned drag sessions, revision-checked drops, shadow previews, and actor-scoped drag surfaces live in the lazy SHA-256-pinned adapters/drag.mjs ES module (loaded only when has_drag is declared) and are verified by C1 suites."
     },
     {
       "id": "B19",
       "disposition": "c1_tested",
-      "reference": "tests/composition.rs, tests/tile_map.rs",
-      "rationale": "Fixed canvas_points, force_graph, and policy-owned tile_map schemas with owned events are verified by C1 tests."
+      "reference": "tests/composition.rs, tests/tile_map.rs, crates/wodget-ssr/tests/pre_stage6_browser.rs",
+      "rationale": "Fixed canvas_points, canvas_board, force_graph, and policy-owned tile_map schemas with owned events live in lazy SHA-256-pinned standalone adapters/*.mjs ES modules mounted behind opaque OP_SYNC_HOST containers and are verified by C1 and Chromium suites."
     },
     {
       "id": "B20",
@@ -124,8 +124,8 @@
     {
       "id": "B21",
       "disposition": "c1_tested",
-      "reference": "tests/uix_editor.rs, tests/doc_decouple_regression.rs",
-      "rationale": "Tier 2 OP_SYNC_HOST document_editor over ordinary typed DocDocument records (with zero built-in actor_doc_call/doc_engine) is verified by C1 suites."
+      "reference": "tests/uix_editor.rs, tests/doc_decouple_regression.rs, tests/wasm_parity.rs",
+      "rationale": "Tier 2 OP_SYNC_HOST document_editor over ordinary typed DocDocument records lives in the lazy SHA-256-pinned adapters/documents.mjs ES module (zero built-in actor_doc_call/doc_engine, 0 bytes in dom-shell.mjs) and is verified by C1 and Chromium suites."
     },
     {
       "id": "B22",

@@ -2411,28 +2411,13 @@ impl Vm {
                 let s = vals.first().and_then(Value::as_str).unwrap_or("");
                 Ok(Value::Text(s.to_ascii_uppercase()))
             }
-            "substring" => {
-                let s = vals.first().and_then(Value::as_str).unwrap_or("");
-                let start = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                let count = vals.get(2).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                let out: String = s.chars().skip(start).take(count).collect();
-                Ok(Value::Text(out))
-            }
-            "split" => {
-                let s = vals.first().and_then(Value::as_str).unwrap_or("");
-                let sep = vals.get(1).and_then(Value::as_str).unwrap_or("");
-                let parts: Vec<Value> = if sep.is_empty() {
-                    s.chars()
-                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
-                        .map(|c| Value::Text(c.to_string()))
-                        .collect()
-                } else {
-                    s.split(sep)
-                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
-                        .map(|p| Value::Text(p.to_owned()))
-                        .collect()
-                };
-                Ok(Value::list(parts))
+            _ if matches!(
+                name,
+                "substring" | "split" | "take" | "drop" | "chunk" | "item_at"
+            ) || name.starts_with("$bounds:")
+                || name.starts_with("$result:") =>
+            {
+                checked_collection_call(name, &vals, &self.program)
             }
             "join" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
@@ -2490,33 +2475,6 @@ impl Vm {
                     items.push(elem.clone());
                 }
                 Ok(Value::list(items))
-            }
-            "take" => {
-                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
-                let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                Ok(Value::list(items.iter().take(n).cloned().collect()))
-            }
-            "drop" => {
-                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
-                let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                Ok(Value::list(items.iter().skip(n).cloned().collect()))
-            }
-            "item_at" => {
-                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
-                let idx = vals.get(1).and_then(Value::as_num).unwrap_or(-1.0);
-                if idx < 0.0 || idx.fract() != 0.0 {
-                    return Ok(Value::Null);
-                }
-                Ok(items.get(idx as usize).cloned().unwrap_or(Value::Null))
-            }
-            "chunk" => {
-                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
-                let size = vals.get(1).and_then(Value::as_num).unwrap_or(1.0).max(1.0) as usize;
-                let chunks = items
-                    .chunks(size)
-                    .map(|c| Value::list(c.to_vec()))
-                    .collect();
-                Ok(Value::list(chunks))
             }
             "changes" => {
                 let before = vals.first().ok_or("changes missing before")?;
@@ -6031,6 +5989,214 @@ fn set_nested_field(target: &mut Value, path: &[String], val: Value) {
         && let Some((_, next)) = fields.iter_mut().find(|(k, _)| k == &path[0])
     {
         set_nested_field(next, &path[1..], val);
+    }
+}
+
+// Check transient results even when the caller only reads their length.
+// Ordinary value traversal and JSON wire conversion have independent limits.
+struct ResultBudget {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+impl ResultBudget {
+    fn visit<'a>(
+        &mut self,
+        value: &Value,
+        mut ty: &'a TypeSpec,
+        table: &'a [TypeSpec],
+        depth: usize,
+    ) -> Result<(), &'static str> {
+        const REJECT: &str = "VALUE_REJECTED";
+        if depth > self.depth {
+            return Err(REJECT);
+        }
+        self.nodes = self.nodes.checked_sub(1).ok_or(REJECT)?;
+        if let TypeSpec::Ref(index) = ty {
+            ty = table.get(*index as usize).ok_or(REJECT)?;
+            if matches!(ty, TypeSpec::Ref(_)) {
+                return Err(REJECT);
+            }
+        }
+        match (value, ty) {
+            (Value::Null, _) => (),
+            (_, TypeSpec::Option(inner)) => self.visit(value, inner, table, depth + 1)?,
+            (Value::Text(text), _) => {
+                self.bytes = self.bytes.checked_sub(text.len()).ok_or(REJECT)?;
+            }
+            (Value::List(items), _) => {
+                let inner = match ty {
+                    TypeSpec::List(inner) => inner.as_ref(),
+                    _ => &TypeSpec::Any,
+                };
+                for item in items.iter() {
+                    self.visit(item, inner, table, depth + 1)?;
+                }
+            }
+            (Value::Record(_), TypeSpec::Union(variants)) => {
+                let tag = value
+                    .get_field("tag")
+                    .and_then(Value::as_str)
+                    .ok_or(REJECT)?;
+                let (_, inner) = variants.iter().find(|(k, _)| k == tag).ok_or(REJECT)?;
+                self.visit(
+                    value.get_field("value").ok_or(REJECT)?,
+                    inner,
+                    table,
+                    depth + 1,
+                )?;
+            }
+            (Value::Record(fields), _) => {
+                for (field, item) in fields.iter() {
+                    let inner = match ty {
+                        TypeSpec::Record(types) | TypeSpec::Patch(types) => types
+                            .iter()
+                            .find(|(name, _)| name == field)
+                            .map(|(_, t)| t)
+                            .unwrap_or(&TypeSpec::Any),
+                        _ => &TypeSpec::Any,
+                    };
+                    self.visit(item, inner, table, depth + 1)?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+fn checked_collection_call(name: &str, args: &[Value], program: &Program) -> Result<Value, String> {
+    const REJECT: &str = "VALUE_REJECTED";
+    let profile = program.value_profile;
+    let Some(rest) = name.strip_prefix("$result:") else {
+        return collection_call(name, args, profile, &program.zone_tables);
+    };
+    let mut fields = rest.splitn(6, ':');
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|n| n as usize)
+            .ok_or(REJECT)
+    };
+    let nodes = number()?;
+    let bytes = number()?;
+    let depth = number()?;
+    let complete_depth = number()?;
+    let ty = program.type_table.get(number()?).ok_or(REJECT)?;
+    let op = fields.next().ok_or(REJECT)?;
+    let result = collection_call(op, args, profile, &program.zone_tables)?;
+    let mut budget = ResultBudget {
+        nodes: profile.limit(nodes),
+        bytes: profile.limit(bytes),
+        depth: if profile == ValueProfile::Complete {
+            complete_depth
+        } else {
+            depth
+        },
+    };
+    budget.visit(&result, ty, &program.type_table, 0)?;
+    Ok(result)
+}
+
+// Unqualified WIR calls use the public program defaults. Overrides belong to
+// the call, independently of the VM's storage limits and the wire decoder.
+fn collection_call(
+    call: &str,
+    args: &[Value],
+    profile: ValueProfile,
+    zones: &[ZoneTable],
+) -> Result<Value, String> {
+    const REJECT: &str = "VALUE_REJECTED";
+    let limit = |raw: &str| {
+        raw.parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0 && !raw.starts_with('+'))
+            .map(|n| n as usize)
+            .ok_or(REJECT)
+    };
+    let (op, max, count_max) = match call {
+        "substring" => (call, 400_000, MAX_TEXT_BYTES),
+        "item_at" => (call, 999, 0),
+        "take" | "drop" | "chunk" | "split" => (call, 1000, 0),
+        _ => {
+            let fields = call.strip_prefix("$bounds:").ok_or(REJECT)?;
+            let (op, bounds) = fields.split_once(':').ok_or(REJECT)?;
+            match op {
+                "substring" => {
+                    let (start, count) = bounds.split_once(':').ok_or(REJECT)?;
+                    (op, limit(start)?, limit(count)?)
+                }
+                "take" | "drop" | "chunk" | "split" | "split_zone" | "split_currency" => {
+                    (op, limit(bounds)?, 0)
+                }
+                _ => return Err(REJECT.into()),
+            }
+        }
+    };
+    let index = |v: &Value, bound: usize| {
+        v.as_num()
+            .filter(|n| n.fract() == 0.0 && (0.0..=bound as f64).contains(n))
+            .map(|n| n as usize)
+            .ok_or(REJECT)
+    };
+    match (op, args) {
+        ("substring", [Value::Text(s), start, count]) => {
+            let start = index(start, max)?;
+            let count = index(count, count_max)?;
+            let out: String = s.chars().skip(start).take(count).collect();
+            if out.len() > profile.limit(count_max) {
+                return Err(REJECT.into());
+            }
+            Ok(Value::Text(out))
+        }
+        ("split" | "split_zone" | "split_currency", [Value::Text(s), Value::Text(sep)]) => {
+            let mut parts = Vec::new();
+            let mut push = |part: &str| {
+                if parts.len() == max {
+                    return Err(REJECT);
+                }
+                // Splitting preserves the input's refined element type. A
+                // proper fragment of an admitted three-letter code is invalid.
+                if op == "split_currency" && part.len() != 3 {
+                    return Err(REJECT);
+                }
+                if op == "split_zone"
+                    && crate::value::fixed_zone_offset(part).is_none()
+                    && !zones.iter().any(|z| z.name == part)
+                {
+                    return Err(REJECT);
+                }
+                parts.push(Value::Text(part.to_owned()));
+                Ok(())
+            };
+            if sep.is_empty() {
+                for scalar in s.chars() {
+                    push(scalar.encode_utf8(&mut [0; 4]))?;
+                }
+            } else {
+                for part in s.split(sep) {
+                    push(part)?;
+                }
+            }
+            Ok(Value::list(parts))
+        }
+        (_, [Value::List(items), arg]) => {
+            let n = index(arg, max)?;
+            match op {
+                "item_at" => Ok(items.get(n).cloned().unwrap_or(Value::Null)),
+                "take" => Ok(Value::list(items[..n.min(items.len())].to_vec())),
+                "drop" if items.len().saturating_sub(n) <= max => {
+                    Ok(Value::list(items[n.min(items.len())..].to_vec()))
+                }
+                "chunk" if n > 0 && items.len().div_ceil(n) <= profile.limit(max) => Ok(
+                    Value::list(items.chunks(n).map(|c| Value::list(c.to_vec())).collect()),
+                ),
+                _ => Err(REJECT.into()),
+            }
+        }
+        _ => Err(REJECT.into()),
     }
 }
 

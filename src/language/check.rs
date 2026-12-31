@@ -409,8 +409,17 @@ pub struct Checked<'a> {
     pub(crate) program: Program,
     pub warnings: Vec<crate::Diagnostic>,
     pub(crate) ir: crate::ir::Program,
+    pub(crate) a11y_ledger: crate::analysis::a11y::WcagLedger,
+    pub(crate) check_options: CheckOptions,
     pub(crate) flow_contract: crate::flow_contract::analysis::Report,
     pub(crate) flow_contract_identity: String,
+}
+
+/// Optional compile-time CSS security and WCAG 2.2 AA enforcement toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub strict_css: bool,
+    pub require_wcag_aa: bool,
 }
 
 /// A flow contract to check in one compilation, with the analysis bounds.
@@ -481,6 +490,12 @@ impl Checked<'_> {
     pub fn flow_contract_identity(&self) -> &str {
         &self.flow_contract_identity
     }
+
+    /// The deterministic 3-tier WCAG 2.2 AA compliance ledger produced for this
+    /// checked program.
+    pub fn a11y_ledger(&self) -> &crate::analysis::a11y::WcagLedger {
+        &self.a11y_ledger
+    }
 }
 
 pub(crate) fn err(code: &str, text: impl Into<String>) -> Diagnostic {
@@ -539,6 +554,15 @@ pub fn check_profile<'a>(
     policy: &'a Policy,
     profile: crate::backends::web::profile::Profile,
 ) -> Result<Checked<'a>, Diagnostic> {
+    check_profile_with_options(program, policy, profile, CheckOptions::default())
+}
+
+pub fn check_profile_with_options<'a>(
+    program: &'a Program,
+    policy: &'a Policy,
+    profile: crate::backends::web::profile::Profile,
+    options: CheckOptions,
+) -> Result<Checked<'a>, Diagnostic> {
     check_target(
         program.clone(),
         policy,
@@ -551,6 +575,7 @@ pub fn check_profile<'a>(
         None,
         crate::web::embed::AssetDelivery::Files,
         None,
+        options,
     )
     .map_err(|error| {
         error
@@ -570,11 +595,28 @@ pub fn check_profile_with_contract<'a>(
     profile: crate::backends::web::profile::Profile,
     contract: ContractOptions<'_>,
 ) -> Result<Checked<'a>, ContractFailure> {
+    check_profile_with_contract_and_options(
+        program,
+        policy,
+        profile,
+        contract,
+        CheckOptions::default(),
+    )
+}
+
+pub fn check_profile_with_contract_and_options<'a>(
+    program: &'a Program,
+    policy: &'a Policy,
+    profile: crate::backends::web::profile::Profile,
+    contract: ContractOptions<'_>,
+    options: CheckOptions,
+) -> Result<Checked<'a>, ContractFailure> {
     check_contract_impl(
         program,
         policy,
         profile,
         contract,
+        options,
         #[cfg(feature = "release-evidence")]
         None,
     )
@@ -589,7 +631,14 @@ pub fn check_profile_with_evidence<'a>(
     contract: ContractOptions<'_>,
     capture: &crate::flow_contract::evidence::Capture,
 ) -> Result<Checked<'a>, ContractFailure> {
-    check_contract_impl(program, policy, profile, contract, Some(capture))
+    check_contract_impl(
+        program,
+        policy,
+        profile,
+        contract,
+        CheckOptions::default(),
+        Some(capture),
+    )
 }
 
 fn check_contract_impl<'a>(
@@ -597,6 +646,7 @@ fn check_contract_impl<'a>(
     policy: &'a Policy,
     profile: crate::backends::web::profile::Profile,
     contract: ContractOptions<'_>,
+    options: CheckOptions,
     #[cfg(feature = "release-evidence")] capture: Option<&crate::flow_contract::evidence::Capture>,
 ) -> Result<Checked<'a>, ContractFailure> {
     #[cfg(feature = "release-evidence")]
@@ -619,6 +669,7 @@ fn check_contract_impl<'a>(
             #[cfg(feature = "release-evidence")]
             capture,
         }),
+        options,
     );
     let result = result.map_err(|error| {
         let place = |diagnostic: Diagnostic| {
@@ -659,6 +710,7 @@ pub(crate) fn check_provider_inputs<'a>(
         Some((inputs, approval)),
         delivery,
         None,
+        CheckOptions::default(),
     )
     .map_err(|error| {
         error
@@ -692,6 +744,7 @@ pub(crate) fn check_provider_inputs_with_contract<'a>(
             #[cfg(feature = "release-evidence")]
             capture: None,
         }),
+        CheckOptions::default(),
     )
     .map_err(|error| {
         let place = |diagnostic: Diagnostic| {
@@ -719,6 +772,7 @@ fn check_target<'a>(
     )>,
     delivery: crate::web::embed::AssetDelivery,
     contract: Option<ContractRequest<'_>>,
+    options: CheckOptions,
 ) -> Result<Checked<'a>, Diagnostic> {
     // Input-site names are validated and removed in every compilation, so
     // that naming a site changes no later check and no emitted artifact.
@@ -784,6 +838,7 @@ fn check_target<'a>(
     }
     let mut folds = Folds(false);
     super::source_visit::program(&mut source, &mut folds);
+    crate::css::scoped::lower_program(&mut source)?;
     let program = &source;
     if (!program.assets.is_empty() || !program.fonts.is_empty()) && !program.native_profile {
         return Err(err("UIX_PROFILE", "bundled assets require web-uix-1"));
@@ -864,68 +919,7 @@ fn check_target<'a>(
     let mut has_default_match = false;
     for f in &program.functions {
         (|| -> Result<(), Diagnostic> {
-            if [
-                "changes",
-                "patch_empty",
-                "checked_add",
-                "compare",
-                "trim",
-                "lower_ascii",
-                "upper_ascii",
-                "substring",
-                "split",
-                "take",
-                "chunk",
-                "sort_by",
-                "sort_desc_by",
-                "distinct_by",
-                "length",
-                "value_or",
-                "has_value",
-                "range_anchor",
-                "key_anchor",
-                "selection_anchor",
-                "contains",
-                "reverse",
-                "append",
-                "round",
-                "abs",
-                "floor",
-                "ceil",
-                "min",
-                "max",
-                "clamp",
-                "sqrt",
-                "pow",
-                "log",
-                "log10",
-                "exp",
-                "sin",
-                "cos",
-                "tan",
-                "atan2",
-                "pi",
-                "text",
-                "map",
-                "filter",
-                "take_while",
-                "fold",
-                "join",
-                "drop_while",
-                "any",
-                "all",
-                "find",
-                "match",
-                "if",
-                "true",
-                "false",
-                "null",
-            ]
-            .contains(&f.name.as_str())
-                || crate::forms::language::BUILTINS.contains(&f.name.as_str())
-                || (program.native_profile
-                    && super::formatting::FUNCTIONS.contains(&f.name.as_str()))
-            {
+            if is_reserved_function_name(program, &f.name) {
                 return Err(err("FUNCTION", "reserved function name"));
             }
             unique(f.parameters.iter().map(|p| p.name.as_str()), "parameter")?;
@@ -1240,6 +1234,9 @@ fn check_target<'a>(
     }
     super::invalidation::validate(program, policy)?;
     (target.styles)(program)?;
+    if options.strict_css {
+        crate::css::strict::validate_program(program)?;
+    }
     for store in &program.data {
         (|| -> Result<(), Diagnostic> {
             let p = policy.data.get(&store.name).ok_or_else(|| {
@@ -1861,6 +1858,21 @@ fn check_target<'a>(
             report
         }
     };
+    // Static Tier 1 WCAG 2.2 AA analysis across every view branch, layout, and design tokens.
+    let locale = configuration
+        .formatting
+        .as_ref()
+        .map(|f| f.locale.as_str())
+        .unwrap_or("en");
+    let (a11y_diagnostics, a11y_ledger) =
+        crate::analysis::a11y::analyse_ir(program, &ir, locale, options.require_wcag_aa);
+    if options.require_wcag_aa
+        && let Some(first_error) = a11y_diagnostics.first()
+    {
+        return Err(first_error.clone());
+    }
+    warnings.extend(a11y_diagnostics);
+
     // Inlining can encounter the same source arm repeatedly. Warn once per
     // source location and diagnostic, including unused checked definitions.
     let mut warning_sites = BTreeSet::new();
@@ -1952,6 +1964,8 @@ fn check_target<'a>(
         program: source,
         warnings,
         ir,
+        a11y_ledger,
+        check_options: options,
         flow_contract,
         flow_contract_identity,
     })
@@ -4973,7 +4987,7 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
                     collect_layout_slots(children, declared)?;
                 }
                 LayoutNode::Text { .. } => {}
-                LayoutNode::ActorSlot { name, span } => {
+                LayoutNode::ActorSlot { name, span, .. } => {
                     if !super::parser::is_valid_slot_name(name) {
                         return Err(Diagnostic::new(
                             "PARSE",
@@ -5433,7 +5447,7 @@ fn validate_layout_and_slots_recovering(program: &Program, diagnostics: &mut Vec
                     collect_layout_slots(children, declared, diagnostics);
                 }
                 LayoutNode::Text { .. } => {}
-                LayoutNode::ActorSlot { name, span } => {
+                LayoutNode::ActorSlot { name, span, .. } => {
                     if !super::parser::is_valid_slot_name(name) {
                         push_check_diag(
                             diagnostics,
@@ -6084,66 +6098,9 @@ fn collect_check_diagnostics(
 }
 
 fn is_reserved_function_name(program: &Program, name: &str) -> bool {
-    [
-        "changes",
-        "patch_empty",
-        "checked_add",
-        "compare",
-        "trim",
-        "lower_ascii",
-        "upper_ascii",
-        "substring",
-        "split",
-        "take",
-        "chunk",
-        "sort_by",
-        "sort_desc_by",
-        "distinct_by",
-        "length",
-        "value_or",
-        "has_value",
-        "range_anchor",
-        "key_anchor",
-        "selection_anchor",
-        "contains",
-        "reverse",
-        "append",
-        "round",
-        "abs",
-        "floor",
-        "ceil",
-        "min",
-        "max",
-        "clamp",
-        "sqrt",
-        "pow",
-        "log",
-        "log10",
-        "exp",
-        "sin",
-        "cos",
-        "tan",
-        "atan2",
-        "pi",
-        "text",
-        "map",
-        "filter",
-        "take_while",
-        "fold",
-        "join",
-        "drop_while",
-        "any",
-        "all",
-        "find",
-        "match",
-        "if",
-        "true",
-        "false",
-        "null",
-    ]
-    .contains(&name)
-        || crate::forms::language::BUILTINS.contains(&name)
-        || (program.native_profile && super::formatting::FUNCTIONS.contains(&name))
+    matches!(name, "match" | "if" | "true" | "false" | "null")
+        || super::calls::lookup(name)
+            .is_some_and(|call| call.reserved_function(program.native_profile))
 }
 
 fn check_component_recovering(

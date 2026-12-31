@@ -1,0 +1,1 @@
+    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();

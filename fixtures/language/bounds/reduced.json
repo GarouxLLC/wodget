@@ -1,0 +1,30 @@
+[
+  {
+    "id":"valid_start", "type":"number", "expr":"length(take(xs, n + 2))",
+    "reads":["xs","n"], "limit":"one list and two numbers", "expect":{"value":2}
+  },
+  {
+    "id":"nodes_at", "type":"number", "expr":"length(split(\"1234567890123456789012345678901\", \"\"))",
+    "reads":[], "limit":"root plus 31 nodes", "expect":{"value":31}
+  },
+  {
+    "id":"nodes_over", "type":"number", "expr":"length(split(\"12345678901234567890123456789012\", \"\"))",
+    "reads":[], "limit":"root plus 32 nodes", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"depth_at", "type":"number", "expr":"length(drop(xs,n))",
+    "reads":["xs","n"], "limit":"one list level", "expect":{"value":3}
+  },
+  {
+    "id":"depth_over", "type":"number", "expr":"length(chunk(xs,n + 1))",
+    "reads":["xs","n"], "limit":"two list levels", "expect":{"error":"VALUE_REJECTED"}
+  },
+  {
+    "id":"bytes_at", "type":"number", "expr":"length(substring(\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀a\", n, 32))",
+    "reads":["n"], "limit":"128 UTF-8 bytes", "expect":{"value":32}
+  },
+  {
+    "id":"bytes_over", "type":"number", "expr":"length(substring(\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀a\", n, 33))",
+    "reads":["n"], "limit":"129 UTF-8 bytes", "expect":{"error":"VALUE_REJECTED"}
+  }
+]

@@ -1,0 +1,42 @@
+module {
+  import "./theme.wodget";
+  import {
+    Accordion,
+    AccordionItem
+  } from "../../libraries/ui/accordion.wodget";
+  export component AccordionDemo {
+    event focus_requested: element_ref<focusable>;
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    state expanded: option<text> = "keys";
+    state items: list<AccordionItem<text>> = [ {
+      key: "keys",
+      heading: "How do I move between headings?",
+      disabled: false
+    }, {
+      key: "open",
+      heading: "How do I open a section?",
+      disabled: false
+    }];
+    action choose(key: option<text>) {
+      set expanded = key;
+    }
+    view {
+      <div class="demo">
+        <Accordion
+          types={text}
+          items={items}
+          expanded={expanded}
+          label="Keyboard help"
+          on:changed={choose(event)}
+          on:focus_requested={forward(event)}
+        >
+          <fill name="panel" let:value="item" let:expanded="is_open">
+            <p>{if item.key == "keys" then "Use the up and down arrow keys." else "Press Enter or Space to toggle the focused section."}</p>
+          </fill>
+        </Accordion>
+      </div>
+    }
+  }
+}

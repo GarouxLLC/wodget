@@ -104,7 +104,15 @@ impl LinkedProgram {
         policy: &'a Policy,
         profile: crate::web::profile::Profile,
     ) -> Result<Checked<'a>, Diagnostic> {
-        crate::check::check_profile(&self.program, policy, profile)
+        self.check_profile_with_options(policy, profile, crate::check::CheckOptions::default())
+    }
+    pub fn check_profile_with_options<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+        options: crate::check::CheckOptions,
+    ) -> Result<Checked<'a>, Diagnostic> {
+        crate::check::check_profile_with_options(&self.program, policy, profile, options)
             .map_err(|e| locate(e, &self.manifest.files))
     }
     pub fn check_recovering<'a>(
@@ -138,18 +146,37 @@ impl LinkedProgram {
         profile: crate::web::profile::Profile,
         contract: crate::check::ContractOptions<'_>,
     ) -> Result<Checked<'a>, crate::check::ContractFailure> {
-        crate::check::check_profile_with_contract(&self.program, policy, profile, contract).map_err(
-            |mut failure| {
-                failure.diagnostic = locate(failure.diagnostic, &self.manifest.files);
-                if let Some(report) = &mut failure.report {
-                    report.diagnostics = std::mem::take(&mut report.diagnostics)
-                        .into_iter()
-                        .map(|diagnostic| locate(diagnostic, &self.manifest.files))
-                        .collect();
-                }
-                failure
-            },
+        self.check_profile_with_contract_and_options(
+            policy,
+            profile,
+            contract,
+            crate::check::CheckOptions::default(),
         )
+    }
+    pub fn check_profile_with_contract_and_options<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+        contract: crate::check::ContractOptions<'_>,
+        options: crate::check::CheckOptions,
+    ) -> Result<Checked<'a>, crate::check::ContractFailure> {
+        crate::check::check_profile_with_contract_and_options(
+            &self.program,
+            policy,
+            profile,
+            contract,
+            options,
+        )
+        .map_err(|mut failure| {
+            failure.diagnostic = locate(failure.diagnostic, &self.manifest.files);
+            if let Some(report) = &mut failure.report {
+                report.diagnostics = std::mem::take(&mut report.diagnostics)
+                    .into_iter()
+                    .map(|diagnostic| locate(diagnostic, &self.manifest.files))
+                    .collect();
+            }
+            failure
+        })
     }
     pub fn compile(
         &self,
@@ -424,6 +451,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
     .map_err(|e| at(e, &entry))?;
     let mut files = vec![];
     let mut styles = vec![];
+    let mut tokens = vec![];
     for path in &linker.order {
         let (id, line_count) = bases[path];
         let imports = dependencies(&sources[path])?
@@ -451,6 +479,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
         )
         .map_err(|e| locate(at(e, path), &files))?;
         styles.append(&mut unit.program.styles);
+        tokens.append(&mut unit.program.tokens);
         entry_program
             .components
             .append(&mut unit.program.components);
@@ -468,6 +497,8 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
     }
     styles.append(&mut entry_program.styles);
     entry_program.styles = styles;
+    tokens.append(&mut entry_program.tokens);
+    entry_program.tokens = tokens;
     entry_program.sources = files
         .iter()
         .map(|file| (file.id, file.source.clone()))
@@ -743,112 +774,29 @@ impl Linker<'_> {
         Ok(())
     }
 }
-pub(crate) const BUILTINS: &[&str] = &[
-    "document",
-    "document_value",
-    "document_snapshot",
-    "doc_text",
-    "form",
-    "submission",
-    "issue",
-    "form_capture",
-    "form_submit",
-    "form_reset",
-    "form_refresh",
-    "form_touch",
-    "form_accept",
-    "form_errors",
-    "form_issues",
-    "field_issue",
-    "form_issue",
-    "server_issue",
-    "changes",
-    "patch_empty",
-    "patch",
-    "outcome",
-    "checked_add",
-    "compare",
-    "trim",
-    "lower_ascii",
-    "upper_ascii",
-    "substring",
-    "split",
-    "take",
-    "chunk",
-    "sort_by",
-    "sort_desc_by",
-    "distinct_by",
-    "length",
-    "value_or",
-    "has_value",
-    "contains",
-    "reverse",
-    "append",
-    "flatten",
-    "round",
-    "abs",
-    "floor",
-    "ceil",
-    "min",
-    "max",
-    "clamp",
-    "sqrt",
-    "pow",
-    "log",
-    "log10",
-    "exp",
-    "sin",
-    "cos",
-    "tan",
-    "atan2",
-    "pi",
-    "text",
-    "map",
-    "filter",
-    "take_while",
-    "fold",
-    "join",
-    "drop_while",
-    "any",
-    "all",
-    "find",
-    "match",
-    "if",
-    "true",
-    "false",
-    "null",
-    "number",
-    "bool",
-    "list",
-    "option",
-];
-// New ordinary builtins are fallback names, not newly reserved identifiers.
-// Existing user declarations keep precedence in linked and single-file sources.
-pub(crate) const COLLECTION_BUILTINS: &[&str] = &[
-    "map_indexed",
-    "zip_with",
-    "item_at",
-    "drop",
-    "document_outline",
-    "document_range_valid",
-    "range_anchor",
-    "key_anchor",
-    "selection_anchor",
-    "trunc",
-    "exact_number",
-    "approx_number",
-    "try_text",
-    "to_fixed",
-    "epoch_ms",
-    "date_parts",
-    "format_radix",
-    "code_point_at",
-    "from_code_point",
-    "decode_json",
-    "format_number",
-];
+pub(crate) fn reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "document"
+            | "document_value"
+            | "document_snapshot"
+            | "doc_text"
+            | "form"
+            | "submission"
+            | "issue"
+            | "patch"
+            | "outcome"
+            | "match"
+            | "if"
+            | "true"
+            | "false"
+            | "null"
+            | "list"
+            | "option"
+    ) || super::calls::lookup(name).is_some_and(|call| call.reserved_module())
+}
 fn valid_name(name: &str, kind: Kind) -> Result<(), Diagnostic> {
-    if BUILTINS.contains(&name)
+    if reserved_name(name)
         || crate::language::builtins::reserved(name)
         || (kind == Kind::Component && !name.starts_with(|c: char| c.is_ascii_uppercase()))
     {

@@ -262,8 +262,42 @@ pub fn completions(
         }
     }
 
-    // Workspace-level types, functions, stores, capabilities, keywords.
-    for sym in index.symbols.iter().filter(|s| s.owner.is_none()) {
+    // Imported names (including aliases) take precedence over fallback calls.
+    let native = snapshot.profile() == crate::web::profile::Profile::Uix1;
+    let bindings = index.module_bindings.get(&norm_file);
+    let functions: std::collections::BTreeMap<_, _> = index
+        .symbols
+        .iter()
+        .filter(|s| s.kind == "function" && s.owner.is_none())
+        .map(|s| (&s.id, &s.signature))
+        .collect();
+    for (name, binding) in bindings.into_iter().flatten() {
+        if let Some(signature) = binding.target.as_ref().and_then(|id| functions.get(id)) {
+            items.push(CompletionItem {
+                label: name.clone(),
+                kind: CompletionKind::Function,
+                detail: Some((*signature).clone()),
+                insert_text: None,
+            });
+        }
+    }
+    for call in crate::language::calls::ALL {
+        if !call.available(native) || bindings.is_some_and(|b| b.contains_key(call.name)) {
+            continue;
+        }
+        items.push(CompletionItem {
+            label: call.name.into(),
+            kind: CompletionKind::Function,
+            detail: Some(call.detail()),
+            insert_text: None,
+        });
+    }
+    // A function in an unrelated module cannot shadow a builtin here.
+    for sym in index.symbols.iter().filter(|s| {
+        s.owner.is_none()
+            && (s.kind != "function"
+                || (s.file == norm_file && !index.parsed_files.contains(&norm_file)))
+    }) {
         let kind = match sym.kind.as_str() {
             "function" => CompletionKind::Function,
             "record" | "union" => CompletionKind::Class,
@@ -288,7 +322,7 @@ pub fn completions(
         "record",
         "union",
         "component",
-        "function",
+        "fn",
         "state",
         "derive",
         "action",

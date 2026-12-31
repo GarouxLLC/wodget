@@ -1,0 +1,3 @@
+    registerBrokerDomSlots(declaredSurfaces, declaredActorCount);
+  }
+

@@ -18,6 +18,8 @@ pub const MAX_ATTR_VALUE_BYTES: usize = 4096;
 pub const MAX_INPUT_VALUE_ATTR_BYTES: usize = 400_000;
 /// Maximum byte length of a canonical controlled `data-wodget-cid` value.
 pub const MAX_CID_BYTES: usize = 256;
+/// Maximum byte length of a controlled compile-time CSS scope token (`data-w-s`).
+pub const MAX_SCOPE_TOKEN_BYTES: usize = 32;
 
 /// Validation context controlling runtime-only exceptions (controlled `data-wodget-cid`,
 /// typed `--*` CSS custom properties on `style`, and `native:range` metadata).
@@ -280,6 +282,28 @@ pub fn is_reserved_wodget_attr(name: &str) -> bool {
 /// Returns `true` strictly for the controlled pre-hydration control ID attribute `data-wodget-cid`.
 pub fn is_controlled_cid_attr(name: &str) -> bool {
     name == "data-wodget-cid"
+}
+
+/// Returns `true` strictly for the compiler-emitted scoped CSS attribute `data-w-s`.
+pub fn is_scope_token_attr(name: &str) -> bool {
+    name == "data-w-s"
+}
+
+/// Validates a controlled compile-time CSS scope token value for `data-w-s`
+/// (e.g. `s4b91e0a2c7`). Must be non-empty, `<= MAX_SCOPE_TOKEN_BYTES`, start
+/// with an ASCII lowercase alphanumeric byte, and contain only ASCII lowercase
+/// alphanumeric bytes, `-`, or `_`.
+pub fn is_safe_scope_token_value(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SCOPE_TOKEN_BYTES {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'-' | b'_'))
 }
 
 /// Returns `true` if `name` is blocked as a reserved attribute under `allow_controlled_cid`.
@@ -749,59 +773,282 @@ pub fn is_safe_css_custom_properties(value: &str) -> bool {
     true
 }
 
+/// Closed list of admitted `aria-*` attribute suffixes (without the `aria-` prefix).
+pub const ARIA_ATTR_SUFFIXES: &[&str] = &[
+    "activedescendant",
+    "atomic",
+    "autocomplete",
+    "busy",
+    "checked",
+    "colcount",
+    "colindex",
+    "colspan",
+    "controls",
+    "current",
+    "describedby",
+    "description",
+    "details",
+    "disabled",
+    "errormessage",
+    "expanded",
+    "haspopup",
+    "hidden",
+    "invalid",
+    "keyshortcuts",
+    "label",
+    "labelledby",
+    "level",
+    "live",
+    "modal",
+    "multiselectable",
+    "orientation",
+    "owns",
+    "placeholder",
+    "posinset",
+    "pressed",
+    "readonly",
+    "relevant",
+    "required",
+    "roledescription",
+    "rowcount",
+    "rowindex",
+    "rowspan",
+    "selected",
+    "setsize",
+    "sort",
+    "valuemax",
+    "valuemin",
+    "valuenow",
+    "valuetext",
+];
+
+/// Closed list of admitted ARIA roles across Wodget profiles and accessible primitives.
+pub const ALLOWED_ARIA_ROLES: &[&str] = &[
+    "alert",
+    "alertdialog",
+    "application",
+    "banner",
+    "button",
+    "cell",
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "complementary",
+    "contentinfo",
+    "dialog",
+    "form",
+    "grid",
+    "gridcell",
+    "group",
+    "heading",
+    "img",
+    "link",
+    "list",
+    "listbox",
+    "listitem",
+    "log",
+    "main",
+    "menu",
+    "menubar",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "meter",
+    "navigation",
+    "none",
+    "note",
+    "option",
+    "presentation",
+    "progressbar",
+    "radio",
+    "radiogroup",
+    "region",
+    "row",
+    "rowgroup",
+    "rowheader",
+    "search",
+    "searchbox",
+    "separator",
+    "slider",
+    "spinbutton",
+    "status",
+    "switch",
+    "tab",
+    "table",
+    "tablist",
+    "tabpanel",
+    "textbox",
+    "tooltip",
+    "tree",
+    "treeitem",
+];
+
+/// Returns `true` if `role` is in the closed ARIA role vocabulary.
+pub fn is_valid_aria_role(role: &str) -> bool {
+    ALLOWED_ARIA_ROLES.contains(&role)
+}
+
+/// Returns `true` if `tag` is a natively interactive HTML element.
+pub fn is_interactive_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "button" | "input" | "select" | "textarea" | "summary" | "details" | "option"
+    ) || tag.eq_ignore_ascii_case("a")
+        || tag.eq_ignore_ascii_case("button")
+        || tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("textarea")
+        || tag.eq_ignore_ascii_case("summary")
+        || tag.eq_ignore_ascii_case("details")
+        || tag.eq_ignore_ascii_case("option")
+}
+
+/// Returns `Some(1..=6)` if `tag` is an HTML heading (`h1`..`h6`).
+pub fn heading_level(tag: &str) -> Option<u8> {
+    if tag.len() == 2 && tag.as_bytes()[0].eq_ignore_ascii_case(&b'h') {
+        let digit = tag.as_bytes()[1];
+        if (b'1'..=b'6').contains(&digit) {
+            return Some(digit - b'0');
+        }
+    }
+    None
+}
+
+/// Returns `true` if `tag` is a labelable HTML form control (`input`, `select`, `textarea`).
+pub fn is_form_control_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("input")
+        || tag.eq_ignore_ascii_case("select")
+        || tag.eq_ignore_ascii_case("textarea")
+}
+
+/// Validates a static value for an admitted `aria-*` attribute against closed ARIA value domains.
+pub fn aria_attr_accepts_value(name: &str, value: &str) -> bool {
+    let Some(suffix) = name.strip_prefix("aria-") else {
+        return false;
+    };
+    if !ARIA_ATTR_SUFFIXES.contains(&suffix) {
+        return false;
+    }
+    match suffix {
+        "atomic" | "busy" | "disabled" | "expanded" | "hidden" | "modal" | "multiselectable"
+        | "readonly" | "required" | "selected" => matches!(value, "true" | "false"),
+        "checked" | "pressed" => matches!(value, "true" | "false" | "mixed"),
+        "live" => matches!(value, "off" | "polite" | "assertive"),
+        "orientation" => matches!(value, "horizontal" | "vertical"),
+        "autocomplete" => matches!(value, "none" | "inline" | "list" | "both"),
+        "haspopup" => matches!(
+            value,
+            "false" | "true" | "menu" | "listbox" | "tree" | "grid" | "dialog"
+        ),
+        "sort" => matches!(value, "none" | "ascending" | "descending" | "other"),
+        "current" => matches!(
+            value,
+            "false" | "page" | "step" | "location" | "date" | "time" | "true"
+        ),
+        "invalid" => matches!(value, "false" | "true" | "grammar" | "spelling"),
+        "relevant" => {
+            !value.is_empty()
+                && value
+                    .split_whitespace()
+                    .all(|tok| matches!(tok, "additions" | "removals" | "text" | "all"))
+        }
+        "level" | "colcount" | "colindex" | "colspan" | "posinset" | "rowcount" | "rowindex"
+        | "rowspan" | "setsize" => value.parse::<i32>().is_ok_and(|n| n >= -1),
+        "valuemax" | "valuemin" | "valuenow" => value.parse::<f64>().is_ok_and(f64::is_finite),
+        "activedescendant" | "controls" | "describedby" | "details" | "errormessage"
+        | "labelledby" | "owns" => {
+            !value.is_empty() && value.split_whitespace().all(is_ascii_ident)
+        }
+        "label" | "description" | "keyshortcuts" | "placeholder" | "roledescription"
+        | "valuetext" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `role` conflicts with the native HTML semantics of `tag`.
+pub fn role_conflicts_with_native_tag(tag: &str, input_type: Option<&str>, role: &str) -> bool {
+    if !is_valid_aria_role(role) {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("button") {
+        return !matches!(
+            role,
+            "button"
+                | "checkbox"
+                | "combobox"
+                | "gridcell"
+                | "link"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "radio"
+                | "separator"
+                | "slider"
+                | "switch"
+                | "tab"
+                | "treeitem"
+        );
+    }
+    if tag.eq_ignore_ascii_case("a") {
+        return !matches!(
+            role,
+            "link"
+                | "button"
+                | "checkbox"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "radio"
+                | "switch"
+                | "tab"
+                | "treeitem"
+        );
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let ty = input_type.unwrap_or("text");
+        return match ty {
+            "checkbox" => !matches!(role, "checkbox" | "switch" | "menuitemcheckbox" | "option"),
+            "radio" => !matches!(role, "radio" | "menuitemradio"),
+            "range" => role != "slider",
+            "number" => role != "spinbutton",
+            _ => !matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton"),
+        };
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        return role != "textbox";
+    }
+    if tag.eq_ignore_ascii_case("select") {
+        return !matches!(role, "combobox" | "listbox" | "menu");
+    }
+    if tag.eq_ignore_ascii_case("dialog") {
+        return !matches!(role, "dialog" | "alertdialog");
+    }
+    if tag.eq_ignore_ascii_case("table") {
+        return !matches!(role, "table" | "grid" | "presentation" | "none");
+    }
+    if tag.eq_ignore_ascii_case("main") {
+        return role != "main";
+    }
+    if tag.eq_ignore_ascii_case("nav") {
+        return !matches!(
+            role,
+            "navigation" | "menu" | "menubar" | "tablist" | "none" | "presentation"
+        );
+    }
+    if heading_level(tag).is_some() {
+        return !matches!(role, "heading" | "tab" | "presentation" | "none");
+    }
+    false
+}
+
 /// Checks whether `name` is a valid `aria-*` attribute in the closed ARIA subset.
 pub fn is_allowed_aria_attr(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("aria-") else {
         return false;
     };
-    matches!(
-        suffix,
-        "activedescendant"
-            | "atomic"
-            | "autocomplete"
-            | "busy"
-            | "checked"
-            | "colcount"
-            | "colindex"
-            | "colspan"
-            | "controls"
-            | "current"
-            | "describedby"
-            | "description"
-            | "details"
-            | "disabled"
-            | "errormessage"
-            | "expanded"
-            | "haspopup"
-            | "hidden"
-            | "invalid"
-            | "keyshortcuts"
-            | "label"
-            | "labelledby"
-            | "level"
-            | "live"
-            | "modal"
-            | "multiselectable"
-            | "orientation"
-            | "owns"
-            | "placeholder"
-            | "posinset"
-            | "pressed"
-            | "readonly"
-            | "relevant"
-            | "required"
-            | "roledescription"
-            | "rowcount"
-            | "rowindex"
-            | "rowspan"
-            | "selected"
-            | "setsize"
-            | "sort"
-            | "valuemax"
-            | "valuemin"
-            | "valuenow"
-            | "valuetext"
-    )
+    ARIA_ATTR_SUFFIXES.contains(&suffix)
 }
 
 /// Checks whether `name` is a safe non-reserved `data-*` attribute.
@@ -1087,6 +1334,12 @@ pub fn validate_attr(
             Err(VocabError::ReservedAttr)
         };
     }
+    if name.eq_ignore_ascii_case("data-w-s") {
+        if !is_scope_token_attr(name) || !is_safe_scope_token_value(value) {
+            return Err(VocabError::ReservedAttr);
+        }
+        return Ok(());
+    }
     if name.eq_ignore_ascii_case("style") {
         if !matches!(ctx, AttrContext::WfrmPatch) {
             return Err(VocabError::UnsafeStyle);
@@ -1121,6 +1374,29 @@ pub fn validate_attr(
         return Err(VocabError::UnsafeSvgUrlRef);
     }
     Ok(())
+}
+
+pub mod external;
+pub mod host;
+pub mod layout;
+
+/// Ordered native DOM payloads following the DomEvent tag and listener ID.
+/// Both writers expand this list. Keep the actor decoder independent so
+/// a round trip also checks the order and field types against the reader.
+#[macro_export]
+macro_rules! dom_event_payloads {
+    ($emit:ident) => {
+        $emit! {
+            0 None { mods: u8 }
+            1 Input { value: str, checked: bool, number: optional_f64 }
+            2 Key { key: str, code: str, mods: u8, repeat: bool, composing: bool,
+                    value: str, time_stamp: f64 }
+            3 Pointer { mods: u8, x: f64, y: f64, button: i32, buttons: u32, pointer_id: i32 }
+            4 Toggle { open: bool }
+            5 Cancel { reason: str }
+            6 Json { json: str }
+        }
+    };
 }
 
 #[cfg(test)]
@@ -1664,5 +1940,88 @@ mod tests {
                 Err(VocabError::AttrValueTooLong)
             );
         }
+    }
+
+    #[test]
+    fn controlled_scope_token_attr_validates_strictly_while_preserving_wodget_protections() {
+        for ctx in [
+            AttrContext::CompilerStatic,
+            AttrContext::SsrSerialize,
+            AttrContext::SsrAdopt,
+            AttrContext::WfrmPatch,
+        ] {
+            assert_eq!(
+                validate_attr("article", false, "data-w-s", "s4b91e0a2c7", ctx),
+                Ok(())
+            );
+            assert_eq!(
+                validate_attr("svg", true, "data-w-s", "s0123abcd_9-a", ctx),
+                Ok(())
+            );
+            for bad in [
+                "",
+                "UPPERCASE",
+                "-starts-dash",
+                "bad value",
+                "bad!token",
+                "s123456789012345678901234567890123",
+            ] {
+                assert!(
+                    !is_safe_scope_token_value(bad),
+                    "expected unsafe scope token: {bad:?}"
+                );
+                assert_eq!(
+                    validate_attr("div", false, "data-w-s", bad, ctx),
+                    Err(VocabError::ReservedAttr)
+                );
+            }
+            assert_eq!(
+                validate_attr("div", false, "DATA-W-S", "s4b91e0a2c7", ctx),
+                Err(VocabError::ReservedAttr)
+            );
+            assert_eq!(
+                validate_attr("div", false, "data-wodget-slot", "s1", ctx),
+                Err(VocabError::ReservedAttr)
+            );
+        }
+    }
+
+    #[test]
+    fn aria_vocab_helpers_validate_roles_values_and_native_conflicts() {
+        assert!(is_valid_aria_role("dialog"));
+        assert!(is_valid_aria_role("tree"));
+        assert!(is_valid_aria_role("treeitem"));
+        assert!(!is_valid_aria_role("not-a-role"));
+
+        assert!(aria_attr_accepts_value("aria-expanded", "true"));
+        assert!(aria_attr_accepts_value("aria-expanded", "false"));
+        assert!(!aria_attr_accepts_value("aria-expanded", "maybe"));
+        assert!(aria_attr_accepts_value("aria-live", "polite"));
+        assert!(aria_attr_accepts_value("aria-live", "assertive"));
+        assert!(!aria_attr_accepts_value("aria-live", "loud"));
+        assert!(aria_attr_accepts_value("aria-level", "2"));
+        assert!(!aria_attr_accepts_value("aria-level", "abc"));
+        assert!(aria_attr_accepts_value("aria-controls", "panel-1"));
+        assert!(!aria_attr_accepts_value("aria-unknown", "true"));
+
+        assert!(!role_conflicts_with_native_tag("button", None, "tab"));
+        assert!(role_conflicts_with_native_tag("button", None, "heading"));
+        assert!(role_conflicts_with_native_tag("a", None, "textbox"));
+        assert!(role_conflicts_with_native_tag(
+            "input",
+            Some("checkbox"),
+            "button"
+        ));
+        assert!(!role_conflicts_with_native_tag(
+            "input",
+            Some("checkbox"),
+            "switch"
+        ));
+        assert!(role_conflicts_with_native_tag("h1", None, "button"));
+        assert_eq!(heading_level("h1"), Some(1));
+        assert_eq!(heading_level("H6"), Some(6));
+        assert_eq!(heading_level("h7"), None);
+        assert!(is_interactive_html_tag("button"));
+        assert!(!is_interactive_html_tag("div"));
     }
 }

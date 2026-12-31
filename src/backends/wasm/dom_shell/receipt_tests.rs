@@ -2,7 +2,7 @@ use super::super::{DomShellFeatures, emit_for, emit_for_unminified};
 
 #[test]
 fn receipt_follows_delivery_and_precedes_dispatch() {
-    let source = super::MOUNT_HYDRATE_MID;
+    let source = super::super::legacy::MOUNT_HYDRATE_MID;
     let delivery = source.find("res.rc !== 0").unwrap();
     let consumed = source
         .find("consumed.push(")
@@ -168,7 +168,6 @@ fn f2_strict_hydration_hold_defers_activations_gates_ingress_and_cleans_up() {
         "if (confirmReplay) strictHydrationHold = true;",
         "flushSwaps(!confirmReplay);",
         "hydratedCount !== actorSlots.length",
-        "const pending = deferredEffects.length + hydrateEffects.length;",
         "try { shellDomAbort.abort(); } catch {}",
         "removeAllDomListeners(slot.nodes, slot.listeners);",
         "removeAllDomListeners(nodes, listeners);",
@@ -180,6 +179,16 @@ fn f2_strict_hydration_hold_defers_activations_gates_ingress_and_cleans_up() {
             "F2 strict hydration guard missing `{required}`"
         );
     }
+
+    let legacy_ssr_src = emit_for_unminified(DomShellFeatures {
+        has_hydration: true,
+        has_per_actor_isolation: false,
+        ..DomShellFeatures::default()
+    });
+    assert!(
+        legacy_ssr_src.contains("const pending = deferredEffects.length + hydrateEffects.length;"),
+        "legacy SSR shell must compute receipt.pending across deferred + hydrate effects"
+    );
 
     assert!(
         min_src.contains("SSR replay not confirmed")
@@ -194,6 +203,11 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
     let src = emit_for_unminified(features);
     let min_src = emit_for(features);
 
+    let legacy_ssr_src = emit_for_unminified(DomShellFeatures {
+        has_hydration: true,
+        has_per_actor_isolation: false,
+        ..DomShellFeatures::default()
+    });
     // F5 / Finding 4 strict Option A + Option B single-scan replay validation guards
     for required in [
         "const STRICT_EFFECT_KEYS = new Set(",
@@ -207,7 +221,6 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
         "function validateStrictReplayEffectEntry(entry, expectedActorIdx = null)",
         "function validateStrictReplayStoreUpdate(su, actorIdx)",
         "unexpected per-actor replay envelope",
-        "strict replay batch must be a JSON array",
         "duplicate per-actor replay envelope",
         "unsupported per-actor replay schema_version",
         "per-actor replay actor_name mismatch",
@@ -223,6 +236,10 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
             "F5 strict replay validation missing `{required}`"
         );
     }
+    assert!(
+        legacy_ssr_src.contains("strict replay batch must be a JSON array"),
+        "legacy SSR shell must enforce strict replay JSON array validation"
+    );
 
     // O(1) deferred cancellation lookup in core.rs and hydrate.rs (no backward linear scan)
     assert!(
@@ -231,7 +248,8 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
             && src.contains("const deferredTimers = new Map();")
             && src
                 .contains("activeEffects.delete(ef.localId) || deferredTimers.delete(ef.localId)")
-            && src.contains("!activeEffects.delete(ef.id) && !deferredTimers.delete(ef.id)"),
+            && legacy_ssr_src
+                .contains("!activeEffects.delete(ef.id) && !deferredTimers.delete(ef.id)"),
         "O(1) Map-indexed deferred cancellation lookup must replace linear scans"
     );
     assert!(
@@ -251,7 +269,7 @@ fn f5_strict_replay_validation_and_o1_deferred_cancellation_lookup() {
 fn strict_hydration_drains_prehydrate_journal_after_preload_and_before_flush_listeners() {
     for (label, source) in [
         ("per-actor", super::MOUNT_HYDRATE_PER_ACTOR),
-        ("shared", super::MOUNT_HYDRATE_MID),
+        ("shared", super::super::legacy::MOUNT_HYDRATE_MID),
     ] {
         let confirm = source
             .find("confirmReplay(receipt)")

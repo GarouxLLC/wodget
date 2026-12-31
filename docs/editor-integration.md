@@ -196,6 +196,22 @@ Common CLI flags for `wodget mcp`:
 - `--readonly` — disables mutating tool modes (`apply_quick_fix`, `format_source(write: true)`, `rename_symbol` writes); read and `dry_run` tools remain available.
 - `--enable-browser-preview` — opt-in flag exposing `verify_synthetic_preview` against local synthetic fixtures only (disabled by default to keep deterministic checks isolated from browser IO).
 
+### Looking up language calls
+
+Use LSP completion for builtin names in the active profile and hover over a
+call to see its signature. For example, `map_indexed` binds an item and an
+index. An imported alias with that spelling resolves to the imported symbol.
+Use `map(xs, x => trim(x))` for inline callbacks. Spaces distinguish
+subtraction in `n - 1` from reading a name such as `n-1`.
+
+MCP clients can read `wodget://docs/builtins` through `resources/read`.
+The JSON response has `schema_version: 1` and a `calls` array. Each entry
+includes the signature, minimum and maximum argument counts, callback shape
+(`ordinary`, `single`, `pair` or `fold`), available profiles and reservation
+rules. A callback occupies one argument. The list describes free calls.
+Constructors and associated methods depend on the declared type. Check the
+whole program for overloads, required capabilities and host support.
+
 ### Client Behavior & Recovery Notes
 
 - **Targeted quick fixes (`diagnostic_id`) & explicit entrypoints (`entry`):** `diagnose` returns a snapshot-bound `diagnostic_id` on every diagnostic alongside `semantic_checks_run` and `checks_skipped`. `apply_quick_fix` requires `fix_index` plus either a nonempty `diagnostic_id` (with optional corroborating `file`/`diagnostic_code`) or both nonempty `file` and `diagnostic_code`; incomplete or empty selectors fail with `INVALID_SELECTOR`, stale IDs fail with `STALE_DIAGNOSTIC`, and multi-match legacy pairs fail with `AMBIGUOUS_DIAGNOSTIC`. When diagnosing a non-default entrypoint with `diagnose({ entry })`, pass the same request-local `entry` to `apply_quick_fix({ entry, diagnostic_id, fix_index, dry_run })` so selector validation, preview, write, and post-write diagnostics match that entrypoint without changing the workspace default. Diagnostic IDs generated under transient overlays (`files_overlay`, `policy_overlay`, `contract_overlay`) are bound to those speculative overlays and are rejected against disk-backed `apply_quick_fix` rather than implicitly persisting speculative buffers.

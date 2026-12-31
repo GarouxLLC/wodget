@@ -2081,7 +2081,7 @@ impl<'a> Resolver<'a> {
         context: Option<&ast::Type>,
     ) -> Result<Expr, Diagnostic> {
         if !source.type_arguments.is_empty()
-            && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "document_outline" || n == "decode_json") && !self.program.functions.iter().any(|f| &f.name == n))
+            && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "decode_json") && !self.program.functions.iter().any(|f| &f.name == n))
         {
             return Err(error(
                 "GENERIC",
@@ -2117,7 +2117,7 @@ impl<'a> Resolver<'a> {
             ));
         }
         self.collection_feature |= matches!(&value.kind, ExprKind::PairTransform { .. })
-            || matches!(&value.kind, ExprKind::Call(n, args) if n.starts_with("$join:") || n == "document_outline" || n == "document_range_valid" || n == "item_at" || n == "drop" || (n == "split" && args[0].ty != ast::Type::Text));
+            || matches!(&value.kind, ExprKind::Call(n, args) if n.starts_with("$join:") || n == "item_at" || n == "drop" || (n == "split" && args[0].ty != ast::Type::Text));
         for origin in &source.origins {
             if !value.origins.contains(origin) {
                 value.origins.push(origin.clone());
@@ -2351,6 +2351,13 @@ impl<'a> Resolver<'a> {
                 )
             }
             A::List(items) | A::Call(_, items) => {
+                // Parsed callbacks have dedicated AST forms. Resolve declarations
+                // before diagnosing calls such as map(xs, trim).
+                if let A::Call(name, _) = &source.kind
+                    && let Some(diagnostic) = missing_callback(self.program, name, span)
+                {
+                    return Err(diagnostic);
+                }
                 let mut out = vec![];
                 let (call_all_fmt, callee_summary) = match &source.kind {
                     A::Call(name, _) => {
@@ -3134,17 +3141,19 @@ impl<'a> Resolver<'a> {
                             }
                             Type::Anchor
                         }
-                        ("range_anchor" | "key_anchor" | "selection_anchor", _) => {
+                        ("range_anchor" | "key_anchor", _) => {
                             return Err(error(
                                 "TYPE",
                                 format!(
-                                    "{name} requires {}; editor hosts support selection_anchor(editor)",
-                                    if name == "selection_anchor" {
-                                        "one element_ref<editor>"
-                                    } else {
-                                        "an element_ref<reader> and one target"
-                                    }
+                                    "{name} requires a retired reader adapter. Use an element reference. Registered editor hosts support selection_anchor(editor)"
                                 ),
+                                span,
+                            ));
+                        }
+                        ("selection_anchor", _) => {
+                            return Err(error(
+                                "TYPE",
+                                "selection_anchor requires one element_ref<editor> in web-uix-1",
                                 span,
                             ));
                         }
@@ -3163,7 +3172,15 @@ impl<'a> Resolver<'a> {
                         _ => {
                             return Err(error(
                                 "TYPE",
-                                format!("unknown function or invalid arguments: {name}"),
+                                super::calls::lookup(name).map_or_else(
+                                    || format!("unknown function or invalid arguments: {name}"),
+                                    |call| {
+                                        format!(
+                                            "invalid arguments for {name}, expected {}",
+                                            call.signature
+                                        )
+                                    },
+                                ),
                                 span,
                             ));
                         }
@@ -3282,11 +3299,15 @@ impl<'a> Resolver<'a> {
                         ast::Type::Asset(asset.kind),
                     )
                 } else {
-                    return Err(error(
-                        "UNKNOWN_STATE",
-                        format!("unknown local or computed field {}.{name}", self.actor.name),
-                        span,
-                    ));
+                    let mut message =
+                        format!("unknown local or computed field {}.{name}", self.actor.name);
+                    if let Some((left, right)) = name.rsplit_once('-')
+                        && !left.is_empty()
+                        && !right.is_empty()
+                    {
+                        message.push_str(&format!(". Hyphens are part of a name. For subtraction use spaces: {left} - {right}"));
+                    }
+                    return Err(error("UNKNOWN_STATE", message, span));
                 }
             }
             A::Data(store, field) => {
@@ -3614,6 +3635,21 @@ impl<'a> Resolver<'a> {
                     .as_ref()
                     .map(|e| self.expression_at(e, depth + 1))
                     .transpose()?;
+                if self
+                    .program
+                    .functions
+                    .iter()
+                    .any(|f| f.name == name.as_str())
+                    || self.program.scalars.contains_key(name.as_str())
+                {
+                    return Err(error(
+                        "TYPE",
+                        format!(
+                            "{name} resolves to a declaration and cannot take an inline callback"
+                        ),
+                        span,
+                    ));
+                }
                 let second_type = match (name.as_str(), &other) {
                     ("map_indexed", None) => Type::Number,
                     ("zip_with", Some(other)) => {
@@ -4762,6 +4798,10 @@ impl<'a> Resolver<'a> {
                 }
             }
             A::Call(name, args) => {
+                if let Some(diagnostic) = missing_callback(self.program, name, span) {
+                    push_resolver_diag(diagnostics, diagnostic);
+                    return error_expr(span);
+                }
                 if let Some(function) = self.program.functions.iter().find(|f| &f.name == name) {
                     let result_ty = function.result.clone();
                     let params = function.parameters.clone();
@@ -5128,68 +5168,24 @@ fn push_resolver_diag(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic)
     diagnostics.push(diagnostic);
 }
 
+fn missing_callback(program: &ast::Program, name: &str, span: ast::Span) -> Option<Diagnostic> {
+    let call = super::calls::lookup(name)?;
+    if call.callback == super::calls::Callback::Ordinary
+        || program.functions.iter().any(|f| f.name == name)
+        || program.scalars.contains_key(name)
+    {
+        return None;
+    }
+    Some(error(
+        "TYPE",
+        format!("expected an inline callback: {}", call.signature),
+        span,
+    ))
+}
+
 fn is_known_builtin_call(program: &ast::Program, name: &str) -> bool {
-    super::formatting::is_formatting_call(program, name)
-        || crate::forms::language::BUILTINS.contains(&name)
+    super::calls::lookup(name).is_some_and(|call| call.available(program.native_profile))
         || crate::values::scalar(program, &ast::Type::Record(name.into())).is_some()
-        || matches!(
-            name,
-            "changes"
-                | "patch_empty"
-                | "number"
-                | "exact_number"
-                | "approx_number"
-                | "bool"
-                | "trunc"
-                | "to_fixed"
-                | "try_text"
-                | "epoch_ms"
-                | "date_parts"
-                | "format_radix"
-                | "code_point_at"
-                | "from_code_point"
-                | "decode_json"
-                | "checked_add"
-                | "compare"
-                | "trim"
-                | "lower_ascii"
-                | "upper_ascii"
-                | "join"
-                | "split"
-                | "substring"
-                | "take"
-                | "drop"
-                | "item_at"
-                | "chunk"
-                | "value_or"
-                | "reverse"
-                | "flatten"
-                | "append"
-                | "round"
-                | "abs"
-                | "floor"
-                | "ceil"
-                | "sqrt"
-                | "log"
-                | "log10"
-                | "exp"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "min"
-                | "max"
-                | "pow"
-                | "atan2"
-                | "clamp"
-                | "pi"
-                | "has_value"
-                | "selection_anchor"
-                | "range_anchor"
-                | "key_anchor"
-                | "contains"
-                | "text"
-                | "length"
-        )
 }
 
 #[cfg(test)]

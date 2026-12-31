@@ -84,7 +84,7 @@ impl<'a> Validator<'a> {
                 || super::builtins::reserved_for(p, name)
                 || this.records.contains_key(name.as_str())
                 || this.builtins.contains(name)
-                || super::modules::BUILTINS.contains(&name.as_str())
+                || super::modules::reserved_name(name)
                 || p.functions.iter().any(|f| &f.name == name)
             {
                 return Err(error("TYPE", "invalid or shadowed scalar type")

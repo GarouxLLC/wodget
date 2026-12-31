@@ -15,6 +15,7 @@ pub(crate) fn roles() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "menuitemcheckbox",
                 "menuitemradio",
                 "option",
+                "treeitem",
             ][..],
         ),
         ("input:text", &["textbox", "searchbox", "combobox"][..]),
@@ -27,7 +28,7 @@ pub(crate) fn roles() -> BTreeMap<&'static str, &'static [&'static str]> {
         ("option", &["option"][..]),
         ("progress", &["progressbar"][..]),
         ("meter", &["meter"][..]),
-        ("dialog", &["dialog"][..]),
+        ("dialog", &["dialog", "alertdialog"][..]),
         ("table", &["table", "grid"][..]),
         ("tr", &["row"][..]),
         ("th", &["columnheader", "rowheader"][..]),
@@ -47,7 +48,10 @@ pub(crate) fn states() -> BTreeMap<&'static str, &'static [&'static str]> {
             ][..],
         ),
         ("aria-pressed", &["button"][..]),
-        ("aria-selected", &["option", "tab", "row", "gridcell"][..]),
+        (
+            "aria-selected",
+            &["option", "tab", "row", "gridcell", "treeitem"][..],
+        ),
         (
             "aria-expanded",
             &[
@@ -58,6 +62,7 @@ pub(crate) fn states() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "menuitemcheckbox",
                 "menuitemradio",
                 "tab",
+                "treeitem",
             ][..],
         ),
         (
@@ -65,7 +70,10 @@ pub(crate) fn states() -> BTreeMap<&'static str, &'static [&'static str]> {
             &["combobox", "textbox", "searchbox"][..],
         ),
         ("aria-sort", &["columnheader", "rowheader"][..]),
-        ("aria-multiselectable", &["listbox", "grid", "tablist"][..]),
+        (
+            "aria-multiselectable",
+            &["listbox", "grid", "tablist", "tree"][..],
+        ),
         (
             "aria-orientation",
             &[
@@ -76,8 +84,10 @@ pub(crate) fn states() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "radiogroup",
                 "separator",
                 "slider",
+                "tree",
             ][..],
         ),
+        ("aria-modal", &["dialog", "alertdialog"][..]),
         (
             "aria-valuemin",
             &["slider", "spinbutton", "progressbar", "meter", "separator"][..],

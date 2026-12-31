@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use actor_broker_checked::surfaces::{self, MAX_SLOTS, SlotEntry};
 use wodget_dom_vocab::{AttrContext, VocabError};
 
+use crate::host_table::Rows;
 use crate::wire::{
     ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED, ERR_UNINITIALIZED,
     MAX_INPUT_BYTES, MAX_VEC_LEN,
@@ -144,15 +145,12 @@ pub struct TrackedNode {
 /// Per-actor isolated mounts ALWAYS pass a concrete `actor_idx < actor_count`.
 pub const SHARED_MULTI_ACTOR_SENTINEL: u32 = u32::MAX;
 
-/// Per-namespace DOM ownership, opaque-host, and parent->children adjacency tables.
+/// Per-namespace DOM node ownership and parent-to-child adjacency.
 #[derive(Clone, Debug, Default)]
 struct ActorDomNs {
     nodes: BTreeMap<u32, TrackedNode>,
-    opaque_hosts: BTreeSet<u32>,
     /// Direct parent -> children adjacency index for O(|subtree|) `remove_subtree`.
-    children: BTreeMap<u32, BTreeSet<u32>>,
-    /// Direct child counts per parent for O(1) `has_any_child`.
-    child_counts: BTreeMap<u32, u32>,
+    children: Rows<u32, BTreeSet<u32>>,
     /// True once `broker_adopt_subtree` has committed adopted nodes in this namespace.
     has_adopted: bool,
 }
@@ -170,9 +168,8 @@ pub struct DomBrokerState {
     live_actors: Vec<bool>,
     slots: Vec<SlotEntry>,
     slot_name_to_idx: BTreeMap<String, usize>,
-    namespaces: BTreeMap<u32, ActorDomNs>,
+    namespaces: Rows<u32, ActorDomNs>,
     total_nodes: usize,
-    total_opaque_hosts: usize,
 }
 
 impl DomBrokerState {
@@ -209,10 +206,32 @@ impl DomBrokerState {
             live_actors: vec![true; input.actor_count],
             slots: slot_entries,
             slot_name_to_idx,
-            namespaces: BTreeMap::new(),
+            namespaces: Default::default(),
             total_nodes: 0,
-            total_opaque_hosts: 0,
         })
+    }
+
+    /// Stage an isolated actor in an empty namespace. Carry the mount's
+    /// existing totals through validation without cloning sibling DOMs.
+    pub(crate) fn adoption_base(&self, actor: u32) -> Result<Self, i32> {
+        if !self.is_actor_live(actor as usize) || self.namespaces.contains_key(&actor) {
+            return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+        }
+        Ok(Self {
+            actor_count: self.actor_count,
+            live_actors: self.live_actors.clone(),
+            slots: self.slots.clone(),
+            slot_name_to_idx: self.slot_name_to_idx.clone(),
+            namespaces: Default::default(),
+            total_nodes: self.total_nodes,
+        })
+    }
+
+    pub(crate) fn publish_adoption(&mut self, actor: u32, mut provisional: Self) {
+        if let Some(ns) = provisional.namespaces.remove(&actor) {
+            self.total_nodes += ns.nodes.len();
+            self.namespaces.insert(actor, ns);
+        }
     }
 
     pub fn actor_count(&self) -> usize {
@@ -239,7 +258,6 @@ impl DomBrokerState {
         if actor_idx == SHARED_MULTI_ACTOR_SENTINEL {
             self.namespaces.clear();
             self.total_nodes = 0;
-            self.total_opaque_hosts = 0;
             return STATUS_ADMITTED;
         }
         let Ok(idx) = usize::try_from(actor_idx) else {
@@ -250,9 +268,6 @@ impl DomBrokerState {
         }
         if let Some(removed_ns) = self.namespaces.remove(&actor_idx) {
             self.total_nodes = self.total_nodes.saturating_sub(removed_ns.nodes.len());
-            self.total_opaque_hosts = self
-                .total_opaque_hosts
-                .saturating_sub(removed_ns.opaque_hosts.len());
         }
         if let Some(shared_ns) = self.namespaces.get_mut(&SHARED_MULTI_ACTOR_SENTINEL) {
             let to_remove: Vec<(u32, Option<u32>)> = shared_ns
@@ -266,22 +281,13 @@ impl DomBrokerState {
                 if shared_ns.nodes.remove(&id).is_some() {
                     self.total_nodes = self.total_nodes.saturating_sub(1);
                 }
-                if shared_ns.opaque_hosts.remove(&id) {
-                    self.total_opaque_hosts = self.total_opaque_hosts.saturating_sub(1);
-                }
                 shared_ns.children.remove(&id);
-                shared_ns.child_counts.remove(&id);
                 if let Some(pid) = parent_id
                     && let Some(siblings) = shared_ns.children.get_mut(&pid)
                     && siblings.remove(&id)
+                    && siblings.is_empty()
                 {
-                    if siblings.is_empty() {
-                        shared_ns.children.remove(&pid);
-                        shared_ns.child_counts.remove(&pid);
-                    } else {
-                        let new_count = u32::try_from(siblings.len()).unwrap_or(u32::MAX);
-                        shared_ns.child_counts.insert(pid, new_count);
-                    }
+                    shared_ns.children.remove(&pid);
                 }
             }
             if shared_ns.nodes.is_empty() {
@@ -296,12 +302,18 @@ impl DomBrokerState {
     }
 
     pub fn opaque_host_count(&self) -> usize {
-        self.total_opaque_hosts
+        // Only the diagnostic query needs an aggregate. Live checks use
+        // the node flag directly, including while applying an overlay.
+        self.namespaces
+            .ordered_values()
+            .flat_map(|ns| ns.nodes.values())
+            .filter(|node| node.is_opaque_host)
+            .count()
     }
 
     pub fn get_node(&self, node_id: u32) -> Option<&TrackedNode> {
         self.namespaces
-            .values()
+            .ordered_values()
             .find_map(|ns| ns.nodes.get(&node_id))
     }
 
@@ -311,20 +323,20 @@ impl DomBrokerState {
 
     pub fn is_opaque_host(&self, node_id: u32) -> bool {
         self.namespaces
-            .values()
-            .any(|ns| ns.opaque_hosts.contains(&node_id))
+            .ordered_values()
+            .any(|ns| ns.nodes.get(&node_id).is_some_and(|n| n.is_opaque_host))
     }
 
     pub fn is_opaque_host_in_actor(&self, actor_idx: u32, node_id: u32) -> bool {
-        self.namespaces
-            .get(&actor_idx)
-            .is_some_and(|ns| ns.opaque_hosts.contains(&node_id))
+        self.get_node_in_actor(actor_idx, node_id)
+            .is_some_and(|n| n.is_opaque_host)
     }
 
     pub fn child_count_in_actor(&self, actor_idx: u32, parent_id: u32) -> u32 {
         self.namespaces
             .get(&actor_idx)
-            .and_then(|ns| ns.child_counts.get(&parent_id).copied())
+            .and_then(|ns| ns.children.get(&parent_id))
+            .map(|kids| u32::try_from(kids.len()).unwrap_or(u32::MAX))
             .unwrap_or(0)
     }
 
@@ -344,6 +356,15 @@ impl DomBrokerState {
         }
         let slot_id = u32::try_from(entry.slot_id).ok()?;
         Some((slot_idx, slot_id))
+    }
+
+    /// Resolve the observed slot from the same counted name used by adoption.
+    /// No browser-provided actor index or shared namespace is needed.
+    pub(crate) fn swap_owner(&self, subtree: &[u8]) -> Result<u32, i32> {
+        let name = RawDecoder::new(subtree).read_str(MAX_SLOT_NAME_BYTES)?;
+        self.lookup_slot_by_name(name)
+            .map(|(_, _, actor)| actor)
+            .ok_or(ERR_DOM_DECOY_SLOT)
     }
 
     fn lookup_slot_by_name(&self, slot_name: &str) -> Option<(usize, u32, u32)> {
@@ -391,6 +412,20 @@ impl DomBrokerState {
         bytes: &[u8],
         require_adopted: bool,
     ) -> Result<u32, (i32, u32)> {
+        let frame = self.prepare_frame(actor_idx, bytes, require_adopted, None)?;
+        frame.delta.commit(self);
+        Ok(frame.patch_count)
+    }
+
+    /// Both host protocols run this same validation walk. The optional projection
+    /// is private scratch until the final byte (including telemetry) is admitted.
+    pub(crate) fn prepare_frame(
+        &self,
+        actor_idx: u32,
+        bytes: &[u8],
+        require_adopted: bool,
+        mut projection: Option<&mut crate::host_session::Projection>,
+    ) -> Result<PreparedFrame, (i32, u32)> {
         if bytes.len() > MAX_WFRM_BYTES {
             return Err((ERR_LIMIT_EXCEEDED, 0));
         }
@@ -411,32 +446,62 @@ impl DomBrokerState {
         }
         let patch_count = dec.read_count(MAX_WFRM_PATCHES).map_err(|c| (c, 0))?;
         let mut overlay = StagedDomOverlay::new(self, actor_idx, false);
+        // An immediate-only WASM image cannot request command projection.
+        #[cfg(all(not(feature = "candidate-host"), target_arch = "wasm32"))]
+        if projection.is_some() {
+            return Err((crate::host_wire::ERR_PROTOCOL, 0));
+        }
+        overlay.collect_releases = projection.is_some();
 
         for op_idx in 0..patch_count {
             let idx_u32 = u32::try_from(op_idx).unwrap_or(u32::MAX);
             let op = dec.read_u8().map_err(|c| (c, idx_u32))?;
-            validate_patch_op(actor_idx, op, require_adopted, &mut dec, &mut overlay)
-                .map_err(|code| (code, idx_u32))?;
+            let start = dec.pos;
+            let tail_bytes =
+                validate_patch_op(actor_idx, op, require_adopted, &mut dec, &mut overlay)
+                    .map_err(|code| (code, idx_u32))?;
             if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
                 return Err((ERR_LIMIT_EXCEEDED, idx_u32));
+            }
+            if let Some(p) = projection.as_deref_mut() {
+                p.command(
+                    idx_u32,
+                    op,
+                    start,
+                    &bytes[start..dec.pos],
+                    tail_bytes,
+                    &overlay.releases,
+                )
+                .map_err(|code| (code, idx_u32))?;
+                overlay.releases.clear();
             }
         }
 
         // Structurally validate effects and telemetry + enforce zero trailing bytes.
         let effect_count = dec.read_count(MAX_VEC_LEN).map_err(|c| (c, 0))?;
+        let effect_start = dec.pos;
         for ef_idx in 0..effect_count {
             let idx_u32 = u32::try_from(ef_idx).unwrap_or(u32::MAX);
-            validate_effect_intent(actor_idx, self, &mut dec).map_err(|c| (c, idx_u32))?;
+            let live = projection.as_deref_mut().filter(|p| p.csr);
+            validate_effect_intent(actor_idx, self, &mut dec, live).map_err(|c| (c, idx_u32))?;
         }
-        // 7 u32 telemetry counters.
-        for _ in 0..7 {
-            dec.read_u32().map_err(|c| (c, 0))?;
-        }
-        dec.finish().map_err(|c| (c, 0))?;
+        let effect_end = dec.pos;
+        let telemetry = dec.finish_frame().map_err(|c| (c, 0))?;
 
-        let delta = overlay.into_delta();
-        delta.commit(self);
-        Ok(u32::try_from(patch_count).unwrap_or(u32::MAX))
+        let mut intents = Vec::new();
+        if projection.is_some_and(|p| !p.csr) {
+            intents
+                .try_reserve_exact(effect_end - effect_start)
+                .map_err(|_| (ERR_LIMIT_EXCEEDED, 0))?;
+            intents.extend_from_slice(&bytes[effect_start..effect_end]);
+        }
+        Ok(PreparedFrame {
+            delta: overlay.into_delta(),
+            patch_count: patch_count as u32,
+            effect_count: effect_count as u32,
+            intents,
+            telemetry,
+        })
     }
 
     /// Validates an SSR walked slot subtree atomically against closed DOM vocabulary,
@@ -609,9 +674,6 @@ impl DomBrokerState {
                 is_opaque_host: is_opaque,
                 adopted: true,
             });
-            if is_opaque {
-                overlay.mark_opaque(node_id);
-            }
             subtree_ids.insert(node_id);
             if overlay.estimated_live_nodes() > MAX_TRACKED_NODES {
                 return Err((ERR_LIMIT_EXCEEDED, idx_u32));
@@ -626,6 +688,8 @@ impl DomBrokerState {
 }
 
 struct StagedDomOverlay<'a> {
+    collect_releases: bool,
+    releases: Vec<u32>,
     base: &'a DomBrokerState,
     base_ns: Option<&'a ActorDomNs>,
     base_total_nodes: usize,
@@ -634,17 +698,16 @@ struct StagedDomOverlay<'a> {
     mark_adopted: bool,
     upserted: BTreeMap<u32, TrackedNode>,
     removed: BTreeSet<u32>,
-    added_opaque: BTreeSet<u32>,
-    removed_opaque: BTreeSet<u32>,
-    added_children: BTreeMap<u32, BTreeSet<u32>>,
-    removed_children: BTreeMap<u32, BTreeSet<u32>>,
-    child_count_override: BTreeMap<u32, u32>,
+    added_children: Rows<u32, BTreeSet<u32>>,
+    removed_children: Rows<u32, BTreeSet<u32>>,
     cleared_parents: BTreeSet<u32>,
 }
 
 impl<'a> StagedDomOverlay<'a> {
     fn new(base: &'a DomBrokerState, ns: u32, mark_adopted: bool) -> Self {
         Self {
+            collect_releases: false,
+            releases: Vec::new(),
             base,
             base_ns: base.namespaces.get(&ns),
             base_total_nodes: base.total_nodes,
@@ -653,11 +716,8 @@ impl<'a> StagedDomOverlay<'a> {
             mark_adopted,
             upserted: BTreeMap::new(),
             removed: BTreeSet::new(),
-            added_opaque: BTreeSet::new(),
-            removed_opaque: BTreeSet::new(),
-            added_children: BTreeMap::new(),
-            removed_children: BTreeMap::new(),
-            child_count_override: BTreeMap::new(),
+            added_children: Rows::default(),
+            removed_children: Rows::default(),
             cleared_parents: BTreeSet::new(),
         }
     }
@@ -675,18 +735,6 @@ impl<'a> StagedDomOverlay<'a> {
             return Some(n);
         }
         self.base_ns?.nodes.get(&node_id)
-    }
-
-    fn child_count(&self, parent_id: u32) -> u32 {
-        if let Some(&c) = self.child_count_override.get(&parent_id) {
-            return c;
-        }
-        if self.cleared_parents.contains(&parent_id) {
-            return 0;
-        }
-        self.base_ns
-            .and_then(|ns| ns.child_counts.get(&parent_id).copied())
-            .unwrap_or(0)
     }
 
     fn has_live_child_edge(&self, parent_id: u32, child_id: u32) -> bool {
@@ -721,14 +769,8 @@ impl<'a> StagedDomOverlay<'a> {
             .get_mut(&parent_id)
             .is_some_and(|s| s.remove(&child_id));
         if !restored_from_removed {
-            self.added_children
-                .entry(parent_id)
-                .or_default()
-                .insert(child_id);
+            self.added_children.or_default(parent_id).insert(child_id);
         }
-        let cur = self.child_count(parent_id);
-        self.child_count_override
-            .insert(parent_id, cur.saturating_add(1));
     }
 
     fn detach_child(&mut self, parent_id: u32, child_id: u32) {
@@ -740,14 +782,8 @@ impl<'a> StagedDomOverlay<'a> {
             .get_mut(&parent_id)
             .is_some_and(|s| s.remove(&child_id));
         if !removed_from_added {
-            self.removed_children
-                .entry(parent_id)
-                .or_default()
-                .insert(child_id);
+            self.removed_children.or_default(parent_id).insert(child_id);
         }
-        let cur = self.child_count(parent_id);
-        self.child_count_override
-            .insert(parent_id, cur.saturating_sub(1));
     }
 
     fn push_live_children(&self, parent_id: u32, out: &mut Vec<u32>) {
@@ -774,7 +810,6 @@ impl<'a> StagedDomOverlay<'a> {
         self.added_children.remove(&parent_id);
         self.removed_children.remove(&parent_id);
         self.cleared_parents.insert(parent_id);
-        self.child_count_override.insert(parent_id, 0);
     }
 
     fn upsert(&mut self, node: TrackedNode) {
@@ -799,34 +834,17 @@ impl<'a> StagedDomOverlay<'a> {
         self.upserted.insert(node_id, node);
     }
 
-    fn mark_opaque(&mut self, node_id: u32) {
-        self.removed_opaque.remove(&node_id);
-        self.added_opaque.insert(node_id);
-    }
-
-    fn is_node_opaque(&self, node_id: u32) -> bool {
-        if self.removed.contains(&node_id) || self.removed_opaque.contains(&node_id) {
-            return false;
-        }
-        if self.added_opaque.contains(&node_id) {
+    fn opaque_path(&self, mut node_id: u32, include_self: bool) -> bool {
+        let mut current = self.get_node(node_id);
+        if include_self && current.is_some_and(|n| n.is_opaque_host) {
             return true;
         }
-        self.base_ns
-            .is_some_and(|ns| ns.opaque_hosts.contains(&node_id))
-    }
-
-    fn has_opaque_ancestor(&self, mut node_id: u32) -> bool {
         for _ in 0..MAX_ANCESTOR_WALK {
-            let Some(node) = self.get_node(node_id) else {
+            let Some(parent_id) = current.and_then(|n| n.parent_id) else {
                 return false;
             };
-            let Some(parent_id) = node.parent_id else {
-                return false;
-            };
-            if self.is_node_opaque(parent_id) {
-                return true;
-            }
-            if parent_id == node_id {
+            current = self.get_node(parent_id);
+            if parent_id == node_id || current.is_some_and(|n| n.is_opaque_host) {
                 return true;
             }
             node_id = parent_id;
@@ -834,8 +852,12 @@ impl<'a> StagedDomOverlay<'a> {
         true
     }
 
+    fn has_opaque_ancestor(&self, node_id: u32) -> bool {
+        self.opaque_path(node_id, false)
+    }
+
     fn is_opaque_or_inside(&self, node_id: u32) -> bool {
-        self.is_node_opaque(node_id) || self.has_opaque_ancestor(node_id)
+        self.opaque_path(node_id, true)
     }
 
     fn is_ancestor_of(&self, candidate_ancestor: u32, mut target: u32) -> bool {
@@ -854,9 +876,29 @@ impl<'a> StagedDomOverlay<'a> {
         true
     }
 
-    /// O(1) child existence check backed by direct `child_counts`.
+    // An attachment either restores a removed base edge or enters the
+    // additions set. A detach cancels an addition before recording a
+    // removal. Consequently removed edges are a subset of the base set.
     fn has_any_child(&self, parent_id: u32) -> bool {
-        self.child_count(parent_id) > 0
+        if self
+            .added_children
+            .get(&parent_id)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return true;
+        }
+        if self.cleared_parents.contains(&parent_id) {
+            return false;
+        }
+        let existing = self
+            .base_ns
+            .and_then(|ns| ns.children.get(&parent_id))
+            .map_or(0, BTreeSet::len);
+        let removed = self
+            .removed_children
+            .get(&parent_id)
+            .map_or(0, BTreeSet::len);
+        existing > removed
     }
 
     /// Iterative DFS over direct `children` adjacency, visiting ONLY nodes
@@ -875,11 +917,12 @@ impl<'a> StagedDomOverlay<'a> {
             self.clear_children_of(cur);
             if self.get_node(cur).is_some() {
                 self.net_node_delta -= 1;
+                if self.collect_releases {
+                    self.releases.push(cur);
+                }
             }
             self.upserted.remove(&cur);
             self.removed.insert(cur);
-            self.added_opaque.remove(&cur);
-            self.removed_opaque.insert(cur);
         }
     }
 
@@ -889,38 +932,39 @@ impl<'a> StagedDomOverlay<'a> {
             mark_adopted: self.mark_adopted,
             upserted: self.upserted,
             removed: self.removed,
-            added_opaque: self.added_opaque,
-            removed_opaque: self.removed_opaque,
             added_children: self.added_children,
             removed_children: self.removed_children,
-            child_count_override: self.child_count_override,
             cleared_parents: self.cleared_parents,
         }
     }
 }
 
-struct StagedDomDelta {
+pub(crate) struct PreparedFrame {
+    pub(crate) delta: StagedDomDelta,
+    pub(crate) patch_count: u32,
+    pub(crate) effect_count: u32,
+    pub(crate) intents: Vec<u8>,
+    pub(crate) telemetry: [u32; 7],
+}
+
+pub(crate) struct StagedDomDelta {
     ns: u32,
     mark_adopted: bool,
     upserted: BTreeMap<u32, TrackedNode>,
     removed: BTreeSet<u32>,
-    added_opaque: BTreeSet<u32>,
-    removed_opaque: BTreeSet<u32>,
-    added_children: BTreeMap<u32, BTreeSet<u32>>,
-    removed_children: BTreeMap<u32, BTreeSet<u32>>,
-    child_count_override: BTreeMap<u32, u32>,
+    added_children: Rows<u32, BTreeSet<u32>>,
+    removed_children: Rows<u32, BTreeSet<u32>>,
     cleared_parents: BTreeSet<u32>,
 }
 
 impl StagedDomDelta {
-    fn commit(self, base: &mut DomBrokerState) {
-        let ns_state = base.namespaces.entry(self.ns).or_default();
+    pub(crate) fn commit(self, base: &mut DomBrokerState) {
+        let ns_state = base.namespaces.or_default(self.ns);
 
         for p in self.cleared_parents {
             ns_state.children.remove(&p);
-            ns_state.child_counts.remove(&p);
         }
-        for (p, rem_kids) in self.removed_children {
+        for (p, rem_kids) in self.removed_children.into_rows() {
             if let Some(kids) = ns_state.children.get_mut(&p) {
                 for cid in rem_kids {
                     kids.remove(&cid);
@@ -930,39 +974,33 @@ impl StagedDomDelta {
                 }
             }
         }
-        for (p, add_kids) in self.added_children {
-            if !add_kids.is_empty() {
-                ns_state.children.entry(p).or_default().extend(add_kids);
-            }
-        }
-        for (p, count) in self.child_count_override {
-            if count == 0 {
-                ns_state.child_counts.remove(&p);
-            } else {
-                ns_state.child_counts.insert(p, count);
+        // Parents are independent. Child order within each set is preserved.
+        let mut additions = self.added_children;
+        if ns_state.children.is_empty() {
+            additions.retain(|_, children| !children.is_empty());
+            ns_state.children = additions;
+        } else {
+            for (p, add_kids) in additions.into_rows() {
+                if !add_kids.is_empty() {
+                    ns_state.children.or_default(p).extend(add_kids);
+                }
             }
         }
         for id in self.removed {
             if ns_state.nodes.remove(&id).is_some() {
                 base.total_nodes = base.total_nodes.saturating_sub(1);
             }
-            if ns_state.opaque_hosts.remove(&id) {
-                base.total_opaque_hosts = base.total_opaque_hosts.saturating_sub(1);
-            }
         }
-        for id in self.removed_opaque {
-            if ns_state.opaque_hosts.remove(&id) {
-                base.total_opaque_hosts = base.total_opaque_hosts.saturating_sub(1);
-            }
-        }
-        for (id, node) in self.upserted {
-            if ns_state.nodes.insert(id, node).is_none() {
-                base.total_nodes = base.total_nodes.saturating_add(1);
-            }
-        }
-        for id in self.added_opaque {
-            if ns_state.opaque_hosts.insert(id) {
-                base.total_opaque_hosts = base.total_opaque_hosts.saturating_add(1);
+        if ns_state.nodes.is_empty() {
+            // Initial mount or replacement. Move the validated tree without
+            // allocating a second set of nodes during publication.
+            base.total_nodes = base.total_nodes.saturating_add(self.upserted.len());
+            ns_state.nodes = self.upserted;
+        } else {
+            for (id, node) in self.upserted {
+                if ns_state.nodes.insert(id, node).is_none() {
+                    base.total_nodes = base.total_nodes.saturating_add(1);
+                }
             }
         }
         if self.mark_adopted {
@@ -994,7 +1032,10 @@ fn validate_patch_op(
     require_adopted: bool,
     dec: &mut RawDecoder<'_>,
     overlay: &mut StagedDomOverlay<'_>,
-) -> Result<(), i32> {
+) -> Result<usize, i32> {
+    // Only these validated final string operands may be referenced from
+    // the host snapshot. Return their byte length to the projector.
+    let mut tail_bytes = 0;
     let is_shared = actor_idx == SHARED_MULTI_ACTOR_SENTINEL;
     match op {
         OP_MOUNT_ROOT => {
@@ -1095,7 +1136,7 @@ fn validate_patch_op(
         }
         OP_CREATE_TEXT => {
             let node_id = dec.read_u32()?;
-            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             if node_id == 0
                 || node_id >= SYNTH_ADOPT_NODE_ID_MIN
                 || overlay.get_node(node_id).is_some()
@@ -1116,7 +1157,7 @@ fn validate_patch_op(
         }
         OP_SET_TEXT => {
             let node_id = dec.read_u32()?;
-            let _text = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
@@ -1134,6 +1175,7 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let name = dec.read_str(wodget_dom_vocab::MAX_ATTR_NAME_BYTES)?;
             let value = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = value.len();
             let Some(node) = overlay.get_node(node_id) else {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             };
@@ -1359,7 +1401,7 @@ fn validate_patch_op(
             let node_id = dec.read_u32()?;
             let operation = dec.read_str(256)?;
             let _listener_id = dec.read_u32()?;
-            let _arg_json = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            tail_bytes = dec.read_str(MAX_WFRM_STR_BYTES)?.len();
             if operation.is_empty() {
                 return Err(ERR_DOM_UNSUPPORTED_OP);
             }
@@ -1379,7 +1421,6 @@ fn validate_patch_op(
             }
             node.is_opaque_host = true;
             overlay.upsert(node);
-            overlay.mark_opaque(node_id);
             Ok(())
         }
         OP_BIND_NODE => {
@@ -1461,7 +1502,7 @@ fn validate_patch_op(
                         ERR_DOM_OWNERSHIP_VIOLATION
                     });
                 }
-                return Ok(());
+                return Ok(0);
             }
             if require_adopted {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
@@ -1479,7 +1520,8 @@ fn validate_patch_op(
             Ok(())
         }
         _ => Err(ERR_DOM_UNSUPPORTED_OP),
-    }
+    }?;
+    Ok(tail_bytes)
 }
 
 fn register_or_verify_root(
@@ -1551,65 +1593,98 @@ fn validate_effect_intent(
     actor_idx: u32,
     base: &DomBrokerState,
     dec: &mut RawDecoder<'_>,
+    live: Option<&mut crate::host_session::Projection>,
 ) -> Result<(), i32> {
-    match dec.read_u8()? {
+    use crate::host_effects::Intent;
+    let tag = dec.read_u8()?;
+    use crate::host_relay::{Relay, Write};
+    if live.as_ref().is_some_and(|p| !p.relay_enabled)
+        && !matches!(tag, EFFECT_CANCEL | EFFECT_TIMER | EFFECT_FETCH)
+    {
+        return Err(ERR_DOM_UNSUPPORTED_OP);
+    }
+    match tag {
         EFFECT_FETCH => {
-            let _effect_id = dec.read_u32()?;
+            let local = dec.read_u32()?;
             let ef_actor = dec.read_u32()?;
             let op_kind = dec.read_u8()?;
-            let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _body = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let op = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let body = dec.read_str(MAX_WFRM_STR_BYTES)?;
             if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
             if op_kind > 3 {
                 return Err(ERR_INVALID_TAG);
             }
-            Ok(())
-        }
-        EFFECT_CANCEL => {
-            let _effect_id = dec.read_u32()?;
-            Ok(())
-        }
-        EFFECT_TIMER => {
-            let _effect_id = dec.read_u32()?;
-            let _delay_ms = dec.read_u32()?;
-            Ok(())
-        }
-        EFFECT_RELAY_STORE => {
-            let ef_actor = dec.read_u32()?;
-            let _cap = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _store = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _field = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if !actor_matches_frame(actor_idx, ef_actor, base) {
-                return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            if let Some(intents) = live {
+                intents.intents.push(Intent::Host {
+                    resume: false,
+                    local,
+                    op_kind,
+                    op: op.to_owned(),
+                    body: body.to_owned(),
+                });
             }
             Ok(())
         }
-        EFFECT_RELAY_STORE_TX => {
+        EFFECT_CANCEL => {
+            let local = dec.read_u32()?;
+            if let Some(intents) = live {
+                intents.intents.push(Intent::Cancel(local));
+            }
+            Ok(())
+        }
+        EFFECT_TIMER => {
+            let local = dec.read_u32()?;
+            let delay = dec.read_u32()?;
+            if let Some(intents) = live {
+                intents.intents.push(Intent::Timer { local, delay });
+            }
+            Ok(())
+        }
+        EFFECT_RELAY_STORE | EFFECT_RELAY_STORE_TX => {
             let ef_actor = dec.read_u32()?;
-            let tx_id = dec.read_u32()?;
-            let _cap = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _store = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _field = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            let _val = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if tx_id == 0 {
+            let tx = if tag == EFFECT_RELAY_STORE_TX {
+                dec.read_u32()?
+            } else {
+                0
+            };
+            let cap = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let store = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let field = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let value = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            if tag == EFFECT_RELAY_STORE_TX && tx == 0 {
                 return Err(ERR_INVALID_TAG);
             }
             if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
             }
+            if let Some(p) = live {
+                p.relays.push(Relay::Write(
+                    tx,
+                    Write {
+                        cap: cap.into(),
+                        store: store.into(),
+                        field: field.into(),
+                        value: value.into(),
+                    },
+                ));
+            }
             Ok(())
         }
         EFFECT_RELAY_INVALIDATE => {
             let ef_actor = dec.read_u32()?;
-            let _op = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            if dec.read_bool()? {
-                let _when = dec.read_str(MAX_WFRM_STR_BYTES)?;
-            }
+            let op = dec.read_str(MAX_WFRM_STR_BYTES)?;
+            let when = if dec.read_bool()? {
+                dec.read_str(MAX_WFRM_STR_BYTES)?
+            } else {
+                ""
+            };
             if !actor_matches_frame(actor_idx, ef_actor, base) {
                 return Err(ERR_DOM_OWNERSHIP_VIOLATION);
+            }
+            if let Some(p) = live {
+                p.relays.push(Relay::Invalidate(op.into(), when.into()));
             }
             Ok(())
         }
@@ -1624,7 +1699,7 @@ fn is_decoy_slot_attr(name: &str) -> bool {
         || name.eq_ignore_ascii_case("data-ifc-actor")
 }
 
-fn is_valid_slot_name(name: &str) -> bool {
+pub(crate) fn is_valid_slot_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SLOT_NAME_BYTES {
         return false;
@@ -1692,11 +1767,20 @@ impl<'a> RawDecoder<'a> {
     }
 
     pub(crate) fn read_u32(&mut self) -> Result<u32, i32> {
-        let end = self.pos.checked_add(4).ok_or(ERR_TRUNCATED)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
-        let arr: [u8; 4] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
-        self.pos = end;
-        Ok(u32::from_le_bytes(arr))
+        let word = self.bytes[self.pos..].first_chunk().ok_or(ERR_TRUNCATED)?;
+        self.pos += 4;
+        Ok(u32::from_le_bytes(*word))
+    }
+
+    /// Telemetry is the entire remaining frame, seven little-endian words.
+    /// A partial eighth word is trailing data too.
+    fn finish_frame(self) -> Result<[u32; 7], i32> {
+        let (words, tail) = self.bytes[self.pos..].as_chunks::<4>();
+        let (counters, extra) = words.split_first_chunk::<7>().ok_or(ERR_TRUNCATED)?;
+        if !extra.is_empty() || !tail.is_empty() {
+            return Err(ERR_TRAILING_BYTES);
+        }
+        Ok(counters.map(u32::from_le_bytes))
     }
 
     pub(crate) fn read_usize(&mut self) -> Result<usize, i32> {

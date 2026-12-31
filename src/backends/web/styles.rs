@@ -12,8 +12,11 @@ pub(crate) mod graphics;
 mod layout;
 mod presentation;
 pub(crate) mod profile;
+pub mod scoped;
 pub(crate) mod selectors;
-mod syntax;
+pub mod strict;
+pub(crate) mod syntax;
+pub mod tokens;
 mod typography;
 pub(crate) fn font_shorthand_family(value: &str) -> Option<&str> {
     typography::family(value)
@@ -22,6 +25,89 @@ pub(crate) fn variable_references(value: &str) -> Result<Vec<String>, Diagnostic
     let mut references = vec![];
     syntax::value(value, 0, &mut references)?;
     Ok(references)
+}
+
+pub(crate) fn balanced_words(value: &str) -> Result<Vec<&str>, Diagnostic> {
+    syntax::words(value)
+}
+
+/// Origin of a CSS custom-property definition across `tokens {}`, ordinary/scoped
+/// `style {}` rules, and typed `@parameter` declarations.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CustomPropertySource {
+    TokenLight,
+    TokenDark,
+    StyleRule,
+    ScopedStyleRule,
+    Parameter { unit: String },
+}
+
+/// Shared custom-property definition used consistently by variable-reference
+/// validation, translate expansion checks, typed-parameter alias propagation,
+/// and `--strict-css` indirection resolution.
+#[derive(Clone, Debug)]
+pub(crate) struct CustomPropertyDef {
+    pub name: String,
+    pub value: String,
+    pub span: crate::ast::Span,
+    pub source: CustomPropertySource,
+}
+
+/// Collects every custom-property definition (case-sensitive) across light and
+/// dark `tokens {}` blocks, ordinary and scoped `style {}` rules, and typed
+/// `@parameter` declarations.
+pub(crate) fn collect_custom_properties(
+    styles: &[Style],
+    tokens: &[crate::ast::TokenBlock],
+) -> Vec<CustomPropertyDef> {
+    let mut defs = Vec::new();
+    for block in tokens {
+        for tok in &block.light {
+            defs.push(CustomPropertyDef {
+                name: tok.name.clone(),
+                value: tok.value.clone(),
+                span: tok.span,
+                source: CustomPropertySource::TokenLight,
+            });
+        }
+        for tok in &block.dark {
+            defs.push(CustomPropertyDef {
+                name: tok.name.clone(),
+                value: tok.value.clone(),
+                span: tok.span,
+                source: CustomPropertySource::TokenDark,
+            });
+        }
+    }
+    for style in styles {
+        if let Some(parameter) = &style.parameter {
+            defs.push(CustomPropertyDef {
+                name: parameter.name.clone(),
+                value: format!("{}{}", parameter.initial, parameter.unit),
+                span: style.selector_span,
+                source: CustomPropertySource::Parameter {
+                    unit: parameter.unit.clone(),
+                },
+            });
+            continue;
+        }
+        let source = if style.scope.is_some() {
+            CustomPropertySource::ScopedStyleRule
+        } else {
+            CustomPropertySource::StyleRule
+        };
+        for (i, (key, value)) in style.properties.iter().enumerate() {
+            if key.starts_with("--") {
+                defs.push(CustomPropertyDef {
+                    name: key.clone(),
+                    value: value.clone(),
+                    span: style.property_spans.get(i).copied().unwrap_or(style.span),
+                    source: source.clone(),
+                });
+            }
+        }
+    }
+    defs
 }
 
 const TRANSLATE_LEN_0: u8 = 1 << 0;
@@ -217,10 +303,14 @@ fn translate_value_summary(
     Ok(acc)
 }
 
-/// Ensures no static `%`, `%`-bearing `var()` fallback, or `%`-unit `@parameter`
-/// can land at expanded token index `>= 2` (the Z component) of `translate`,
-/// including across multi-token static or dynamic custom property chains.
-pub(crate) fn validate_translate(styles: &[Style]) -> Result<(), Diagnostic> {
+/// Ensures no static `%`, `%`-bearing `var()` fallback, design token, or `%`-unit
+/// `@parameter` can land at expanded token index `>= 2` (the Z component) of
+/// `translate`, including across multi-token static, token, or dynamic custom
+/// property chains (both light and dark themes).
+pub(crate) fn validate_translate(
+    styles: &[Style],
+    tokens: &[crate::ast::TokenBlock],
+) -> Result<(), Diagnostic> {
     use std::collections::{BTreeMap, BTreeSet};
     if !styles.iter().any(|style| {
         style.parameter.is_none() && style.properties.iter().any(|(key, _)| key == "translate")
@@ -230,17 +320,18 @@ pub(crate) fn validate_translate(styles: &[Style]) -> Result<(), Diagnostic> {
     let mut summaries: BTreeMap<String, TranslateSummary> = BTreeMap::new();
     let mut defined: BTreeSet<String> = BTreeSet::new();
     let mut custom_defs: Vec<(String, String)> = Vec::new();
-    for style in styles {
-        if let Some(parameter) = &style.parameter {
-            defined.insert(parameter.name.clone());
-            let entry = summaries.entry(parameter.name.clone()).or_default();
-            *entry = entry.join(TranslateSummary::single(false, parameter.unit == "%"));
-            continue;
-        }
-        for (key, value) in &style.properties {
-            if key.starts_with("--") {
-                defined.insert(key.clone());
-                custom_defs.push((key.clone(), value.clone()));
+    for def in collect_custom_properties(styles, tokens) {
+        defined.insert(def.name.clone());
+        match def.source {
+            CustomPropertySource::Parameter { unit } => {
+                let entry = summaries.entry(def.name).or_default();
+                *entry = entry.join(TranslateSummary::single(false, unit == "%"));
+            }
+            CustomPropertySource::TokenLight
+            | CustomPropertySource::TokenDark
+            | CustomPropertySource::StyleRule
+            | CustomPropertySource::ScopedStyleRule => {
+                custom_defs.push((def.name, def.value));
             }
         }
     }
@@ -296,10 +387,32 @@ pub(crate) fn parse_at(
 }
 
 pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
+    validate_with_tokens(styles, &[])
+}
+
+pub fn validate_with_tokens(
+    styles: &[Style],
+    tokens: &[crate::ast::TokenBlock],
+) -> Result<(), Diagnostic> {
     use std::collections::{BTreeMap, BTreeSet};
     type Definition = (usize, Vec<String>, crate::ast::Span);
     let mut definitions: BTreeMap<String, Vec<Definition>> = BTreeMap::new();
     let mut declarations = Vec::new();
+    for block in tokens {
+        for tok in block.light.iter().chain(block.dark.iter()) {
+            let mut refs = Vec::new();
+            syntax::value(&tok.value, 0, &mut refs).map_err(|e| e.at_span(tok.span))?;
+            let decl = (tok.value.len(), refs, tok.span);
+            definitions
+                .entry(tok.name.clone())
+                .or_default()
+                .push(decl.clone());
+            declarations.push(decl);
+            if declarations.len() > crate::limits::css_declarations() {
+                return Err(error("too many CSS declarations").at_span(tok.span));
+            }
+        }
+    }
     let mut animation_definitions = BTreeMap::new();
     let animations = styles
         .iter()
@@ -321,6 +434,19 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
             .at_span(style.span));
         }
         if let Some(parameter) = &style.parameter {
+            if !style.media.is_empty()
+                || !style.container.is_empty()
+                || style.keyframes.is_some()
+                || style.scope.is_some()
+            {
+                return Err(Diagnostic::new(
+                    "STYLE_PARAMETER",
+                    "@parameter declarations must be top-level global declarations and cannot appear inside @media, @container, @keyframes, or scoped blocks",
+                    0,
+                    0,
+                )
+                .at_span(style.selector_span));
+            }
             definitions
                 .entry(parameter.name.clone())
                 .or_default()
@@ -329,7 +455,10 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
         }
         if style.keyframes.is_some() {
             animations::step(&style.selector).map_err(|e| e.at_span(style.selector_span))?;
-        } else {
+        } else if !matches!(
+            style.scope,
+            Some(crate::ast::StyleScope::Containment { .. })
+        ) {
             validate_selector(&style.selector).map_err(|e| e.at_span(style.selector_span))?;
         }
         animations::validate_rule(style, &animations)?;
@@ -345,12 +474,17 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
                     0, 0).at_span(style.selector_span));
             }
         }
-        if style.media.len() > crate::limits::css_media_depth() {
-            return Err(error("media nesting limit").at_span(style.span));
+        if style.media.len() + style.container.len() > crate::limits::css_media_depth() {
+            return Err(error("media/container nesting limit").at_span(style.span));
         }
         for (i, condition) in style.media.iter().enumerate() {
             syntax::media(condition)
                 .map_err(|e| e.at_span(style.media_spans.get(i).copied().unwrap_or(style.span)))?;
+        }
+        for (i, condition) in style.container.iter().enumerate() {
+            syntax::container(condition).map_err(|e| {
+                e.at_span(style.container_spans.get(i).copied().unwrap_or(style.span))
+            })?;
         }
         for (i, (key, value)) in style.properties.iter().enumerate() {
             let span = style.property_spans.get(i).copied().unwrap_or(style.span);
@@ -403,8 +537,11 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
         if active.len() >= crate::limits::css_variable_depth() || !active.insert(name.into()) {
             return Err(error("cyclic or too-deep CSS variables"));
         }
+        let Some(entries) = defs.get(name) else {
+            return Err(error("CSS variable has no declaration"));
+        };
         let mut result = (0, 1);
-        for (size, refs, span) in &defs[name] {
+        for (size, refs, span) in entries {
             let mut cost = *size;
             let mut depth = 1;
             for next in refs {
@@ -437,7 +574,7 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
             return Err(error("CSS variable expansion limit").at_span(span));
         }
     }
-    validate_translate(styles)?;
+    validate_translate(styles, tokens)?;
     Ok(())
 }
 pub fn identifier(s: &str) -> bool {

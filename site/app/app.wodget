@@ -51,6 +51,24 @@ app "Wodget" {
     DisclosureDemo
   } from "./examples/components/disclosure.wodget";
   import {
+    AccordionDemo
+  } from "./examples/components/accordion.wodget";
+  import {
+    DialogDemo
+  } from "./examples/components/dialog.wodget";
+  import {
+    DrawerDemo
+  } from "./examples/components/drawer.wodget";
+  import {
+    LiveAnnouncerDemo
+  } from "./examples/components/live-announcer.wodget";
+  import {
+    ActionMenuDemo
+  } from "./examples/components/menu.wodget";
+  import {
+    TreeViewDemo
+  } from "./examples/components/tree-view.wodget";
+  import {
     FormFieldDemo
   } from "./examples/components/form-field.wodget";
   import {
@@ -1426,6 +1444,24 @@ app "Wodget" {
                     <section class="component-stage" aria-label="Live demo">
                       {#if doc.key == "disclosure"}
                         <DisclosureDemo></DisclosureDemo>
+                      {/if}
+                      {#if doc.key == "accordion"}
+                        <AccordionDemo on:focus_requested={focus(event)}></AccordionDemo>
+                      {/if}
+                      {#if doc.key == "dialog"}
+                        <DialogDemo on:focus_requested={focus(event)}></DialogDemo>
+                      {/if}
+                      {#if doc.key == "drawer"}
+                        <DrawerDemo on:focus_requested={focus(event)}></DrawerDemo>
+                      {/if}
+                      {#if doc.key == "live-announcer"}
+                        <LiveAnnouncerDemo></LiveAnnouncerDemo>
+                      {/if}
+                      {#if doc.key == "menu"}
+                        <ActionMenuDemo on:focus_requested={focus(event)}></ActionMenuDemo>
+                      {/if}
+                      {#if doc.key == "tree-view"}
+                        <TreeViewDemo on:focus_requested={focus(event)}></TreeViewDemo>
                       {/if}
                       {#if doc.key == "form-field"}
                         <FormFieldDemo></FormFieldDemo>
