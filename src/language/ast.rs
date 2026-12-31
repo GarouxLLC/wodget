@@ -24,14 +24,12 @@ impl HostContract {
 #[serde(rename_all = "snake_case")]
 pub enum LocalKind {
     File,
-    UploadGrant,
 }
 
 impl LocalKind {
     pub fn spelling(self) -> &'static str {
         match self {
             Self::File => "local::file",
-            Self::UploadGrant => "local::upload_grant",
         }
     }
 }
@@ -125,7 +123,7 @@ pub struct Program {
     #[serde(skip)]
     pub(crate) local_type_span: Option<Span>,
     #[serde(skip)]
-    pub(super) local_records: std::collections::BTreeMap<String, super::transfer::Kinds>,
+    pub(super) local_records: std::collections::BTreeMap<String, super::transfer::Locality>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<Asset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

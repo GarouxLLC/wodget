@@ -5,46 +5,39 @@ use crate::Diagnostic;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Kinds(u8);
+pub(super) struct Locality(bool);
 
-impl Kinds {
-    pub fn of(kind: LocalKind) -> Self {
-        Self(match kind {
-            LocalKind::File => 1,
-            LocalKind::UploadGrant => 2,
-        })
-    }
+impl Locality {
+    pub const FILE: Self = Self(true);
+
     pub fn merge(&mut self, other: Self) {
         self.0 |= other.0;
     }
     pub fn any(self) -> bool {
-        self.0 != 0
+        self.0
     }
     pub fn reject(self, place: &str, span: Span) -> Result<(), Diagnostic> {
-        let names = match self.0 {
-            0 => return Ok(()),
-            1 => "local::file",
-            2 => "local::upload_grant",
-            _ => "local::file and local::upload_grant",
-        };
+        if !self.any() {
+            return Ok(());
+        }
         Err(crate::check::err(
             "TRANSFER_LOCAL_ESCAPE",
-            format!("{place} cannot contain {names}. Project portable metadata first"),
+            format!("{place} cannot contain local::file. Project portable metadata first"),
         )
         .at_span(span))
     }
 }
 
-fn kinds(p: &Program, ty: &Type) -> Kinds {
+fn locality(p: &Program, ty: &Type) -> Locality {
     summarize(ty, |name| {
         p.local_records.get(name).copied().unwrap_or_default()
     })
 }
 
-fn summarize(mut ty: &Type, named: impl Fn(&str) -> Kinds) -> Kinds {
+fn summarize(mut ty: &Type, named: impl Fn(&str) -> Locality) -> Locality {
     loop {
         match ty {
-            Type::Local(k) => return Kinds::of(*k),
+            Type::Local(LocalKind::File) => return Locality::FILE,
             Type::Record(n) => return named(n),
             Type::Option(t)
             | Type::List(t)
@@ -65,69 +58,58 @@ fn summarize(mut ty: &Type, named: impl Fn(&str) -> Kinds) -> Kinds {
             | Type::Number
             | Type::Bool
             | Type::Null
-            | Type::Never => return Kinds::default(),
+            | Type::Never => return Locality::default(),
         }
     }
 }
 
-/// Follow one already-classified edge per level and kind. Do this only on
+/// Follow one already-classified edge per level. Do this only on
 /// failure so a shared record graph never expands into a tree of strings.
 pub(super) fn reject_paths<'a>(
-    local: Kinds,
+    local: Locality,
     ty: &'a Type,
     place: &str,
     span: Span,
-    named: impl Fn(&str) -> Kinds,
+    named: impl Fn(&str) -> Locality,
     record: impl Fn(&str) -> Option<&'a Record>,
 ) -> Result<(), Diagnostic> {
     if !local.any() {
         return Ok(());
     }
-    let mut paths = vec![];
-    for bit in [1, 2] {
-        if local.0 & bit == 0 {
-            continue;
-        }
-        let mut cursor = ty;
-        let mut path = String::new();
-        for _ in 0..=crate::limits::schema_depth() {
-            match cursor {
-                Type::List(inner) => {
-                    path.push_str("[]");
-                    cursor = inner;
-                }
-                Type::Option(inner) | Type::Outcome(inner) => cursor = inner,
-                Type::Record(name) => {
-                    let Some(field) = record(name).and_then(|r| {
-                        r.fields
-                            .iter()
-                            .find(|f| summarize(&f.ty, &named).0 & bit != 0)
-                    }) else {
-                        break;
-                    };
-                    if path.is_empty() {
-                        path.push_str(name);
-                    }
-                    path.push('.');
-                    path.push_str(&field.name);
-                    cursor = &field.ty;
-                }
-                _ => break,
+    let mut cursor = ty;
+    let mut path = String::new();
+    for _ in 0..=crate::limits::schema_depth() {
+        match cursor {
+            Type::List(inner) => {
+                path.push_str("[]");
+                cursor = inner;
             }
-            if path.len() > 160 {
-                path = path.chars().take(160).collect();
-                path.push('…');
-                break;
+            Type::Option(inner) | Type::Outcome(inner) => cursor = inner,
+            Type::Record(name) => {
+                let Some(field) = record(name)
+                    .and_then(|r| r.fields.iter().find(|f| summarize(&f.ty, &named).any()))
+                else {
+                    break;
+                };
+                if path.is_empty() {
+                    path.push_str(name);
+                }
+                path.push('.');
+                path.push_str(&field.name);
+                cursor = &field.ty;
             }
+            _ => break,
         }
-        if !path.is_empty() {
-            paths.push(path);
+        if path.len() > 160 {
+            path = path.chars().take(160).collect();
+            path.push('…');
+            break;
         }
     }
-    if paths.is_empty() {
+    if path.is_empty() {
         return local.reject(place, span);
     }
-    local.reject(&format!("{place} ({})", paths.join(", ")), span)
+    local.reject(&format!("{place} ({path})"), span)
 }
 
 pub(super) fn portable(p: &Program, ty: &Type, span: Span, place: &str) -> Result<(), Diagnostic> {
@@ -135,7 +117,7 @@ pub(super) fn portable(p: &Program, ty: &Type, span: Span, place: &str) -> Resul
         return Ok(());
     }
     reject_paths(
-        kinds(p, ty),
+        locality(p, ty),
         ty,
         place,
         span,
@@ -146,7 +128,7 @@ pub(super) fn portable(p: &Program, ty: &Type, span: Span, place: &str) -> Resul
 
 pub(super) fn argument(p: &Program, name: &str, ty: &Type, span: Span) -> Result<(), Diagnostic> {
     if p.local_type_span.is_none()
-        || !kinds(p, ty).any()
+        || !locality(p, ty).any()
         || matches!(
             name,
             "length" | "has_value" | "value_or" | "item_at" | "take" | "drop"
@@ -169,8 +151,8 @@ pub(super) fn profile() -> Diagnostic {
 /// T1.2 must derive its own bindings from independently admitted ports.
 #[derive(Default)]
 pub(super) struct Design<'a> {
-    pub records: BTreeMap<String, Kinds>,
-    ports: Option<&'a Program>,
+    pub records: BTreeMap<String, Locality>,
+    ports: Option<&'a BTreeMap<String, super::authority::Operation>>,
     picker: Option<(&'a str, &'a str, &'a Type)>,
 }
 
@@ -179,9 +161,8 @@ impl Design<'_> {
         let Some(ports) = self.ports else {
             return Err(profile().at_span(p.local_type_span.unwrap_or(op.span)));
         };
-        if ports.operations.iter().any(|expected| {
-            expected.name == op.name
-                && expected.kind == op.kind
+        if ports.get(&op.name).is_some_and(|expected| {
+            expected.kind == op.kind
                 && expected.input == op.input
                 && expected.output == op.output
                 && op.invalidates.is_empty()
@@ -205,7 +186,7 @@ impl Design<'_> {
 }
 
 fn empty(p: &Program, ty: &Type, value: &Value) -> bool {
-    if !kinds(p, ty).any() {
+    if !locality(p, ty).any() {
         return true;
     }
     match (ty, value) {
@@ -284,73 +265,107 @@ pub(super) fn gate(p: &mut Program, policy: &crate::check::Policy) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    const DRAFT: &str = include_str!("../../docs/t1-attachment.wodget.txt");
+    const DRAFT: &str = include_str!("../../docs/t1-upload.wodget.txt");
 
+    // An independent test contract. Never derive the allowed local paths
+    // from the program under test or install this fixture in a target.
     fn check(source: &str) -> Result<(), Diagnostic> {
         let mut p = crate::parser::parse(source)?;
         p.native_profile = true;
-        let fixture = crate::parser::parse(DRAFT)?;
-        // Pin the entire record graph, not just the operation root names.
-        for record in &fixture.records {
-            let actual = p.records.iter().find(|r| r.name == record.name).unwrap();
-            if !actual
+        let expected = [
+            ("PickOptions", vec![("multiple", Type::Bool)]),
+            (
+                "SelectedFile",
+                vec![
+                    ("file", Type::Local(LocalKind::File)),
+                    ("name", Type::Text),
+                    ("size", Type::Number),
+                    ("media_type", Type::Text),
+                ],
+            ),
+            (
+                "UploadRequest",
+                vec![
+                    ("file", Type::Local(LocalKind::File)),
+                    ("document_id", Type::Text),
+                ],
+            ),
+            ("UploadResult", vec![("id", Type::Text)]),
+        ];
+        for (name, fields) in expected {
+            let record = p
+                .records
+                .iter()
+                .find(|r| r.name == name)
+                .ok_or_else(|| crate::check::err("TRANSFER_PORT", "missing fixture type"))?;
+            if !record
                 .fields
                 .iter()
-                .map(|f| (&f.name, &f.ty))
-                .eq(record.fields.iter().map(|f| (&f.name, &f.ty)))
+                .map(|f| (f.name.as_str(), &f.ty))
+                .eq(fields.iter().map(|(n, t)| (*n, t)))
             {
-                return Err(crate::check::err("TRANSFER_PORT", "fixture record differs")
-                    .at_span(actual.span));
+                return Err(
+                    crate::check::err("TRANSFER_PORT", "unexpected local path or field")
+                        .at_span(record.span),
+                );
             }
         }
         let policy = crate::check::Policy::from_json(
             r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#
         ).unwrap();
         let mut authority = Authority::from(&policy);
-        for op in &fixture.operations {
+        for (name, input, output) in [
+            ("choose_file", "PickOptions", "SelectedFile"),
+            ("upload_document", "UploadRequest", "UploadResult"),
+        ] {
             authority.operations.insert(
-                op.name.clone(),
+                name.into(),
                 super::super::authority::Operation {
-                    kind: op.kind,
-                    input: op.input.clone(),
-                    output: op.output.clone(),
+                    kind: OperationKind::Mutation,
+                    input: Type::Record(input.into()),
+                    output: Type::Record(output.into()),
                     invalidates: vec![],
                 },
             );
         }
-        let picker = &authority.operations["choose_files"].output;
         inspect(
             &mut p,
             &authority,
             Design {
-                ports: Some(&fixture),
-                picker: Some(("main", "picked", picker)),
+                ports: Some(&authority.operations),
+                picker: Some((
+                    "main",
+                    "picked",
+                    &authority.operations["choose_file"].output,
+                )),
                 ..Default::default()
             },
         )
     }
 
     #[test]
-    fn attachment_resolves_all_actions_and_views_without_emission() {
+    fn generic_upload_resolves_actions_and_views_without_emission() {
         check(DRAFT).unwrap();
         for (before, after, code) in [
+            ("file:item.file", "file:item.name", "TYPE"),
             (
-                "file:item.file,grant:ready.grant",
-                "file:item.file,grant:item.file",
-                "TYPE",
-            ),
-            (
-                "release_file mutation(local::file)",
-                "release_file mutation(local::upload_grant)",
+                "upload_document mutation(UploadRequest)",
+                "upload_document mutation(SelectedFile)",
                 "TRANSFER_PORT",
             ),
-            ("picked(event)", "picked(event,files)", "TYPE"),
             (
-                "<p role=\"status\">{message}",
-                "<p role=\"status\">{files}",
+                "record UploadResult { id:text;",
+                "record UploadResult { id:text; copy:local::file;",
+                "TRANSFER_PORT",
+            ),
+            ("picked(event)", "picked(event,selection)", "TYPE"),
+            (
+                r#"<p role="status">{message}"#,
+                r#"<p role="status">{selection}"#,
                 "TRANSFER_LOCAL_ESCAPE",
             ),
         ] {
+            assert!(DRAFT.contains(before));
             let error = check(&DRAFT.replace(before, after)).unwrap_err();
             assert_eq!(error.code, code, "{after}: {error:?}");
         }

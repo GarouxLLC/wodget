@@ -143,7 +143,7 @@
       "id": "B24",
       "disposition": "c1_tested",
       "reference": "tests/uix_activation.rs, tests/wasm_target.rs, tests/file_transfer_design.rs",
-      "rationale": "C1 tests cover clipboard/print admission and shared-document print denial. T1.1 covers source-only transfer types and rejects emission. File picker activation and IO remain pending."
+      "rationale": "C1 tests cover clipboard/print admission and shared-document print denial. T1.1a covers the sole source-only transfer type local::file and rejects public grants and emission. File picker activation and IO remain pending."
     },
     {
       "id": "B25",

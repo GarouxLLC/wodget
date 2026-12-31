@@ -1,7 +1,7 @@
 # Actor/capability boundary inventory
 
-**T1.1 update to B24.** The [transfer design](t1-file-transfer-design.md)
-adds qualified local types at the compiler boundary. The draft can be
+**T1.1a update to B24.** The [transfer design](t1-file-transfer-design.md)
+exposes only `local::file` at the compiler boundary. The draft can be
 analyzed without emitting a program. No picker, content read, export,
 upload operation, dispatch or new host authority is installed. The
 [transition tables](t1-transfer-lifecycle.md) specify future work.

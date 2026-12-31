@@ -16,13 +16,13 @@ the cases run and any scope exclusions. Use local synthetic examples.
 
 | Decision | Required evidence | Can proceed while |
 | --- | --- | --- |
-| Stabilize the language | Agreed features, conformance cases, useful apps, compatibility report, tooling and release rehearsal | 6C performance recovery and new proofs are pending |
+| Stabilize the language | Agreed features, conformance cases, A1 provider interchange, A12 working Wodget split-screen viewer, compatibility report, tooling and release rehearsal | 6C performance recovery and new proofs are pending |
 | Qualify 6C on a supported configuration | Integrated behavior, measured performance, compatibility and rollback evidence for that configuration | Both older backends remain available |
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — review the [T1 language and runtime decisions](t1-file-transfer-design.md)
-for R1. C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
+**Next on integration** — specify generic T1.2 capability ports and start
+D3 with synthetic data to identify missing host support before R1. C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
 for ongoing browser and security review on the same source tree. Exercise changes
 against the staged isolated path, immediate rollback and both older backends.
@@ -214,72 +214,72 @@ functions pure and authority explicit.
 
 ## T. File and binary transfer
 
-Complete T1–T11 before R2. Use the
-[implementation spec](file-binary-transfer-spec.md) and its first acceptance
-case, [A1 · Direct upload to a presigned S3 URL](file-binary-transfer-spec.md#a1--direct-upload-to-a-presigned-s3-url).
-Keep AWS signing and object storage behind provider bindings. Exercise A1
-with synthetic files and a local signer and object service. Record actual
-provider qualification separately. Keep the browser and backend hold in B.
+Freeze a reusable file capability contract. Require two independent demonstrations
+before R2, a provider swap without author changes and a working split-screen
+viewer written in Wodget. A reference application can block the freeze without
+making its domain types, service or workflow part of the language.
+See the [implementation spec](file-binary-transfer-spec.md) and
+[design decisions](t1-file-transfer-design.md).
 
-- [x] **T1 design study.** [Architecture and language review](t1-file-transfer-design.md)
-  against `cec550c`, [attachment syntax trial](t1-attachment.wodget.txt),
-  [operator example](t1-delegated-put.example.json) and
-  [compatibility tests](../tests/file_transfer_design.rs). The
-  [transition contract](t1-transfer-lifecycle.md) covers selection, execution,
-  recovery, grants, reconciliation and independent local profiles.
-- [ ] **T1 · Local resource types and policy.** Settle the source spelling,
-  ownership, lifetime, flow rules, budgets and compatibility versions at R1.
-  Admit opaque file references and upload grants only on approved local paths.
-  Reject serialization, cross-actor use and implicit authority.
-  Track [implementation and exit evidence](t1-file-transfer-design.md#implementation-slices-and-stop-conditions)
-  in four slices.
-  - [x] **T1.1** Qualified source types, placements, diagnostics, editor
-    support and a non-emitting typed trial. All shipping profiles reject
-    transfer programs. No runtime or policy version has changed.
-  - [ ] **T1.2** Check typed ports, independent profiles, authority intersection,
-    flow endpoints and the transitive ban on automatic effects from selection.
-  - [ ] **T1.3** Implement the Rust ownership, accounting and revocation decisions.
-  - [ ] **T1.4** Bind private delivery and commit to each runtime. Test version
-    mismatch, SSR omission and apps with no transfer feature before T2.
-- [ ] **T2 · Accessible selection.** Reuse native activation for single and
-  multiple selection. Cover cancellation, metadata, validation, replacement,
-  release, focus and hydration. Keep files outside actor memory.
-- [ ] **T3 · Delegated transfer.** Bind a server authorization to one file,
-  actor, attempt and approved destination. Implement a bounded direct PUT
-  transport and separate confirmation and reconciliation operations.
-- [ ] **T4 · First vertical acceptance, A1.** Demonstrate a browser upload
-  straight to an S3-compatible presigned PUT endpoint. Check the recorded
-  bytes, required headers, origin, object identity and confirmed attachment.
-  Repeat with a second local binding using the same source.
-- [ ] **T5 · Lifecycle and recovery.** Report phases, bound concurrent work,
-  support explicit cancellation, expire grants and reconcile uncertain writes.
-  Exercise late callbacks, stale generations, rollback and teardown.
-- [ ] **T6 · Conformance and tooling.** Extend L3, S1, C2/C3 and B2 with
-  positive and denial traces. Check all retained backends, CSR and hydrated
-  SSR, compiler diagnostics, LSP, MCP, runtime identities and migration.
-- [ ] **T7 · Independent local operations.** Add separately authorized bounded
-  UTF-8 reading and user-activated download of a bounded local export. Test
-  that upload-only apps gain neither permission. Defer general binary values,
-  filesystem access and resumable transfers.
-- [ ] **T8 · Browser-native viewing and download.** Document and exercise
-  [approved links](file-binary-transfer-spec.md#t8--open-and-download)
-  through `external_open` for confirmed attachments. Use separate authenticated
-  view and download routes, clear labels and format-specific fallbacks.
-- [ ] **T9 · Authenticated document delivery.** Build the
-  [reference service](file-binary-transfer-spec.md#t9--authenticated-document-delivery)
-  against the local S3-compatible store from T4. Reauthorize each request,
-  pin the verified revision and serve bounded byte ranges. Keep storage
-  credentials and signed URLs outside the app.
-- [ ] **T10 · Embedded PDF review.** Implement the
-  [split-screen example](file-binary-transfer-spec.md#t10--embedded-pdf-review)
-  with a typed `document_preview` view capability and the existing `<host>`
-  lifecycle. Keep editable review fields beside the browser viewer, preserve
-  drafts on fallback and admit no general-purpose frame syntax.
-- [ ] **T11 · Document viewing qualification.** Run
-  [A10–A13](file-binary-transfer-spec.md#t11--document-viewing-qualification)
-  across retained backends and shipping browsers. Check real PDF rendering,
-  keyboard and focus, zoom, narrow layouts, authorization failure, fallback,
-  hydration, revision changes and disposal. Record B3 gaps separately.
+- [x] **T1 design study and T1.1** at `0c5e522` and `48c4cc4`. Qualified types,
+  placement, editor diagnostics and a non-emitting attachment trial.
+- [x] **T1.1a · Scope correction.** Keep `local::file` as the sole transfer
+  type. Remove public upload grants. Check the [two-capability trial](t1-upload.wodget.txt)
+  independently of the [attachment example](t1-attachment.wodget.txt).
+  [Regression cases](../tests/file_transfer_design.rs) cover removed syntax,
+  author names, projections, placement, modules and editor support. Emission
+  remains disabled. No provider, runtime or file IO is installed.
+- [ ] **T1.2 · Ports and mediation.** Check exact local paths, actor grants,
+  provider plans and independent approval. Enumerate each network step,
+  destination, credential policy, disclosure and control dependency, including
+  hidden adapter steps. Reject unmodeled paths and automatic effects from
+  picker delivery. Derive diagnostics and operator reports from the same plan.
+- [ ] **T1.3 · Ownership and dispatch.** Implement the two
+  [Rust state machines](t1-transfer-lifecycle.md), private attempt authority,
+  accounting, revocation and bounded cleanup. Test commit and callback races.
+- [ ] **T1.4 · Runtime handshake.** Bind delivery, identity and segment commit
+  on Web/SES and every VM path. Check mixed versions, SSR omission and
+  disabled-feature overhead before T2.
+- [ ] **T2 · Accessible selection.** Activate a single or multiple picker,
+  expose approved metadata, support optional stable row IDs, cancellation,
+  replacement, explicit release, keyboard access and hydration safety.
+- [ ] **T3 · Binary transport.** Mediate an explicit upload from one file
+  to an approved destination. Support bounded provider protocols, including
+  direct HTTP and delegated PUT. Keep descriptors private throughout.
+- [ ] **T4 · Integration evidence.** Run A1 against local direct HTTP and
+  S3-compatible adapters with identical author source. Verify actual bytes,
+  routes and disclosures. Keep signing and object semantics provider-owned.
+- [ ] **T5 · Effect safety.** Check dispatch count, cancellation, timeout,
+  uncertainty, rollback, late events, teardown and recovery after a failed
+  view. Leave durable resolution and retry decisions to D1.
+- [ ] **T6 · Conformance and tooling.** Run A1–A9 across retained backends,
+  including SSR/hydration where supported. Cover LSP, MCP, CLI, flow reports,
+  browser evidence, migration and rollback. Update L3, S1, C2/C3 and B2.
+- [ ] **T7 · Independent local operations.** Admit bounded UTF-8 reading and
+  user-activated export separately. Check provenance through derived text and
+  ordinary network calls. An upload-only deployment gains neither permission.
+
+## D. Wodget reference application
+
+[Document review](document-reference-application.md) is a separate delivery
+track with an explicit R2 demonstration. Start the Wodget UI against synthetic
+records in parallel with T1.2. Exercise the real service before qualification.
+
+- [ ] **D1 · Attachment workflow.** Implement the application and local
+  service, publication, status, idempotency, fencing, history and recovery.
+  Use T4 as integration evidence. Test lost replies across remounts.
+- [ ] **D2 · Delivery.** Reauthorize exact revisions, support bounded ranges
+  and provide separate approved external view and download paths.
+- [ ] **D3 · Split-screen viewer.** Build the layout, review form, actor
+  state, revision selection, validation, save and fallback in Wodget.
+  Use the existing typed host view mechanism for embedded rendering.
+  Document any missing reusable capability at R1. Keep PDF details in the
+  adapter and service. Do not introduce viewer-specific grammar.
+- [ ] **D4 · Qualification.** Run [A10–A13](document-reference-application.md#d4--document-viewing-qualification).
+  **A12 must pass before R2** on a named shipping configuration and each
+  configuration claiming embedded support. Demonstrate a real PDF beside
+  editable fields, navigate, save and preserve drafts on fallback. A separate
+  tab alone cannot satisfy A12. Keep B3 and backend retirement independent.
 
 ## R. Freeze and release
 
@@ -287,13 +287,14 @@ provider qualification separately. Keep the browser and backend hold in B.
   selected feature table. Proposed minimum is the pure core, the package
   mechanism with markdown and charts, the accepted functional conveniences,
   practical flat collections, scoped CSS and actionable accessibility
-  checks. Include T1–T11, the document delivery and host adapter contracts,
-  and the configurations required to support embedded PDF review.
+  checks. Include the T1–T7 contract and require the D3–D4 demonstration.
+  Identify the minimum shared host support and record the separately
+  versioned adapter, service and supported viewer configurations.
   Explicitly disposition every other proposal before calling the
   surface stable. Decide release and compatibility versions separately.
 - [ ] **R2 · Freeze the author contract.** After R1, L3–L5, the
-  [T1–T11 exit checks](file-binary-transfer-spec.md#r2-exit-checks) including
-  A1 presigned upload and A12 split-screen PDF review,
+  [transfer and reference application exit checks](file-binary-transfer-spec.md#r2-exit-checks) including
+  A1 provider interchange and A12 working Wodget split-screen PDF review,
   and implementation of all other selected tasks, publish the grammar,
   resolution, type and evaluation rules,
   standard signatures, error behavior, limits, CSS scope, policy semantics
@@ -396,6 +397,9 @@ It adds no proof authorization, registered obligation or verification result.
 
 - [ ] **S1 · During feature work, preserve existing guarantees.** Map new
   syntax, packages and CSS to affected flow, fetch and isolation decisions.
+  Map the [nine transfer targets](t1-file-transfer-design.md#assurance-targets)
+  to the T1–T7 implementation and A1–A9 cases. Include every private
+  provider step and subsequent disclosures of text obtained by T7.
   Add deny cases for authority capture, hidden data/control dependencies,
   widening of grants and budget exhaustion. Mark unsupported analysis
   explicitly. Maintain existing gates and patch security defects immediately.
@@ -403,6 +407,8 @@ It adds no proof authorization, registered obligation or verification result.
   record the asset, attacker-controlled inputs, allowed and forbidden trace,
   executable decision, existing theorem if any, missing correspondence,
   host assumptions and one negative test. Pin the release sources and profile.
+  Separate runtime mediation from D1 service authorization and D3 viewer
+  isolation. Record those dependencies in the A12 evidence package.
   Prefer a small shared checker for each decision. Keep grammar and published
   behavior fixed while changing internals.
 - [ ] **S3 · After release, select and register proof work.** Reuse existing

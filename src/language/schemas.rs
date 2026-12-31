@@ -1,5 +1,5 @@
 //! One bounded graph admission pass, before expression/component checking.
-use super::transfer::{self, Kinds};
+use super::transfer::{self, Locality};
 use crate::{Diagnostic, ast::*};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,7 @@ struct Height {
     // Cache local-value classification with graph height; never expand the same
     // record/union tree again merely to classify a wire boundary.
     local_reference: bool,
-    local: Kinds,
+    local: Locality,
     asset: bool,
     content: bool,
     editor_value: bool,
@@ -139,8 +139,8 @@ impl<'a> Validator<'a> {
             ));
         }
         let height = match ty {
-            Type::Local(kind) if self.inspect_local => Height {
-                local: Kinds::of(*kind),
+            Type::Local(LocalKind::File) if self.inspect_local => Height {
+                local: Locality::FILE,
                 ..Height::default()
             },
             Type::Local(_) => return Err(transfer::profile()),

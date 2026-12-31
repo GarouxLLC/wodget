@@ -17,19 +17,38 @@
       "actor": "main",
       "purpose": "record_attachment",
       "picker": "choose_files",
-      "prepare": "prepare_attachment",
-      "transfer": "send_attachment",
-      "confirm": "confirm_attachment",
+      "upload": "upload_attachment",
       "status": "attachment_status",
+      "recover": "recover_attachment",
       "cancel": "cancel_attachment",
       "release": "release_file",
-      "control_routes": {
-        "prepare": "attachments.prepare",
-        "confirm": "attachments.confirm",
+      "steps": [
+        {
+          "id": "prepare", "after": "commit", "route": "attachments.prepare",
+          "method": "POST", "credentials": "application", "body": "metadata",
+          "discloses": ["request_id", "purpose", "parent", "predecessor", "size", "media_type"],
+          "result": "private_descriptor"
+        },
+        {
+          "id": "put", "after": "prepare", "destination": "storage",
+          "method": "PUT", "credentials": "omit", "body": "file",
+          "discloses": ["file_content", "size", "media_type"],
+          "result": "private_storage_status"
+        },
+        {
+          "id": "confirm", "after": "put", "route": "attachments.confirm",
+          "method": "POST", "credentials": "application", "body": "metadata",
+          "discloses": ["request_id", "upload_id"],
+          "result": "Attachment"
+        }
+      ],
+      "independent_routes": {
         "status": "attachments.status",
+        "recover": "attachments.recover",
         "cancel": "attachments.cancel"
       },
       "destination": {
+        "id": "storage",
         "origin": "https://objects.example.invalid",
         "path_prefix": "/staging/",
         "method": "PUT",

@@ -14,15 +14,17 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
-- **T1.1 local transfer types.** Qualified file and upload grant types are
-  distinct source types. The bounded schema walk computes transitive
+- **T1.1a local file type.** Only `local::file` denotes a transfer
+  resource in source. Attempt grants stay private to the proposed broker.
+  The bounded schema walk computes transitive
   locality through option, list and record fields. Only empty actor-local
   roots can initialize. Projected metadata is ordinary data. Generic
   constraints, public schemas, conversion, comparison, presentation and
-  capture cannot consume handles. The [design fixture](t1-attachment.wodget.txt)
+  capture cannot consume handles. The [design fixture](t1-upload.wodget.txt)
   exercises typed actions and templates in a non-emitting pass. Every current
-  target rejects these types before creating a checked artifact. Policy 3
-  cannot deserialize them. This adds no operation authority, file IO, flow
+  target rejects file types before creating a checked artifact. Policy 3
+  cannot deserialize them. The [document review app](document-reference-application.md)
+  is separate R2 evidence. This adds no operation authority, file IO, flow
   guarantee or runtime representation. See the [transition proposal](t1-transfer-lifecycle.md).
 
 - **Deterministic admission:** Parsing, module linking, type checking, policy

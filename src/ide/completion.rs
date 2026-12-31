@@ -124,17 +124,13 @@ pub fn completions(
         && let Some(context) = before[..before.len() - typed.len()].strip_suffix("local::")
         && context.trim_end().ends_with([':', '<', '(', ',', '>'])
     {
-        for kind in [
-            crate::ast::LocalKind::File,
-            crate::ast::LocalKind::UploadGrant,
-        ] {
-            items.push(CompletionItem {
-                label: kind.spelling()["local::".len()..].to_owned(),
-                kind: CompletionKind::Class,
-                detail: Some(format!("{} (requires transfer.local.v1)", kind.spelling())),
-                insert_text: None,
-            });
-        }
+        let kind = crate::ast::LocalKind::File;
+        items.push(CompletionItem {
+            label: "file".to_owned(),
+            kind: CompletionKind::Class,
+            detail: Some(format!("{} (requires transfer.local.v1)", kind.spelling())),
+            insert_text: None,
+        });
         return filter_and_sort(items, typed);
     }
     if let Some((_, standard)) = standard_queries(&before[..before.len() - prefix.len()]) {

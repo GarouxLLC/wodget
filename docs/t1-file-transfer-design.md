@@ -1,148 +1,62 @@
-# T1 · File and binary transfer design review
+# T1 · File transfer architecture
 
-**Decision proposed for R1, based on `cec550c`.** Add two opaque actor-local
-types and closed operation contracts to UIX. A user chooses a file, separately
-authorizes an upload through the app, and sees success only after the service
-confirms the attachment. The actor can choose *which* file and business record.
-The operator approves *where* bytes may go. The service decides *whether* this
-person may attach that file to that record.
-
-T1.1 implements the source types and non-emitting locality checks. Only
-the Rust test fixture supplies trial signatures for the complete draft.
-No running program gains file access. The [transfer spec](file-binary-transfer-spec.md) owns A1–A13 and
-the [release plan](language-stability-plan.md#t-file-and-binary-transfer) owns
-sequencing. This review refines the T1 sketch where it leaves decisions open.
-Use synthetic local services throughout development.
+**T1.1a decision.** Freeze one opaque file type and reusable capability,
+flow and lifetime rules. Keep upload authorization private to the broker.
+Applications choose domain records and workflows. Provider plans declare
+how each operation is implemented. The [reference application](document-reference-application.md)
+must demonstrate embedded split-screen review before R2. Its workflow and
+service schema remain independently versioned.
 
 ## What a user action means
 
-```mermaid
-sequenceDiagram
-    participant U as User
-    participant A as Attachment actor
-    participant R as Rust transfer core
-    participant B as Browser host
-    participant S as Application service
-    participant O as Object store
-    U->>B: Activate Choose PDF
-    B->>R: Live gesture and admitted operation
-    R->>B: Open native picker now
-    B->>R: Private selection slots and bounded metadata
-    R->>A: Provisional selection with local references
-    A->>R: Accept rendered selection
-    U->>A: Attach to record
-    A->>R: Prepare selected file for parent
-    R->>S: Authorized metadata and request ID via trusted host
-    S-->>R: Reservation and private descriptor via trusted host
-    R-->>A: Public upload ID and local grant
-    A->>R: Send file and grant
-    R->>R: Reserve, wait for commit, consume, charge once
-    R->>B: One private dispatch command
-    B->>O: PUT original File
-    O-->>B: Storage response
-    B->>R: Attempt and bounded outcome
-    R-->>A: Receipt or uncertainty
-    A->>S: Confirm through approved operation
-    S->>O: Verify pinned object revision
-    S-->>A: Idempotent attachment via approved operation
-```
+The [minimal example](t1-upload.wodget.txt) declares a picker and an
+upload mutation. Selection alone cannot read or transmit the body. A
+second explicit action requests an upload. Two implementations illustrate
+the same author contract.
 
-Arrows through the core represent decisions. The host performs all IO.
-The selection gesture permits the picker only. A separate Attach control
-expresses user intent in A1. Ordinary actions are programmable, so the language
-does **not** guarantee a second trusted gesture for every upload. An operator
-requiring that guarantee would need a separate activation-gated contract.
-Neither selection nor a successful PUT authorizes read, export or publication.
-
-### Why this boundary
-
-| Alternative | Author experience | Consequence |
+| Binding | Approved sequence | Success evidence |
 | --- | --- | --- |
-| Byte lists or base64 in application state | Easy to pass to existing functions | Forces bytes through value limits, copying, inspection and codecs. A1 specifically requires the original File to stay outside the actor. |
-| Give the app a signed URL and a general PUT function | Small API for one provider | Makes credential handling, header selection, redirect policy and logging every application's responsibility. |
-| One opaque `upload(file,parent)` operation | Shortest happy path | Hides which phase is uncertain, makes a separate confirmation decision hard to express, and combines grants that a deployment may want to deny separately. |
-| Local file, local grant and settled operations | More explicit steps in the action | Keeps the body outside state, allows cancellation and reconciliation by phase, and preserves a stable author API across providers. |
+| Direct HTTP | One bounded request to the application endpoint with approved metadata and the original File | Valid portable reply from that endpoint |
+| Delegated | Metadata to an issuer, original File to approved storage, completion to an application service | Valid portable final reply, with the descriptor confined to the broker |
 
-Choose the last option. If repeated match arms become burdensome, trial an
-ordinary workflow component for status and instructions. Keep authority
-and handle ownership in the actor. Do not add a new async language construct
-before trying the first end-to-end application.
+Apps can declare separate business operations if needed. Multiple requests
+behind one operation stay distinct in compiler, operator and flow reports.
 
-### Findings on the merged tree
+### Findings on the pre-T1 tree at cec550c
 
 | Existing path | Consequence for T1 |
 | --- | --- |
 | [Parser](../src/language/parser.rs) `type_at` parses unknown names and applications as author types. [Generics](../src/language/generics.rs) checks schemas with portable ports during intermediate validation. | Reserve a previously invalid type form. Carry local kinds through elaboration. Separate structural validation from final adapter authorization so a legitimate local output can reach the latter. |
 | [Schema validation](../src/language/schemas.rs) treats `ActorLocal` as an input exception. Outputs other than editor events pass through `wire_root`. [Host adapters](../src/backends/web/host_adapters.rs) and [activation admission](../src/backends/web/activation.rs) have closed schemas. | A new string in the adapter table cannot admit a picker. Require exact local input **and** output paths, and retain the DOM-reference and editor exceptions independently. |
 | [Activation syntax](../src/language/activation.rs) already checks the button, native profile, ownership, mutation and handler. Web activation assumes clipboard/print service results, including its busy path. [WASM activation](../crates/actor-wasm-runtime/src/vm.rs) `start_activation_effect` builds a JSON fetch intent. | Reuse source directives, with a distinct typed picker result and busy/cancellation path. Never pass local identities through an activation JSON payload. |
-| [Web outcomes](../src/runtime/outcomes.rs) mint `local-…` on uncertainty. [Actor VM](../crates/actor-wasm-runtime/src/vm.rs) `classify_error_outcome` constructs `effect-…`. | Neither value identifies a reservation to the service. Allocate the request ID **before** prepare. Reuse the existing [RequestReceipt](../src/language/builtins.rs) record shape for the public ID. |
+| [Web outcomes](../src/runtime/outcomes.rs) mint `local-…` on uncertainty. [Actor VM](../crates/actor-wasm-runtime/src/vm.rs) `classify_error_outcome` constructs `effect-…`. | A binding needing durable correlation must allocate its request ID before the first write. Reuse the existing [RequestReceipt](../src/language/builtins.rs) record shape for the public ID. |
 | [Staged host](../crates/fetch-broker-wasm/src/host_session.rs) `prepare` and `finish` publish effect deltas after a matching successful acknowledgement. Hydration can hold commands. [Web execution](../src/runtime/execution.rs) starts an action before its final view flush. | Introduce an explicit commit point for each transfer await. A picker must never enter a deferred hydration queue. An async action's final completion is too late to release the effect it awaits. |
 | [Value model](../crates/actor-wasm-runtime/src/value.rs) and [WIR](../crates/actor-wasm-runtime/src/ir_bin.rs) have ordinary values, JSON bodies and generic reply entry points. [Reference registry](../src/runtime/reference_registry.rs) manages mounted DOM identities. | Reuse generation and owner checks. A file has its own lifetime and private reply channel. Do not reuse a text DOM ID, asset URL, editor value, generic JSON field or byte list. |
 
-## Transition contract
-
-Use the [lifecycle and reconciliation tables](t1-transfer-lifecycle.md)
-for all transitions, competing events, invalid inputs and recovery tests.
-The diagrams below summarize successful executions.
 
 ## Language decision
 
-Use the [complete syntax trial](t1-attachment.wodget.txt) for the operation
-surface and the three awaits. It intentionally omits the production status,
-cancel and release UI. It is design input, not a runnable upload example.
-
 ```text
-local-type := "local" ":" ":" ("file" | "upload_grant")
+local-type := "local" ":" ":" "file"
 ```
 
-Recognize the pair of adjacent colons only at a type position, with the
-existing identifier tokens and a span covering the whole type. Format without
-spaces. In expression position existing qualified calls retain their meaning.
-No type arguments, literal, constructor, conversion, public field or implicit
-coercion. `local::file` and `local::upload_grant` have distinct nominal identity
-even if their private representation is the same. No new callable syntax or
-keyword. Gate checked admission on `web-uix-1` plus the required transfer feature
-on both target families. Reject an unknown local kind at its name. Reject a
-recognized form in an unsupported profile at its type span.
+Recognize adjacent colons in type position. Preserve ordinary application
+names, including `local<T:Value>`, `file` and `upload_grant`, and qualified
+expressions. Reject other local kinds at their names. No type arguments,
+constructors, literals, public fields or implicit conversions. T1.1a
+checks [the unmodified sample](t1-upload.wodget.txt) with a non-emitting
+test fixture. No shipping profile can emit it.
 
-**Why the spelling matters.** On the baseline compiler a synthetic app with
-`record file_ref`, `record upload_grant` and `record local<T:Value>` passed
-UIX checking. The qualified type failed parsing. Bare names would capture valid
-programs, as would `local<file>`. Preserve imports, aliases and generic
-applications. [Rust trials](../tests/file_transfer_design.rs) check the name
-collision and round-trip the unmodified seven-operation draft.
-
-```text
-record SelectedFile { selection_id:text; file:local::file; name:text; size:number; media_type:text; }
-record Prepared { id:text; grant:local::upload_grant; }
-record Transfer { file:local::file; grant:local::upload_grant; }
-
-<button type="button" activate:click={choose_files(PickOptions{multiple:false})}
-        on:activation={picked(event)}>Choose PDF</button>
-```
-
-`picked` receives `outcome<list<SelectedFile>>`. The adapter's declared success
-type is the list. The activation machinery supplies the single outer outcome.
-Require a synchronous handler that takes the whole result, with no extra captures,
-await, invocation, enqueue or output. It may update local state and a status
-message. T1.2 must reject transitive automatic effects from every outcome,
-including resource watches and derived query keys. Stage invalidations until
-commit. Use the fresh public selection_id for row identity, including identical
-files. Resolve it again inside Attach. Failed delivery discards the provisional selection. A picker cannot be
-called by ordinary await. Preserve existing clipboard and print semantics.
-
-Use `await settled` with exhaustive handling for each ordinary operation.
-Require a separate action for cancellation. Reject implicit retry, automatic
-refresh, resource/cache registration and deferred gesture replay. A1 uses
-`concurrency drop lifetime actor` for Attach. Concurrency policy is a UX aid.
-The core enforces single consumption even when two actions hold copies.
+Use the existing native activation syntax for selection. A synchronous
+handler takes the whole outcome with no extra captures, await, invocation,
+enqueue or output. Stage invalidations until commit. Reject automatic
+effects reachable from any outcome, including transitive watches. Only a
+new explicit action may initiate upload. See the [transition contract](t1-transfer-lifecycle.md).
 
 ### Locality as a property of types and places
 
-Add `Type::Local(LocalKind)` to the [AST](../src/language/ast.rs). Carry
-`File` and `UploadGrant` through resolved types, specialized signatures,
-typed IR, operation plans and the VM. A compiler-only summary records a
-two-bit set plus a first offending path per kind. Union summaries across
+Use `Type::Local(LocalKind::File)` in the [AST](../src/language/ast.rs).
+Propagate a contains-file flag across
 record fields, option and list elements. Memoize by resolved type identity,
 charge existing type work limits, and retain a bounded diagnostic witness.
 Resolve forward names, imported aliases and actual type arguments before
@@ -160,7 +74,7 @@ Fail closed on a cycle, unresolved type, unknown wrapper or exhausted budget.
 
 A field projection can shed *locality*, never its data dependency.
 `SelectedFile` is an author record. A copied row may have a changed display
-name or size. The prepare adapter reads facts from the registry identified by
+name or size. The upload adapter reads facts from the registry identified by
 its file field. It ignores user-authored copies of metadata. No operation may
 reconstruct a file from matching metadata. A derived value retaining a handle
 is legal only inside the owning actor's local evaluation. Check the destination
@@ -168,102 +82,55 @@ again after inlining, substitution, pattern lowering and event capture creation.
 
 **Example diagnostics** should show operation, path and source span without
 a live value. `TRANSFER_LOCAL_ESCAPE` at `payload.rows[].file` suggests projecting
-metadata. `TRANSFER_PORT` at `send.grant` names the required kind.
+metadata. `TRANSFER_PORT` at `request.file` names the admitted local path.
 `TRANSFER_ACTIVATION` suggests an actor-owned native button.
 `TRANSFER_PROFILE` names the missing target feature. CLI, LSP and MCP should
 use the same diagnostic objects. Completion may show types and granted
 operations, never file names, identity values or descriptor material.
 
+
 ## Operation contracts and policy
 
-The [draft](t1-attachment.wodget.txt) gives the proposed full field sets,
-types and operation kinds. Match resolved nominal types and exact fields
-after specialization. Author operation and record names may differ. Bind a
-role by the approved operation identity, never a naming convention. Reject
-additional fields, additional local paths and ordinary bindings for local
-results. A role may be used only by the approved actor and family.
+T1.2 must check resolved signatures and exact allowed file paths.
+Use actor grants, independent [provider admission](../src/boundary/admission.rs)
+and [installed plans](../src/providers/neutral/plans.rs). Never infer approval
+from an operation name or a compatible record alone.
 
-| Role | Input and success | Decision the role permits |
-| --- | --- | --- |
-| `file_pick_v1` | PickOptions → list of SelectedFile | Activation only. Return a nonempty ordered list or cancel. Only `[].file` can be minted. |
-| `upload_prepare_v1` | Prepare → Prepared | Check `file` and parent, allocate request ID, authorize metadata, install the private descriptor. Only `grant` can be minted. `id` is the public upload ID. |
-| `file_put_v1` | Transfer → Receipt | Consume exactly one grant for the matching file and upload. Return its upload ID only on admitted storage success. |
-| `upload_confirm_v1` | Receipt → Attachment | Authorize and verify the stored revision on the service. A repeated confirmation yields the same attachment ID and parent. |
-| `upload_status_v1` | Lookup → Page | Explicit settled query. ByRequest and ByUpload resolve one reservation. ForParent pages through all reservations, including terminal outcomes, after remount. No local results or private descriptors. |
-| `upload_cancel_v1` | Receipt → Entry | Stop local work for that upload and request authorized abandonment. A completed attachment wins. |
-| `file_release_v1` | local::file → Empty | Retire one identity, its aliases and dependent grants. Does not delete a remote attachment. |
+| Port | Local input | Local result | Additional authority |
+| --- | --- | --- | --- |
+| Select | None | One declared file path per picked row | Trusted activation, approved metadata projections and multiplicity |
+| Upload | One exact required file path | None | Compatible picker, purpose and all declared network steps |
+| Release | One owned file | None | Explicit optional disposal, no network |
+| Read | One owned file | None | Independent bounded UTF-8 disclosure |
+| Export | None | None | Independent bounded text save and fresh activation |
+| Ordinary capability | None | None | Existing portable contract |
 
-All except status are mutations. Lookup is an ordinary portable union.
-For an authorized single lookup, one matching row carries the service state.
-An empty lookup is inconclusive. Include revision, phase and retry disposition
-on each row. Only an authoritative fenced_retry permits explicit replacement.
-Retain terminal history for at least 30 days and keep a separate authorized
-listing for the lifetime of each attachment. Access refusal is a failed exchange.
-List pages may be empty. An entry requires a request ID, may lack an upload
-ID until allocated, and carries an attachment only when attached. Return
-a bounded cursor only for a continuing list. A cursor is data, never authority.
-An unknown prepare with no upload ID is reconciled by request ID before
-remote cancellation. The server expires abandoned reservations independently.
-
-This resolves a gap in the sketch. A receipt with only `id` does not say
-which lookup to use. In the **prepare** Unknown arm, `receipt.id` denotes
-the request ID generated before dispatch. After successful prepare, the
-public upload ID is known. Use it for PUT, confirm and cancel uncertainty.
-The compiler and host know the operation at each await. Keep unrelated
-operations' receipt behavior unchanged. If the UI closes before receiving
-either ID, ForParent is the recovery path. Discard a private grant on remount.
-
-### Two admission decisions and a server decision
-
-1. **Declared surface.** Resolve each typed capability, matching actor
-   `uses`, operation policy and fixed adapter role. Derive required effects
-   from checked operations, their input/output shapes and possible actor
-   paths. A client cannot turn a generic HTTP PUT into an upload.
-2. **Independent deployment approval.** Match the supplier's binding and
-   concrete endowment plan to operator approval and installed plan digests.
-   Extend [provider plans](../src/providers/neutral/plans.rs) with a closed
-   transfer family and [independent admission](../src/boundary/admission.rs)
-   with actor, purpose, role, route and destination requirements. Normalize
-   before comparison. Deny extra destinations, roles, ports or disclosures.
-   The effective budget is the minimum of all applicable ceilings. Require a
-   nonempty media intersection. Constrain requested multiplicity to policy.
-   Installation must fail before IO on mismatch, absent helper or missing
-   export. Never fall back to a general transport.
-3. **Per-request authority.** The service authenticates the current principal
-   and checks tenant, purpose, parent, quotas and reservation on every route.
-   It determines the staging key, ownership and publication decision. A new
-   login changes the session epoch. No actor metadata or correlation ID can
-   override these checks.
-
-[Proposed operator extension](t1-delegated-put.example.json) is a complete
-synthetic example of the transfer section for A1. It is not a standalone
-provider approval accepted by today's compiler. Reference it by digest from
-the independent approval, requirements and installed plan. The four route
-names resolve to separately approved application operations. They are never
-actor-supplied URLs. Prepare has both a private descriptor decoder and a
-public result projection, so normal provider JSON decoding cannot handle it.
-Only the audited dispatcher can use the destination. Approve CSP at origin
-granularity and enforce path, header and method constraints again at dispatch.
-
-For local-only use compose the [independent profiles](t1-transfer-lifecycle.md#independent-approval-profiles)
-as in the [offline example](t1-local.example.json). Do not require remote
-routes or approval to select, read or save locally. The following requirements
-apply to the delegated-put-v1 shorthand only. Require each displayed
-member exactly once, nonempty bounded strings, distinct role bindings,
-unique (actor, purpose), a single family per picker, and positive integral
-limits. Reject unknown keys, duplicate keys before map decoding, repeated
-headers after case folding, unrecognized profiles and references to uninstalled
-routes. In this profile the operator lists every required header and exact
-value. To allow a different header set, install a different approved binding.
-Resolve only fixed HTTPS origins with a canonical slash-terminated path
-prefix and an approved success status subset of 2xx. Use the
-[descriptor rules](file-binary-transfer-spec.md#private-transfer-descriptor)
-for URL parsing, stable serialization, time and signed query preservation.
-No real endpoints or credential values belong in these artifacts.
+1. Resolve signatures after specialization. Check exact field sets, reject
+   extra local leaves, mismatched owners, hidden wrappers or unrecognized
+   effects. Preserve separate DOM and editor exceptions. Accept only the
+   compiler-provided activation and settled result paths.
+2. Require a versioned binding with one finite acyclic plan. Each step
+   declares its predecessor, route or exact origin and path constraints,
+   method, header and credential policy, explicit metadata fields, body
+   source, permitted status set, reply projection, timeout, count and byte
+   limits. Model branch conditions and all errors. No implicit requests.
+3. Expand the plan to per-step requirements and flow sinks. Intersect
+   capabilities, supplier configuration and independent operator approval.
+   Validate the complete installed plan digest before activation, then
+   recheck the specific step at dispatch. Derive a least-privilege CSP.
+   A dynamic signed descriptor can narrow a reviewed route only.
+4. Emit a sanitized report of the effective permissions for each step.
+   Reject missing or unmodeled edges, extra destinations, implicit
+   credentials, duplicate bindings, mismatched schema versions and unknown
+   fields. Enforce server authorization for each remote operation.
+5. Test a direct service without staging or confirmation, the
+   [delegated example](t1-delegated-put.example.json), and an
+   [offline deployment](t1-local.example.json). Remove each approval in
+   turn. Require zero IO when the plan cannot be admitted.
 
 ### Accounting contract
 
-For v1 the numeric values in the example are proposed ceilings for the
+For v1 the numeric values in the delegated example are proposed ceilings for the
 reference profile. A deployment can lower them. Aggregate across **all**
 families per actor, then independently across actors per mount. Reject two
 families for an actor with inconsistent actor-wide limits. Reserve in both
@@ -273,9 +140,9 @@ ledgers atomically or neither. Keep server-wide quota checks separate.
 | --- | --- | --- |
 | Picker | One live token per mount before native selection. | Cancel, timeout, explicit dismissal, result or teardown. Late events cannot attach to a new picker. |
 | Retained files and bytes | Whole candidate plus prior selection, including provisional entries and files pinned by in-flight work. Count unique identities once, never aliases. | Last physical hold gone. A revoked identity cannot start work while cancellation still owns a File. |
-| Pending control calls and reservations | Reserve a control slot before each remote call and a reservation slot before prepare. Bound orphaned and uncertain entries too. | Control completion or deadline. Release pending reservation on terminal service evidence or local retirement. Maintain durable expiry on server. |
-| Grant slots | Reserve space before prepare, including provisional grants. Bind one attempt per grant. | Consumption, expiry, refusal, release or teardown. Both creation and use check owner and time. |
-| PUT concurrency | Acquire before accepting a send reservation. | Release once on definite refusal, completion or bounded teardown. Late callbacks cannot decrement twice. |
+| Private control steps and reservations | Reserve a control slot before each remote call and a reservation slot before a delegated prepare. Bound orphaned and uncertain entries too. | Control completion or deadline. Release local capacity on settlement or retirement. Server quotas are independent. |
+| Grant slots | Reserve space before a delegated prepare, including provisional grants. Bind one attempt per grant. | Consumption, expiry, refusal, release or teardown. Both creation and use check owner and time. |
+| Body concurrency | Acquire before accepting a send reservation. | Release once on definite refusal, completion or bounded teardown. Late callbacks cannot decrement twice. |
 | Dispatch count and bytes | At command release charge one dispatch and the entire file length. Include zero-byte attempts in the count if allowed. | Never refund on cancel, timeout, rejection at storage or unknown completion. Reset only with a new mount. |
 
 Use checked integers internally and admit browser sizes only if exact,
@@ -310,17 +177,17 @@ a provider SDK into the decision core.
 | --- | --- | --- |
 | Author code | Local identities, permitted display metadata, public IDs, phases and ordinary domain outcomes | File objects, private descriptors, storage keys, transport credentials |
 | Actor runtime | Typed local values, owner-local reference table, pre-commit action continuation | File body, signed query, private headers |
-| Trusted Rust core | Admitted roles and destinations, owner epochs, attempt states, bounded metadata, quotas, private dispatch plan | File body, account credentials |
+| Trusted Rust core | Admitted ports and destinations, owner epochs, attempt states, bounded metadata, quotas, private dispatch plan | File body, account credentials |
 | Browser adapter | Mount-private File table, pending picker, abort controllers, one ephemeral dispatch instruction | Permission to invent a route or broaden the grant |
-| Application service | Principal and tenant policy, durable request/upload mapping, revision, confirmation and expiry | A need to receive the A1 body or trust the actor's size |
+| Application service | Principal and tenant authorization, domain decisions and typed results | Private broker identities |
 | Object service | Staging revision and storage-side request evidence | Application session credentials |
 
 ### Representations and ownership
 
-- Mint an internal identity only after an admitted pick or prepare reply.
+- Mint a local file identity only on admitted picker delivery.
   Bind it to mount generation, actor instance and generation, session epoch,
-  policy revision, purpose, role, kind, slot and slot generation. For a grant
-  also bind the exact file generation, request and upload IDs, parent,
+  policy revision, purpose, role, kind, slot and slot generation. For a private grant
+  also bind the exact file generation, immutable request context,
   approved destination, expiry and attempt. Reject before lookup across owners.
   A table index identifies storage inside the broker. It is insufficient as
   authority on an input port.
@@ -350,23 +217,12 @@ a provider SDK into the decision core.
   in that actor's accepted local state. A new committed selection retires
   the previous generation for that picker, including copies retained
   elsewhere. Cancel or failed delivery preserves the previous selection.
-  Hold a grant across consecutive awaits by a live continuation. Release
-  discarded grants on failed delivery, abandoned continuation or expiry.
+  Only the broker holds private grants within one invocation. Destroy them
+  on consumption, abandoned execution, refusal or expiry.
   Explicit release and teardown dominate reference reachability. Never
   rely on garbage collection for revocation or accounting.
 
 ### Ordered effects
-
-| Transition | Required input | Published result |
-| --- | --- | --- |
-| Idle → picker open | Fresh browser gesture, live owner, ready mount, admitted arguments, free picker | One synchronous open or a refusal in the same input task. Never enqueue for later. |
-| Picker → candidate → selected | Matching picker, ordered metadata and capacity, followed by commit of handler | Promote new generation and retire old, or discard candidates. No network. |
-| Selected → preparing | Admitted file, parent, actor and budget. Commit the action segment first. | Create durable correlation before sending approved metadata. No PUT. |
-| Preparing → grant | Validated bounded descriptor, current owner and known request | Stage the pairing, then install the grant for the resumed continuation. Abort provisional install if that delivery fails. |
-| Grant → reserved | Exact file and grant, free permit and unique live attempt | Exclude competing calls. Do not release IO. |
-| Reserved → issued | Matching commit, rechecked time, quota, file and owner | Consume grant, charge once, release a single command. Refusal before release consumes no bytes and discards the grant. |
-| Issued → stored or uncertain | Matching attempt and accepted storage response, or loss of reliable evidence | Receipt permits confirmation. Otherwise reconcile. No automatic retry. |
-| Stored → attached | Server verifies and publishes the intended revision idempotently | Only an authoritative attachment permits success UI. |
 
 **Commit the segment before resuming it.** At a transfer await, park the
 continuation, stage local writes, render the candidate and reserve the proposed
@@ -377,7 +233,8 @@ and preserve earlier commits and remote evidence. Publish a host-owned
 outcome even if rendering fails. A second failure requires remount.
 A new host reply starts a new segment. Reject duplicate and late tickets.
 A frame may have several local changes but v1 admits at most one new
-transfer command per segment. Process teardown as bounded steps.
+transfer invocation per segment. Each private step needs a fresh single-use
+ticket bound to that commit and its predecessor. Process teardown as bounded steps.
 
 - **6C staged.** Extend [effects](../crates/fetch-broker-wasm/src/host_effects.rs)
   beside the existing delta, and [session finish](../crates/fetch-broker-wasm/src/host_session.rs)
@@ -385,7 +242,7 @@ transfer command per segment. Process teardown as bounded steps.
   exact frame ticket. On partial application, invalid acknowledgement or
   actor retirement, revoke pending candidates and release holds through cleanup.
   Keep the existing actor-retirement behavior on a partial DOM apply. Do not
-  place a picker or PUT in the hydration-held command collection.
+  place a picker or binary command in the hydration-held command collection.
 - **Immediate and shared VM.** Add the same explicit post-apply decision,
   with per-actor identity and a single-use ticket even for synchronous calls.
   [Transactional VM delivery](../crates/actor-wasm-runtime/src/runtime.rs)
@@ -422,37 +279,13 @@ Use the exact [data-plane settings](file-binary-transfer-spec.md#browser-data-pl
 “No body in the broker” is an architectural requirement. It makes no claim
 about how many copies a browser or operating system makes.
 
-### Failure and recovery traces
-
-1. **Rejected picker handler.** A selects file X and commits. A later
-   replacement Y passes size checks but the handler fails rendering. Y and
-   its candidate slots disappear. X remains usable. Force the same case
-   with a held File near the peak budget, and verify no partial delivery.
-2. **Lost prepare.** The service has recorded request R, the actor sees
-   Unknown(R), and the response arrives after the owner changes. Ignore the
-   private reply and revoke any provisional entry. Only a reauthorized
-   lookup may report R. A fresh mount acquires no grant from a lookup.
-3. **Cancel while dispatching.** Before issue, definite cancellation can
-   return Cancelled. After issue, abort or timeout alone yields Unknown.
-   Keep the byte charge, settle once and reconcile. An old cancel cannot
-   affect a new attempt. A late confirm that already won returns attached.
-4. **Storage succeeded, UI failed.** A rejected receipt frame does not undo
-   storage. Preserve durable lookup and idempotent confirmation independently
-   of the actor. Reconcile by upload ID or parent. An absent status alone
-   cannot authorize retry. Require a server fence, new key and fresh grant.
-5. **Two sends from copied aliases.** The first reservation excludes the
-   second. Failed commit discards that reservation and grant. Require
-   reconciliation and a fenced replacement even if no bytes were charged.
-   A duplicate successful commit
-   cannot issue a second command.
-
 Use [settled outcome classification](../src/execution/outcome.rs) for
 exchange certainty. Map denial and ownership failures to `denied`, quota
 to `budget`, malformed replies to `protocol`, and definite local IO failures
 to `unavailable`. Keep detailed reasons in bounded, sanitized diagnostics.
-Never promote ordinary transport failure to permission to resend. When the
-service reports a business rejection via status, `Returned` means the status
-exchange succeeded. Only the attached phase permits success UI.
+Never promote ordinary transport failure to permission to resend. A
+`Returned` outcome establishes the declared operation result. The app
+interprets its business meaning.
 
 **Single use has two scopes.** The core can issue one command per grant.
 [S3 presigned URLs may be reused until expiry](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
@@ -486,7 +319,8 @@ of an author's choice of flow rules.
 Track the original selection through copies, finding by index, filter,
 reordering and both branches. For example, choosing between two equal-size
 files by a private flag makes the PUT body depend on that flag even if neither
-name leaves the UI. A prohibition on sending filenames applies to ordinary
+name leaves the UI. Content read as text retains its provenance through transformations,
+branch decisions, ordinary calls and exports. A prohibition on sending filenames applies to ordinary
 calls too. Choosing `send_name:false` constrains only the dedicated adapter.
 Model existence and control dependencies separately from explicit payload
 fields. Never use an empty dependency set when a local path cannot be
@@ -501,37 +335,35 @@ unchanged. A transfer app requires all applicable gates together.
 
 | Surface | Current → proposed when required |
 | --- | --- |
-| Source and policy | [UIX feature manifest](../src/backends/web/profile.rs) adds `transfer.local.v1`. [Policy](../src/language/check.rs) 3 → 4 for local schemas and explicit role mapping. Accept 3 for existing apps. No implicit upgrade or authority from a migration. |
-| [Typed IR](../src/language/ir.rs) | 60/61 layout pair → 62 ordinary and 63 provider-neutral for transfers. Include kind, operation role, input/output local paths and required effects. Preserve all earlier feature combinations. |
+| Source and policy | [UIX feature manifest](../src/backends/web/profile.rs) adds `transfer.local.v1`. [Policy](../src/language/check.rs) 3 → 4 for local schemas and explicit port mapping. Accept 3 for existing apps. No implicit upgrade or authority from a migration. |
+| [Typed IR](../src/language/ir.rs) | 60/61 layout pair → 62 ordinary and 63 provider-neutral for transfers. Include kind, operation port, input/output local paths and required effects. Preserve all earlier feature combinations. |
 | Provider | [Independent approval and requirements](../src/boundary/admission.rs) 2 → 3, [facet plan](../src/providers/neutral/plans.rs) versions 1/2 → 3 with transfer extension 1. Use a separate required plan family. Keep public service contracts portable. Do not reinterpret a provider build plan's value-profile version as a transfer grant. |
 | Actor | [WIR](../crates/actor-wasm-runtime/src/ir_bin.rs) 13 → 14 with explicit local schemas, transfer op IDs and typed delivery. All slices agree on the wire generation. Only the owner receives its installed ports. Keep legacy decoder fixtures and advance the unsupported-version test. |
 | Runtime pairing | [WASM manifest and runtime catalog](../src/backends/wasm/manifest.rs) schema 1 → 2 for participating bundles. Require transfer ABI 1, pinned helper/broker and actor identities, matching shell and explicit support on every active path. Keep ordinary DOM frames free of transfer payloads. Reject old or mixed sets before granting a picker. |
-| SSR and deployment | Require a client-capable transfer mount, independent plan digest, fixed CSP and runtime assets. No File polyfill. Roll back the entire bundle and discard live local state. Reconcile from authorized pending and terminal history. |
+| SSR and deployment | Require a client-capable transfer mount, independent plan digest, fixed CSP and runtime assets. No File polyfill. Roll back the entire bundle and discard live local state. A new mount starts without file handles or private authority. |
 
 ### Implementation slices and stop conditions
 
-| Slice | Work | Exit evidence |
-| --- | --- | --- |
-| T1.1 · Types | AST, parser, formatter, recovering parser, modules, generic validation, egress checks and LSP. Preserve legacy identifiers. | Check the unmodified draft with a design-only admission fixture. Reject invalid initializers, nested escapes through wrappers or codecs, comparisons and captured local values at exact spans. Ordinary wrapper nesting is legal within existing limits. |
-| T1.2 · Ports | Define the role descriptors and independent local profiles once in Rust. Check the entire automatic effect closure from picker delivery. Derive surface diagnostics, policy schema and operator requirements. Add independent admission, flow vocabulary and negative cases. | Review emitted authority and flow report. Remove each role or approval in turn. Mismatch must block activation and network. Keep operation result exceptions confined to declared paths. |
-| T1.3 · Identity and accounting | Build the pure core, owner-private value representation and bounded private codec. Model epochs, replacement, provisional delivery, charge, refusal and teardown. | Rust transition tests over permutations of commit, abort, duplicate, expiry and stale response. Check both ledgers after every step. No IO. |
-| T1.4 · Runtime handshake | Extend Web, shared VM, immediate and staged entry points, WIR, catalog matching, SSR omission, generated assets and developer tools. | Run the private round trip with synthetic metadata and an inert command recorder. Try old pairs, unrelated actor slices and non-transfer apps. Publish no working adapter until the applicable role has its host and browser evidence. |
-| T2–T6 · A1 first | Implement picker, prepare, PUT and confirmation against the two local providers. Add status, cancellation and failure injection before declaring success. | Run [A1–A8](file-binary-transfer-spec.md#acceptance-suite) with a storage-side recorder, fresh and hydrated configurations, flow diagnostics and zero retained resources at teardown. |
+Follow [the release checklist](language-stability-plan.md#t-file-and-binary-transfer).
+T1.1a checks the minimal upload draft and rejects emission. T1.2 must report
+the complete effect graph before T1.3 implements pure resource and execution
+decisions. T1.4 tests runtime pairing, rollback, SSR and inert legacy bundles.
+T2–T7 require the [conformance suite](file-binary-transfer-spec.md#acceptance-suite).
+D1–D4 supply separate R2 evidence. Keep the existing backend hold.
 
-At each boundary change update the [boundary inventory](actor-capability-boundary-inventory.md),
-[contracts](contracts.md), [systems registry](systems.json), coverage ledger
-and runtime source pins together. Distinguish unsupported configurations
-from passing results. Retain the Web and shared VM backends under the existing
-browser qualification plan.
+## Assurance targets
 
-### R1 decisions requested
+These are prospective review targets for S1/S2. No additional proof scope
+is assumed. Pair every target with positive and negative executable cases.
 
-Adopt the two qualified types and forbid local
-generic arguments in v1. Require the opt-in Rust helper on Web. Accept the
-seven-role upload profile with status listing, the segment commit rule and
-the proposed quotas. Review the version allocations and the added helper's
-size and deployment requirements before freezing them. T7 read/save remain
-separate grants. T8–T11 use an authenticated published revision, never an
-upload grant or picker reference. Defer raw binary manipulation, multipart
-upload, resumption and background transfer. The [R2 gate](file-binary-transfer-spec.md#r2-exit-checks)
-still requires the separate read, export and document workflows.
+| Target | Required decision or observation |
+| --- | --- |
+| Complete mediation | Every raw body dispatch belongs to an explicit upload and admitted plan step. All derived disclosures also require authorized sinks. |
+| Authority confinement | Possession alone permits no upload, content read or export. |
+| Destination confinement | All steps use approved destinations, methods, credentials and headers. Reject redirect targets. |
+| Information flow | Preserve content, metadata, choice, occurrence and control dependencies through projections, reads, transforms and ordinary sinks. |
+| Non-forgeability | Only trusted picker delivery can install a file. Text, copies of metadata or serialized records cannot mint identity or authority. |
+| Revocation | No new operation can consume expired, released, replaced or foreign references. |
+| No implicit disclosure | Deny unintended serialization, logging, rendering, hydration, fetch and replay of private data. |
+| Dispatch integrity | Every issued step consumes its own authorization exactly once. Duplicate commits and replies cannot expand the plan. |
+| Bounded consumption | Reserve, charge and release within independent actor and mount quotas, including cancellation and teardown. |

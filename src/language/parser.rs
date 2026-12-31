@@ -745,11 +745,10 @@ impl Parser {
                 let at = self.span();
                 let kind = match self.ident()?.as_str() {
                     "file" => LocalKind::File,
-                    "upload_grant" => LocalKind::UploadGrant,
                     _ => {
                         return Err(Diagnostic::new(
                             "TRANSFER_TYPE",
-                            "expected local::file or local::upload_grant",
+                            "expected local::file",
                             at.line,
                             at.column,
                         )

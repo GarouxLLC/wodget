@@ -1,4 +1,4 @@
-//! Pre-R1 compatibility and syntax trials. Neither test grants file access.
+//! Pre-R1 compatibility and syntax trials. No test grants file access.
 use wodget::{check, parser, web::profile::Profile};
 
 #[test]
@@ -25,39 +25,65 @@ fn local_file_and_grant_names_are_still_application_types() {
 }
 
 #[test]
-fn attachment_trial_reuses_existing_operation_action_and_template_syntax() {
-    let draft = include_str!("../docs/t1-attachment.wodget.txt");
+fn minimal_upload_and_domain_example_are_separate_source_contracts() {
+    let draft = include_str!("../docs/t1-upload.wodget.txt");
+    let attachment = include_str!("../docs/t1-attachment.wodget.txt");
+    for source in [draft, attachment] {
+        let formatted = wodget::language::formatter::format(source).unwrap();
+        assert!(formatted.contains("local::file"));
+        assert_eq!(
+            formatted,
+            wodget::language::formatter::format(&formatted).unwrap()
+        );
+        rejected(&parser::parse(source).unwrap(), "TRANSFER_PROFILE");
+    }
     let app = parser::parse(draft).unwrap();
-    let formatted = wodget::language::formatter::format(draft).unwrap();
-    assert!(formatted.contains("local::file"));
-    assert!(formatted.contains("local::upload_grant"));
-    assert_eq!(
-        formatted,
-        wodget::language::formatter::format(&formatted).unwrap()
+    let ops: Vec<_> = app.operations.iter().map(|op| op.name.as_str()).collect();
+    assert_eq!(ops, ["choose_file", "upload_document"]);
+    assert_eq!(app.actors[0].uses, ops);
+    assert!(
+        app.operations
+            .iter()
+            .all(|op| op.kind == wodget::ast::OperationKind::Mutation)
     );
     let sample: serde_json::Value =
         serde_json::from_str(include_str!("../docs/t1-delegated-put.example.json")).unwrap();
-    let family = &sample["families"][0];
+    let binding = &sample["families"][0];
+    let app = parser::parse(attachment).unwrap();
     let actor = &app.actors[0];
-    assert_eq!(family["actor"], actor.name);
-    let roles = [
-        "picker", "prepare", "transfer", "confirm", "status", "cancel", "release",
-    ];
+    assert_eq!(binding["actor"], actor.name);
     let mut names = std::collections::BTreeSet::new();
-    for role in roles {
-        let name = family[role].as_str().unwrap();
-        assert!(names.insert(name), "duplicate role binding {name}");
+    for role in ["picker", "upload", "status", "recover", "cancel", "release"] {
+        let name = binding[role].as_str().unwrap();
+        assert!(names.insert(name));
+        assert!(actor.uses.iter().any(|op| op == name));
         let op = app.operations.iter().find(|op| op.name == name).unwrap();
-        let expected = if role == "status" {
-            wodget::ast::OperationKind::Query
-        } else {
-            wodget::ast::OperationKind::Mutation
-        };
-        assert_eq!(op.kind, expected, "{role}");
-        assert!(actor.uses.contains(&op.name));
+        assert_eq!(
+            op.kind,
+            if role == "status" {
+                wodget::ast::OperationKind::Query
+            } else {
+                wodget::ast::OperationKind::Mutation
+            }
+        );
     }
-    assert_eq!(app.operations.len(), roles.len());
-    assert_eq!(actor.uses.len(), roles.len());
+    assert_eq!(names.len(), app.operations.len());
+    assert_eq!(names.len(), actor.uses.len());
+    let steps = binding["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps.iter().filter(|s| s["body"] == "file").count(), 1);
+    assert_eq!(steps[1]["destination"], "storage");
+    let mut predecessor = "commit";
+    for step in steps {
+        assert_eq!(step["after"], predecessor);
+        predecessor = step["id"].as_str().unwrap();
+        assert!(!names.contains(step["id"].as_str().unwrap()));
+        assert!(step["discloses"].is_array());
+    }
+    assert_eq!(predecessor, "confirm");
+    for key in ["status", "recover", "cancel"] {
+        assert!(binding["independent_routes"][key].is_string());
+    }
 }
 
 fn policy() -> check::Policy {
@@ -90,7 +116,7 @@ fn trial(declarations: &str, body: &str, view: &str) -> String {
     format!(
         r#"app "Types" {{ layout workspace;
         record Batch {{ rows:list<Row>; }}
-        record Row {{ name:text; file:local::file; grant:option<local::upload_grant>; }}
+        record Row {{ name:text; file:local::file; }}
         {declarations}
         actor main {{
           state batch:Batch={{rows:[]}};
@@ -104,7 +130,7 @@ fn trial(declarations: &str, body: &str, view: &str) -> String {
 #[test]
 fn local_types_are_source_only_and_gate_both_profiles_at_the_type() {
     use wodget::ast::{LocalKind, Type};
-    let source = include_str!("../docs/t1-attachment.wodget.txt");
+    let source = include_str!("../docs/t1-upload.wodget.txt");
     let p = parser::parse(source).unwrap();
     let error = rejected(&p, "TRANSFER_PROFILE");
     let range = error.range.unwrap();
@@ -114,15 +140,9 @@ fn local_types_are_source_only_and_gate_both_profiles_at_the_type() {
         .unwrap();
     assert_eq!(legacy.code, error.code);
     assert_eq!(legacy.range, error.range);
-    assert_ne!(
-        Type::Local(LocalKind::File),
-        Type::Local(LocalKind::UploadGrant)
-    );
-    for kind in [LocalKind::File, LocalKind::UploadGrant] {
-        let ty = Type::Local(kind);
-        assert_eq!(wodget::ide::types::format_type(&ty), kind.spelling());
-        assert!(serde_json::from_value::<Type>(serde_json::to_value(ty).unwrap()).is_err());
-    }
+    let ty = Type::Local(LocalKind::File);
+    assert_eq!(wodget::ide::types::format_type(&ty), "local::file");
+    assert!(serde_json::from_value::<Type>(serde_json::to_value(ty).unwrap()).is_err());
     let invalid = source.replace("local::file", "local::other");
     let error = parser::parse(&invalid).unwrap_err();
     assert_eq!(error.code, "TRANSFER_TYPE");
@@ -218,7 +238,6 @@ fn captures_comparisons_conversions_and_rendering_fail_at_the_expression() {
         assert_eq!(&src[range.start..range.end], offending, "{view}");
         if offending == "batch" {
             assert!(error.message.contains("Batch.rows[].file"), "{error:?}");
-            assert!(error.message.contains("Batch.rows[].grant"), "{error:?}");
         }
     }
 }
@@ -235,13 +254,12 @@ fn editor_completes_qualified_types_in_partial_declarations() {
         .into_iter()
         .map(|item| item.label)
         .collect();
-    assert_eq!(labels, ["file", "upload_grant"]);
+    assert_eq!(labels, ["file"]);
     let mut snapshot = WorkspaceSnapshot::new();
     let partial = format!("{source}up");
     snapshot.set_file("app.wodget", &partial).unwrap();
     let items = IdeEngine::new(snapshot).completions("app.wodget", 1, partial.len() + 1);
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].label, "upload_grant");
+    assert!(items.is_empty());
 }
 
 #[test]
@@ -308,4 +326,25 @@ fn local_example_has_independent_bindings_and_no_network_configuration() {
                 .all(|v| v.as_u64().is_some_and(|n| n > 0))
         );
     }
+}
+
+#[test]
+fn upload_grants_have_no_public_type_or_recovery_path() {
+    let source = r#"app "Removed" {layout workspace;
+        record Ticket { proof:option<local::upload_grant>; }
+        actor main {view {<p>ok</p>}}
+    }"#;
+    let error = parser::parse(source).unwrap_err();
+    let range = error.range.unwrap();
+    assert_eq!(error.code, "TRANSFER_TYPE");
+    assert_eq!(&source[range.start..range.end], "upload_grant");
+    assert_eq!(error.message, "expected local::file");
+    let (_, errors) = parser::parse_recovering(source);
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == error.code && d.range == error.range)
+    );
+    assert!(wodget::language::formatter::format(source).is_err());
+    assert!(serde_json::from_str::<wodget::ast::Type>(r#"{"local":"upload_grant"}"#).is_err());
 }
