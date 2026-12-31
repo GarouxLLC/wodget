@@ -8,8 +8,9 @@ use crate::{
     ide::{
         CompileTarget, DomVocabContext, FlowEndpointFilter, IdeEngine, IdeError, MAX_OVERLAY_BYTES,
         QuickFixSelector, SymbolQuery, WorkspaceSnapshot, apply_quick_fix_targeted,
-        check_flow_contract, compile_summary, diagnose, explain_flow_violation, format_source,
-        list_flow_endpoints, normalize_workspace_path, workspace_summary,
+        check_flow_contract, compile_summary_with_options as compile_summary, diagnose,
+        explain_flow_violation, format_source, list_flow_endpoints, normalize_workspace_path,
+        workspace_summary,
     },
     language::source::is_source_path,
     mcp::{
@@ -118,6 +119,9 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
                     },
                     "policy_overlay": { "type": "string", "description": "Optional transient policy JSON string (speculative; never persisted by `apply_quick_fix`)." },
                     "contract_overlay": { "type": "string", "description": "Optional transient flow-contract JSON string (speculative; never persisted by `apply_quick_fix`)." },
+                    "strict_css": { "type": "boolean", "description": "Check strict CSS restrictions." },
+                    "require_wcag_aa": { "type": "boolean", "description": "Treat static accessibility violations as errors." },
+                    "a11y_report": { "type": "boolean", "description": "Return the three-tier ledger in memory when analysis succeeds." },
                     "include_warnings": { "type": "boolean", "description": "Include compiler warnings (default: true)." }
                 },
                 "additionalProperties": false
@@ -329,6 +333,8 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
                         "enum": ["wasm", "web"],
                         "description": "Compilation target (default: wasm)."
                     },
+                    "strict_css": { "type": "boolean", "description": "Check strict CSS restrictions." },
+                    "require_wcag_aa": { "type": "boolean", "description": "Reject static accessibility violations. Use diagnose for the ledger." },
                     "per_actor_isolation": { "type": "boolean", "description": "Enable per-actor WASM isolation slices (default: true)." }
                 },
                 "additionalProperties": false
@@ -480,6 +486,8 @@ fn tool_diagnose(
     let policy_overlay = optional_str(args, "policy_overlay")?;
     let contract_overlay = optional_str(args, "contract_overlay")?;
     let include_warnings = optional_bool(args, "include_warnings")?.unwrap_or(true);
+    let options = review_options(args)?;
+    let report = optional_bool(args, "a11y_report")?.unwrap_or(false);
     let files_overlay = optional_string_map(args, "files_overlay")?;
 
     // Check symlink confinement and overlay budget early before refreshing disk.
@@ -505,7 +513,7 @@ fn tool_diagnose(
         && policy_overlay.is_none()
         && contract_overlay.is_none()
     {
-        engine.diagnose(include_warnings)
+        engine.diagnose_with_options(include_warnings, options, report)
     } else {
         // Apply transient entry/overlays strictly to a per-request cloned snapshot
         // so speculative arguments never mutate the server's base snapshot.
@@ -532,9 +540,22 @@ fn tool_diagnose(
         if let Some(contract) = contract_overlay {
             speculative.set_flow_contract_overlay(contract)?;
         }
-        diagnose(&speculative, engine.cache_mut(), include_warnings)
+        crate::ide::diagnose_with_options(
+            &speculative,
+            engine.cache_mut(),
+            include_warnings,
+            options,
+            report,
+        )
     };
     to_json(result)
+}
+
+fn review_options(args: &Map<String, Value>) -> Result<crate::check::CheckOptions, IdeError> {
+    Ok(crate::check::CheckOptions {
+        strict_css: optional_bool(args, "strict_css")?.unwrap_or(false),
+        require_wcag_aa: optional_bool(args, "require_wcag_aa")?.unwrap_or(false),
+    })
 }
 
 fn tool_apply_quick_fix(
@@ -957,6 +978,7 @@ fn tool_compile_summary(
         None => CompileTarget::Wasm,
     };
     let per_actor_isolation = optional_bool(args, "per_actor_isolation")?.unwrap_or(true);
+    let options = review_options(args)?;
 
     if let Some(entry_path) = entry {
         let _ = workspace.reject_symlink_if_present(entry_path)?;
@@ -966,10 +988,10 @@ fn tool_compile_summary(
     refresh_workspace_snapshot(workspace, engine)?;
 
     let result = if entry.is_none() && policy.is_none() && contract.is_none() {
-        engine.compile_summary(target, per_actor_isolation)?
+        compile_summary(engine.snapshot(), target, per_actor_isolation, options)?
     } else {
         let snap = build_transient_snapshot(engine.snapshot(), workspace, entry, policy, contract)?;
-        compile_summary(&snap, engine.cache_mut(), target, per_actor_isolation)?
+        compile_summary(&snap, target, per_actor_isolation, options)?
     };
     to_json(result)
 }

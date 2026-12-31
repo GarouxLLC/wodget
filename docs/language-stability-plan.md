@@ -21,10 +21,9 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on main** — use the [workflows and L4 conformance cases](language-conformance.md)
-and [call catalog](../src/language/calls.rs) to evaluate F1, F2 and P1.
-Continue CSS review, portable browser work
-and security review on the same integrated source tree. Exercise changes
+**Next on integration** — complete the [human accessibility review](accessibility-evidence.md#human-review-still-open)
+and settle the locale scope in C4. Use the [workflows and L4 conformance cases](language-conformance.md)
+for ongoing browser and security review on the same source tree. Exercise changes
 against the staged isolated path, immediate rollback and both older backends.
 Keep browser infrastructure work moving during integration. A missing browser
 blocks retirement. Existing supported configurations can still ship.
@@ -184,18 +183,24 @@ functions pure and authority explicit.
   static rules. Track gaps separately for locale tables, RTL, missing
   primitives and editor fixes. Resolve AST, parser, formatter, CLI and
   LSP/MCP conflicts against main. Keep stricter checks opt-in for old apps.
-- [ ] **C2 · Preserve behavior across emitters.** Run scoped style, strict
+- [x] **C2 · Preserve behavior across emitters.** [Chromium matrix and limits](accessibility-evidence.md#measured-browser-scope).
+  Run scoped style, strict
   CSS, accessible name, keyboard, contrast, zoom and reflow regressions.
   Check multi-actor styles, overlays and SSR adoption. Port live-region
   deferral into staged publication and check no premature or duplicate
   announcement on confirmation, rejection and fallback. Keep shell assets
   auditable as separate files. Record the 6C results under B2.
-- [ ] **C3 · Make reports actionable.** Verify `--strict-css`,
+- [x] **C3 · Make reports actionable.** [Tooling checks](accessibility-evidence.md#static-checks-and-author-feedback)
+  and automated keyboard and accessibility-tree checks are covered.
+  Verify `--strict-css`,
   `--a11y-report` and `--require-wcag-aa` across supported entry points.
   Reconcile source locations and suggested fixes in CLI, LSP and MCP.
   Keep static diagnostics, measured browser results and scoped human
-  review separate. Check keyboard-only and assistive-technology workflows
-  in the L2 apps. Missing evidence stays open in the accessibility ledger.
+  review separate.
+- [ ] **C3a · Complete [human review](accessibility-evidence.md#human-review-still-open).**
+  Check keyboard-only and assistive-technology workflows in the L2 apps,
+  including speech during replay and fallback. Record observations and
+  remaining gaps in the accessibility ledger.
 - [ ] **C4 · Resolve locale scope.** If localized formatting is selected,
   test explicit locale selection, typed placeholders, interpolated value
   flow and matching SSR/client output in LTR and RTL. Record any remaining
@@ -307,6 +312,9 @@ deletion. The shared runtime and the web target have different consumers.
   example apps, Chrome rendering, hydration and rollback. See B2 for
   remaining integration coverage and B3 for the actual browser matrix.
 - [ ] **B2 · Complete integration coverage.** Extend C2 on the merged tree.
+  The [C2 matrix](accessibility-evidence.md#measured-browser-scope) covers
+  6C scoped overlays, keyboard activation, accessible names, reflow and
+  adoption. Both isolated protocols exercise fallback and announcement counts.
   Test manifest, broker, shell, adapter and stream bootstrap as one pinned
   bundle. Refresh the feature-mask audit and compare L3 programs on independent
   mounts. Never replay a real provider mutation to compare implementations.

@@ -138,6 +138,23 @@ pub fn compile_summary(
     target: CompileTarget,
     per_actor_isolation: bool,
 ) -> Result<CompileSummary, IdeError> {
+    compile_summary_with_options(snapshot, target, per_actor_isolation, Default::default())
+}
+
+fn compilation_error(error: crate::Diagnostic) -> IdeError {
+    if error.quick_fix.is_some() {
+        IdeError::new(error.code.clone(), error.to_string())
+    } else {
+        IdeError::new(error.code, error.message)
+    }
+}
+
+pub(crate) fn compile_summary_with_options(
+    snapshot: &WorkspaceSnapshot,
+    target: CompileTarget,
+    per_actor_isolation: bool,
+    options: crate::check::CheckOptions,
+) -> Result<CompileSummary, IdeError> {
     let entry = snapshot
         .resolved_entry()
         .ok_or_else(|| IdeError::new("ENTRY_MISSING", "no entrypoint found in workspace"))?;
@@ -164,11 +181,16 @@ pub fn compile_summary(
             modules::link(&entry, &wodget_sources).map_err(|d| IdeError::new(d.code, d.message))?;
         let checked = match &contract {
             Some(c) => linked
-                .check_profile_with_contract(&policy, profile, ContractOptions::new(c))
-                .map_err(|f| IdeError::new(f.diagnostic.code, f.diagnostic.message))?,
+                .check_profile_with_contract_and_options(
+                    &policy,
+                    profile,
+                    ContractOptions::new(c),
+                    options,
+                )
+                .map_err(|f| compilation_error(f.diagnostic))?,
             None => linked
-                .check_profile(&policy, profile)
-                .map_err(|d| IdeError::new(d.code, d.message))?,
+                .check_profile_with_options(&policy, profile, options)
+                .map_err(compilation_error)?,
         };
 
         let headless_actors: Vec<String> = checked

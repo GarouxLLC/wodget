@@ -13,6 +13,9 @@ use wodget_ssr::{
 
 type Routes = BTreeMap<String, (String, Vec<u8>)>;
 
+#[path = "accessibility.rs"]
+mod accessibility;
+
 struct NoQueries;
 impl SsrTransport for NoQueries {
     fn execute_query(&self, _: &SsrQueryRequest) -> SsrQueryOutcome {

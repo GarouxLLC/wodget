@@ -824,6 +824,8 @@ fn report_to_result(
                 occ,
             );
             IdeDiagnostic {
+                wcag_sc: Vec::new(),
+                quick_fix: None,
                 diagnostic_id,
                 code: d.code.clone(),
                 severity: IdeSeverity::Error,

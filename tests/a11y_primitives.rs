@@ -286,10 +286,9 @@ fn dom_shell_gates_aria_live_announcements_behind_hydration_gate_and_restores_di
     assert!(
         shell.contains("function isLiveRegionEl(el)")
             && shell.contains("function subtreeHasLiveRegion(root)")
-            && shell.contains(
-                "el.closest('[aria-live],[role=\"status\"],[role=\"alert\"],[role=\"log\"]')"
-            )
-            && shell.contains("gateBlocked && n.isConnected && isLiveRegionEl(n.parentElement)")
+            && shell.contains("pendingLiveWrites.has(node) || isOwnLiveRegionEl(node)")
+            && shell.contains("r === 'status' || r === 'alert' || r === 'log'")
+            && shell.contains("gateBlocked && shouldDeferLiveWrite(n)")
             && shell.contains("subtreeHasLiveRegion(c)")
             && shell.contains("const pendingDeferredInserts = new Map();")
             && shell.contains("const pendingChildrenByParent = new Map();")

@@ -11,6 +11,9 @@
 
   const MAX_PENDING_DEFERRED_NODES = 16384;
   const pendingDeferredDomOps = [];
+  // A frame can revise the same connected node several times during replay.
+  // Publish only the last value for each field when the gate opens.
+  let pendingLiveWrites = new WeakMap();
   const pendingDeferredInserts = new Map();
   const pendingChildrenByParent = new Map();
   const pendingLogicalOrder = new Map();
@@ -32,16 +35,22 @@
     return false;
   }
 
+  // Called only for text or a role/aria-live change during hydration.
+  function shouldDeferLiveWrite(node) {
+    // A keyed move can change ancestry between queued writes. Keep the
+    // newer text in the same queue so release cannot restore a stale value.
+    return pendingLiveWrites.has(node) ||
+      (node.isConnected && (node.nodeType === 1 || isLiveRegionEl(node.parentElement)));
+  }
+
   function isLiveRegionEl(el) {
-    if (!el || el.nodeType !== 1 || typeof el.closest !== 'function') return false;
-    const region = el.closest('[aria-live],[role="status"],[role="alert"],[role="log"]');
-    if (!region) return false;
-    const live = region.getAttribute('aria-live');
-    if (live !== null) {
-      const mode = String(live).trim().toLowerCase();
-      return mode === 'polite' || mode === 'assertive';
+    if (!el || el.nodeType !== 1) return false;
+    for (let node = el; node; node = node.parentElement) {
+      // A queued role/live change can turn an ordinary parent into a region.
+      if (pendingLiveWrites.has(node) || isOwnLiveRegionEl(node)) return true;
+      if (node.getAttribute('aria-live')?.trim().toLowerCase() === 'off') return false;
     }
-    return true;
+    return false;
   }
 
   function subtreeHasLiveRegion(root) {
@@ -92,6 +101,7 @@
   }
 
   function clearAllPendingDeferredState() {
+    pendingLiveWrites = new WeakMap();
     pendingDeferredDomOps.length = 0;
     pendingDeferredInserts.clear();
     pendingChildrenByParent.clear();
@@ -103,6 +113,7 @@
     for (let i = pendingDeferredDomOps.length - 1; i >= 0; i--) {
       const entry = pendingDeferredDomOps[i];
       if (entry && entry.actorIdx === actorIdx) {
+        if (entry.node) pendingLiveWrites.delete(entry.node);
         pendingDeferredDomOps.splice(i, 1);
       }
     }
@@ -122,8 +133,14 @@
     }
   }
 
-  function queueDeferredDomOp(actorIdx, runFn) {
+  function queueDeferredDomOp(actorIdx, runFn, node, field) {
     if (stats.disposed) return false;
+    const fields = node && pendingLiveWrites.get(node);
+    const existing = fields?.get(field);
+    if (existing && existing.actorIdx === actorIdx) {
+      existing.run = runFn;
+      return true;
+    }
     if (pendingDeferredDomOps.length >= MAX_PENDING_DEFERRED_NODES) {
       recordError('budget', `PENDING_DEFERRED_DOM_OPS_OVERFLOW: exceeded ${MAX_PENDING_DEFERRED_NODES} entries`);
       return false;
@@ -135,7 +152,13 @@
       }
       return false;
     }
-    pendingDeferredDomOps.push({ actorIdx, run: runFn });
+    const entry = { actorIdx, run: runFn, node };
+    if (node) {
+      const writes = fields || new Map();
+      writes.set(field, entry);
+      pendingLiveWrites.set(node, writes);
+    }
+    pendingDeferredDomOps.push(entry);
     return true;
   }
 
@@ -143,6 +166,7 @@
     if (stats.disposed || strictHydrationHold) return;
     if (isHydrationGateBlocked() || pendingDeferredDomOps.length === 0) return;
     const list = pendingDeferredDomOps.splice(0, pendingDeferredDomOps.length);
+    pendingLiveWrites = new WeakMap();
     for (const entry of list) {
       if (stats.disposed) break;
       if (entry.actorIdx !== null && entry.actorIdx >= 0 && isActorFaulted(entry.actorIdx)) continue;

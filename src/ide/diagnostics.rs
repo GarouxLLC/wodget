@@ -289,6 +289,19 @@ pub fn diagnose(
     cache: &mut AnalysisCache,
     include_warnings: bool,
 ) -> DiagnoseResult {
+    diagnose_with_options(snapshot, cache, include_warnings, Default::default(), false)
+}
+
+/// Review the same effective sources as normal diagnostics. Never cache
+/// optional reports or allow request-specific gates to affect the next edit.
+pub fn diagnose_with_options(
+    snapshot: &WorkspaceSnapshot,
+    cache: &mut AnalysisCache,
+    include_warnings: bool,
+    options: crate::check::CheckOptions,
+    report: bool,
+) -> DiagnoseResult {
+    let cacheable = !report && options == crate::check::CheckOptions::default();
     let effective_files = snapshot.effective_files();
     let entry = snapshot.resolved_entry();
     let policy_raw = snapshot.effective_policy();
@@ -313,7 +326,7 @@ pub fn diagnose(
             .as_bytes(),
         ),
     };
-    if let Some(cached) = cache.get_diagnostics(&cache_key, include_warnings) {
+    if cacheable && let Some(cached) = cache.get_diagnostics(&cache_key, include_warnings) {
         return cached;
     }
 
@@ -327,9 +340,13 @@ pub fn diagnose(
             policy_raw,
             contract_raw,
             include_warnings,
+            options,
+            report,
         )
     });
-    cache.insert_diagnostics(cache_key, include_warnings, result.clone());
+    if cacheable {
+        cache.insert_diagnostics(cache_key, include_warnings, result.clone());
+    }
     result
 }
 
@@ -343,7 +360,10 @@ fn diagnose_uncached(
     policy_raw: Option<&str>,
     contract_raw: Option<&str>,
     include_warnings: bool,
+    options: crate::check::CheckOptions,
+    report: bool,
 ) -> DiagnoseResult {
+    let mut a11y_report = None;
     let mut source_map: BTreeMap<String, SourceFile> = BTreeMap::new();
     let mut parsed_files: BTreeMap<String, Arc<ParsedFileData>> = BTreeMap::new();
     let mut raw_diagnostics: Vec<RawDiagnostic> = Vec::new();
@@ -466,6 +486,7 @@ fn diagnose_uncached(
         }
     } else if let Some(entry_path) = entry {
         let (maybe_linked, link_diags) = modules::link_recovering(entry_path, &wodget_sources);
+        let link_diags_clean = link_diags.is_empty();
         for diag in link_diags {
             push_dedup_diag(&mut raw_diagnostics, diag);
         }
@@ -491,6 +512,18 @@ fn diagnose_uncached(
             };
             let outcome =
                 check_program_for_ide(&linked, policy, snapshot.profile(), contract_for_check);
+            if let Some(checked) = &outcome.checked {
+                if options.strict_css
+                    && let Err(err) = crate::css::strict::validate_program(&checked.program)
+                {
+                    push_dedup_diag(&mut raw_diagnostics, err.locate(&checked.program.sources));
+                }
+                if report && !any_parse_error && link_diags_clean {
+                    let mut ledger = checked.a11y_ledger().clone();
+                    ledger.finalize_for_mode(options.require_wcag_aa);
+                    a11y_report = Some(ledger);
+                }
+            }
             semantic_checks_run = true;
             raw_diagnostics.extend(outcome.diagnostics);
             if contract_raw.is_some() && !outcome.flow_contract_checked {
@@ -519,7 +552,10 @@ fn diagnose_uncached(
             Severity::Error => IdeSeverity::Error,
             Severity::Warning => IdeSeverity::Warning,
         };
-        if !include_warnings && severity == IdeSeverity::Warning {
+        if !include_warnings
+            && severity == IdeSeverity::Warning
+            && (!options.require_wcag_aa || diag.wcag_sc.is_empty())
+        {
             continue;
         }
         let file = diag
@@ -566,6 +602,8 @@ fn diagnose_uncached(
         let (expected, actual) = extract_expected_actual(&diag.message);
         let candidates = suggest_candidates(&diag.code, &diag.message, &symbol_pool);
         let mut ide_diag = IdeDiagnostic {
+            wcag_sc: diag.wcag_sc.clone(),
+            quick_fix: diag.quick_fix.clone(),
             diagnostic_id: String::new(),
             code: diag.code,
             severity,
@@ -627,6 +665,11 @@ fn diagnose_uncached(
             &diag.message,
             occ,
         );
+        // Promotion is presentation policy. A fix must still target the same
+        // snapshot and occurrence when revalidated by apply_quick_fix.
+        if options.require_wcag_aa && !diag.wcag_sc.is_empty() {
+            diag.severity = IdeSeverity::Error;
+        }
     }
 
     let error_count = enriched
@@ -638,7 +681,11 @@ fn diagnose_uncached(
         .filter(|d| d.severity == IdeSeverity::Warning)
         .count();
 
+    if report && a11y_report.is_none() {
+        checks_skipped.push("a11y_report".to_owned());
+    }
     DiagnoseResult {
+        a11y_report,
         valid: error_count == 0 && (semantic_checks_run || all_library_files),
         semantic_checks_run,
         checks_skipped,

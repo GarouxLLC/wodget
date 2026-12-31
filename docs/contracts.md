@@ -2334,6 +2334,12 @@ claim):
     `not_run`), and a Tier 3 human-review checklist of actual app `alt` texts,
     headings, link names, error copy, composite widgets, unresolved static
     contrast items, and unresolved dynamic accessible names (`unresolved_names`).
+  - The [editor review](accessibility-evidence.md) reads the same effective
+    sources as ordinary diagnostics. WCAG criteria and remediation guidance
+    travel with source locations. Only explicit requests promote static
+    findings or enforce strict CSS. LSP and MCP return reports in memory.
+    A missing ledger is a skipped check. CLI static Web compilation runs the
+    same gates before emitting files. Browser and human results stay separate.
   - Standard accessible composite primitives (`<Dialog>`, `<Drawer>`, `<Tabs>`,
     `<Accordion>`, `<Menu>`, `<Combobox>`, `<TreeView>`, `<LiveAnnouncer>`)
     compose native `<dialog>`/Popover/`inert`, pure actor state, roving
@@ -2350,10 +2356,14 @@ claim):
     subtrees containing nested live regions) behind `HydrationGate === Live`
     with bounded per-parent logical pending child tracking
     (`MAX_PENDING_DEFERRED_NODES = 16384`), unified structural-before-listener/activation
-    hydration flush order in both per-actor and legacy paths, actor-root parent
-    admission via `canInsertIntoParent` (keeping `canMutatePatchNode` rejecting
-    actor roots), disposal, stale-node, and `AI-03` ownership guards in
-    `dom_shell/{core,hydrate}.rs`.
+    hydration flush order in both per-actor and legacy paths. Connected text,
+    role and aria-live writes coalesce by node and field during the hold.
+    The staged publisher checks for unchanged values at release. Actor
+    reset, failed confirmation and disposal discard pending writes.
+    In `dom_shell/assets/core/control_helpers.mjs`, `canInsertIntoParent`
+    allows an actor root as a parent while `canMutatePatchNode` rejects
+    direct changes to it. Deferred writes still check disposal, stale
+    nodes and actor ownership (`AI-03`).
   - Automated headless Chromium tests verify zero cross-actor style bleed,
     SSR/WASM hydrated computed-style parity, `HydrationGate` live-region
     deferral across both batched production and genuine multi-frame pending

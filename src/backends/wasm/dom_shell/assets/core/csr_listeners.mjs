@@ -14,6 +14,7 @@
         isPendingInsertInto = stageAuxBinding,
         pendingInsertKey = stageAuxBinding,
         queueDeferredDomOp = stageAuxBinding,
+        shouldDeferLiveWrite = stageAuxBinding,
         subtreeHasLiveRegion = stageAuxBinding;
   const pendingDeferredInserts = { get: stageAuxBinding },
         pendingLogicalOrder = pendingDeferredInserts;

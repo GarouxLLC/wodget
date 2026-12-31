@@ -67,6 +67,25 @@ fn collect_declared_overlay_slots<'a>(
 
 /// Validates all styles in `program` under `--strict-css`.
 pub fn validate_program(program: &Program) -> Result<(), Diagnostic> {
+    validate_rules(program).map_err(|diag| {
+        let hint = match diag.code.as_str() {
+            "STRICT_CSS_EXTERNAL_URL" => "Use a declared local asset or font.",
+            "STRICT_CSS_ATTR_SELECTOR" | "STRICT_CSS_SELECTOR" => {
+                "Use a class selector scoped to the component or actor."
+            }
+            "STRICT_CSS_POSITION_FIXED" => {
+                "Use normal layout or move the fixed element to a declared overlay slot."
+            }
+            "STRICT_CSS_Z_INDEX" => {
+                "Use a bounded local stacking value or a declared overlay slot."
+            }
+            _ => return diag,
+        };
+        diag.with_quick_fix(hint)
+    })
+}
+
+fn validate_rules(program: &Program) -> Result<(), Diagnostic> {
     // Only slots explicitly declared `<actor-slot name="..." overlay="true" />`
     // in the static layout receive overlay/layering privileges (never substring
     // heuristics on slot names).
