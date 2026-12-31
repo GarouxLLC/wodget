@@ -7,7 +7,7 @@ use crate::{
     modules::LinkedProgram,
     providers::{
         Binding, Transport,
-        neutral::{admission, contract, doc_markdown as md},
+        neutral::{admission, contract, doc_markdown as md, sankey},
     },
 };
 use serde::Deserialize;
@@ -17,7 +17,56 @@ pub const MANIFEST_BYTES: usize = 16 * 1024;
 pub const MARKDOWN_SHA256: &str =
     "e9e2964adfb31d5ea95893e031237355db8726cb644b502ab98ef6c29f2935db";
 pub const MARKDOWN_WASM: &[u8] = include_bytes!("../../stdlib/markdown/1.0.0/doc_markdown_v1.wasm");
-const PACKAGE: &str = "std/markdown";
+pub const CHARTS_SHA256: &str = "cb10cdab1358cd75fe8a657a8b09ee486b6c2a5f4ac4556349280a277b41c8ef";
+pub const CHARTS_WASM: &[u8] = include_bytes!("../../stdlib/charts/1.0.0/sankey_layout_v1.wasm");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Library {
+    Markdown,
+    Charts,
+}
+
+impl Library {
+    pub(crate) fn named(namespace: &str) -> Option<Self> {
+        match namespace {
+            "markdown" => Some(Self::Markdown),
+            "charts" => Some(Self::Charts),
+            _ => None,
+        }
+    }
+    pub(crate) fn namespace(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Charts => "charts",
+        }
+    }
+    fn artifact(self) -> (&'static [u8], &'static str, &'static str) {
+        match self {
+            Self::Markdown => (MARKDOWN_WASM, MARKDOWN_SHA256, md::BINDING_ID),
+            Self::Charts => (CHARTS_WASM, CHARTS_SHA256, sankey::BINDING_ID),
+        }
+    }
+    pub(crate) fn contract(self) -> contract::Contract {
+        match self {
+            Self::Markdown => md::contract(),
+            Self::Charts => sankey::contract(),
+        }
+    }
+    pub(crate) fn query(self, export: &str) -> &str {
+        match self {
+            Self::Charts if export == sankey::EXPORT => "sankey",
+            _ => export,
+        }
+    }
+    fn export(self, query: &str) -> Option<&str> {
+        match self {
+            Self::Markdown => md::op_id_for_export(query).map(|_| query),
+            Self::Charts => (query == "sankey").then_some(sankey::EXPORT),
+        }
+    }
+}
+
+type Libraries = BTreeSet<Library>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +90,7 @@ fn at(t: &Token, code: &str, message: &str) -> Diagnostic {
         .at_span(Span::parsed(t.line, t.column, t.start, t.end))
 }
 
-fn selection(bytes: &[u8]) -> Result<bool, Diagnostic> {
+fn selection(bytes: &[u8]) -> Result<Libraries, Diagnostic> {
     if bytes.len() > MANIFEST_BYTES {
         return Err(error("STD_MANIFEST", "manifest exceeds 16 KiB"));
     }
@@ -50,24 +99,31 @@ fn selection(bytes: &[u8]) -> Result<bool, Diagnostic> {
     if manifest.schema_version != 1 {
         return Err(error("STD_VERSION", "expected manifest schema_version 1"));
     }
-    let mut selected = false;
+    let mut selected = Libraries::new();
     for pin in manifest.dependencies {
-        if pin.name != PACKAGE {
-            return Err(error("STD_PACKAGE", "unknown standard package"));
-        }
-        if selected {
-            return Err(error("STD_DUPLICATE", "duplicate std/markdown dependency"));
-        }
-        if pin.version != "1.0.0" {
-            return Err(error("STD_VERSION", "std/markdown requires exactly 1.0.0"));
-        }
-        if pin.sha256 != MARKDOWN_SHA256 {
+        let lib = pin
+            .name
+            .strip_prefix("std/")
+            .and_then(Library::named)
+            .ok_or_else(|| error("STD_PACKAGE", "unknown standard package"))?;
+        if !selected.insert(lib) {
             return Err(error(
-                "STD_DIGEST",
-                "std/markdown digest differs from toolchain",
+                "STD_DUPLICATE",
+                format!("duplicate {} dependency", pin.name),
             ));
         }
-        selected = true;
+        if pin.version != "1.0.0" {
+            return Err(error(
+                "STD_VERSION",
+                format!("{} requires exactly 1.0.0", pin.name),
+            ));
+        }
+        if pin.sha256 != lib.artifact().1 {
+            return Err(error(
+                "STD_DIGEST",
+                format!("{} digest differs from toolchain", pin.name),
+            ));
+        }
     }
     Ok(selected)
 }
@@ -102,66 +158,91 @@ fn ident(t: &Token, name: &str) -> bool {
     matches!(&t.kind,Kind::Ident(s) if s==name)
 }
 
-// Only the prelude and qualified operation tokens change. Strings, comments,
-// view blocks and all ranges in the captured app retain their original positions.
-pub(super) fn lower_entry(source: &mut String) -> Result<Option<usize>, Diagnostic> {
-    let tokens = lexer::lex(source)?;
-    if !ident(&tokens[0], "use") {
-        return Ok(None);
-    }
-    let Some([_, std, slash, name, semi, next]) = tokens.get(..6) else {
-        return Err(at(
-            &tokens[0],
-            "STD_USE",
-            "expected use std/markdown; before app",
-        ));
-    };
-    if !ident(std, "std") || slash.kind != Kind::Symbol('/') || semi.kind != Kind::Symbol(';') {
-        return Err(at(std, "STD_USE", "expected use std/markdown; before app"));
-    }
-    if !ident(name, "markdown") {
-        return Err(at(name, "STD_PACKAGE", "unknown standard package"));
-    }
-    if ident(next, "use") {
-        return Err(at(
-            next,
-            "STD_DUPLICATE",
-            "only one std/markdown import is supported",
-        ));
-    }
-    if !ident(next, "app") {
-        return Err(at(next, "STD_USE", "use is restricted to the entry app"));
-    }
-    for t in &tokens[..5] {
-        source.replace_range(t.start..t.end, &" ".repeat(t.end - t.start));
-    }
-    for (i, t) in tokens.iter().enumerate().skip(5) {
-        if matches!(&t.kind,Kind::Ident(s) if s.starts_with("markdown_")) {
+pub(crate) fn prelude(source: &str, tokens: &[Token]) -> Result<(usize, Libraries), Diagnostic> {
+    let mut libs = Libraries::new();
+    let mut start = 0;
+    while ident(&tokens[start], "use") {
+        let bad = || {
+            at(
+                &tokens[start],
+                "STD_USE",
+                "expected use std/<package>; before app",
+            )
+        };
+        let Some([_, std, slash, name, semi, _]) = tokens.get(start..start + 6) else {
+            return Err(bad());
+        };
+        if !ident(std, "std") || slash.kind != Kind::Symbol('/') || semi.kind != Kind::Symbol(';') {
+            return Err(bad());
+        }
+        let lib = Library::named(&source[name.start..name.end])
+            .ok_or_else(|| at(name, "STD_PACKAGE", "unknown standard package"))?;
+        if !libs.insert(lib) {
             return Err(at(
-                t,
-                "STD_COLLISION",
-                "markdown_ is reserved by use std/markdown",
+                name,
+                "STD_DUPLICATE",
+                "duplicate standard package import",
             ));
         }
-        if !ident(t, "markdown") {
-            continue;
-        }
-        let Some([dot, op]) = tokens.get(i + 1..i + 3) else {
-            return Err(at(t, "STD_COLLISION", "markdown is a package name"));
-        };
-        if tokens[i - 1].kind == Kind::Symbol('.')
-            || dot.kind != Kind::Symbol('.')
-            || dot.start != t.end
-            || dot.end != op.start
-        {
-            return Err(at(t, "STD_COLLISION", "expected markdown.operation"));
-        }
-        if !matches!(&op.kind,Kind::Ident(s) if md::op_id_for_export(s).is_some()) {
-            return Err(at(op, "STD_EXPORT", "unknown std/markdown query"));
-        }
-        source.replace_range(dot.start..dot.end, "_");
+        start += 5;
     }
-    Ok(Some(semi.end))
+    if libs.is_empty() {
+        return Ok((0, libs));
+    }
+    if !ident(&tokens[start], "app") {
+        return Err(at(
+            &tokens[start],
+            "STD_USE",
+            "use is restricted to the entry app",
+        ));
+    }
+    Ok((start, libs))
+}
+
+// Only the prelude and qualified operation tokens change. Strings, comments,
+// view blocks and all ranges in the captured app retain their original positions.
+pub(super) fn lower_entry(source: &mut String) -> Result<Option<(usize, Libraries)>, Diagnostic> {
+    let tokens = lexer::lex(source)?;
+    let (start, libs) = prelude(source, &tokens)?;
+    if start == 0 {
+        return Ok(None);
+    }
+    for t in &tokens[..start] {
+        source.replace_range(t.start..t.end, &" ".repeat(t.end - t.start));
+    }
+    for (i, t) in tokens.iter().enumerate().skip(start) {
+        let Kind::Ident(s) = &t.kind else { continue };
+        for &lib in &libs {
+            let ns = lib.namespace();
+            if s.strip_prefix(ns)
+                .is_some_and(|suffix| suffix.starts_with('_'))
+            {
+                return Err(at(
+                    t,
+                    "STD_COLLISION",
+                    "identifier uses a reserved package prefix",
+                ));
+            }
+            if s != ns {
+                continue;
+            }
+            let Some([dot, op]) = tokens.get(i + 1..i + 3) else {
+                return Err(at(t, "STD_COLLISION", "reserved package name"));
+            };
+            if tokens[i - 1].kind == Kind::Symbol('.')
+                || dot.kind != Kind::Symbol('.')
+                || dot.start != t.end
+                || dot.end != op.start
+            {
+                return Err(at(t, "STD_COLLISION", "expected package.operation"));
+            }
+            if !matches!(&op.kind,Kind::Ident(q) if lib.export(q).is_some()) {
+                return Err(at(op, "STD_EXPORT", "unknown standard query"));
+            }
+            source.replace_range(dot.start..dot.end, "_");
+        }
+    }
+    Ok(Some((tokens[start - 1].end, libs)))
 }
 
 pub type Admission = (admission::Inputs, crate::boundary::admission::Policy);
@@ -175,47 +256,44 @@ pub struct Resolved {
 pub fn load(
     entry: &Path,
     root: Option<&Path>,
-    policy: Policy,
+    mut policy: Policy,
     manifest: &[u8],
 ) -> Result<Resolved, Diagnostic> {
     let selected = selection(manifest)?;
-    let mut used = false;
-    let linked = crate::source_files::load_with_entry(entry, root, |text| {
-        used = lower_entry(text)?.is_some();
-        if used != selected {
-            return Err(error(
-                "STD_SELECTION",
-                "use declarations and manifest dependencies must match exactly",
-            ));
-        }
-        Ok(())
-    })?;
-    if !used {
-        return Ok(Resolved {
-            linked,
-            policy,
-            admission: None,
-        });
-    }
-    bind(linked, policy)
+
+    let mut admission = None;
+    let linked = crate::source_files::load_with_entry(
+        entry,
+        root,
+        |text| {
+            let used = lower_entry(text)?.map(|(_, libs)| libs).unwrap_or_default();
+            if used != selected {
+                return Err(error(
+                    "STD_SELECTION",
+                    "use declarations and manifest dependencies must match exactly",
+                ));
+            }
+            Ok(())
+        },
+        |program| {
+            if !selected.is_empty() {
+                admission = Some(bind(program, &mut policy, &selected)?);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(Resolved {
+        linked,
+        policy,
+        admission,
+    })
 }
 
-fn bind(mut linked: LinkedProgram, mut policy: Policy) -> Result<Resolved, Diagnostic> {
-    if crate::artifacts::digest(MARKDOWN_WASM) != MARKDOWN_SHA256 {
-        return Err(error(
-            "STD_DIGEST",
-            "bundled std/markdown differs from toolchain pin",
-        ));
-    }
-    confined(MARKDOWN_WASM)?;
-    let contract = md::contract();
-    let p = &mut linked.program;
-    let collision = |name: &str| {
-        error(
-            "STD_COLLISION",
-            format!("reserved standard declaration {name}"),
-        )
-    };
+fn bind(
+    program: &mut ast::Program,
+    policy: &mut Policy,
+    selected: &Libraries,
+) -> Result<Admission, Diagnostic> {
     if policy
         .providers
         .values()
@@ -226,6 +304,52 @@ fn bind(mut linked: LinkedProgram, mut policy: Policy) -> Result<Resolved, Diagn
             "manual neutral providers cannot override standard bindings",
         ));
     }
+    let rejected = |e| error("STD_ADMISSION", format!("standard binding rejected: {e:?}"));
+    let mut combined: Option<(admission::Package, crate::boundary::admission::Policy)> = None;
+    for &lib in selected {
+        let (bytes, digest, binding) = lib.artifact();
+        if crate::artifacts::digest(bytes) != digest {
+            return Err(error(
+                "STD_DIGEST",
+                "bundled module differs from toolchain pin",
+            ));
+        }
+        confined(bytes)?;
+        declare(program, policy, lib, binding)?;
+        let (package, approval) = match lib {
+            Library::Markdown => md::package_and_approval_for_policy(policy, digest),
+            Library::Charts => sankey::package_and_approval_for_policy(policy, digest),
+        }
+        .map_err(rejected)?;
+        if let Some((inputs, grants)) = &mut combined {
+            inputs.contracts.extend(package.contracts);
+            inputs.bindings.extend(package.bindings);
+            grants.bindings.extend(approval.bindings);
+            for (actor, uses) in approval.actors {
+                grants.actors.entry(actor).or_default().extend(uses);
+            }
+        } else {
+            combined = Some((package, approval));
+        }
+    }
+    let (package, approval) = combined.expect("nonempty selection");
+    let inputs = admission::Inputs::validate(package).map_err(rejected)?;
+    Ok((inputs, approval))
+}
+
+fn declare(
+    p: &mut ast::Program,
+    policy: &mut Policy,
+    lib: Library,
+    binding: &str,
+) -> Result<(), Diagnostic> {
+    let contract = lib.contract();
+    let collision = |name: &str| {
+        error(
+            "STD_COLLISION",
+            format!("reserved standard declaration {name}"),
+        )
+    };
     for (name, definition) in contract.schemas {
         let contract::Definition::Record { fields } = definition else {
             return Err(error("STD_SCHEMA", "expected closed records"));
@@ -261,25 +385,28 @@ fn bind(mut linked: LinkedProgram, mut policy: Policy) -> Result<Resolved, Diagn
             type_parameters: vec![],
         });
     }
+    let prefix = format!("{}_", lib.namespace());
     let requested: BTreeSet<_> = policy
         .actors
         .values()
         .flat_map(|a| &a.uses)
-        .filter(|s| s.starts_with("markdown_"))
+        .filter(|s| s.starts_with(&prefix))
         .cloned()
         .collect();
     if requested.is_empty() {
         return Err(error(
             "STD_GRANT",
-            "policy must explicitly permit a markdown query",
+            format!("policy must explicitly permit a {} query", lib.namespace()),
         ));
     }
     for name in requested {
-        let export = &name["markdown_".len()..];
+        let export = lib
+            .export(&name[prefix.len()..])
+            .ok_or_else(|| error("STD_EXPORT", "unknown query in policy"))?;
         let op = contract
             .operations
             .get(export)
-            .ok_or_else(|| error("STD_EXPORT", "unknown markdown query in policy"))?;
+            .ok_or_else(|| error("STD_EXPORT", "unknown standard query in policy"))?;
         if policy.operations.contains_key(&name)
             || policy.capabilities.contains_key(&name)
             || policy.providers.contains_key(&name)
@@ -334,17 +461,11 @@ fn bind(mut linked: LinkedProgram, mut policy: Policy) -> Result<Resolved, Diagn
                 transport: Transport::Neutral,
                 path: String::new(),
                 adapter: None,
-                configuration: Some(serde_json::json!({"binding":md::BINDING_ID,"export":export})),
+                configuration: Some(serde_json::json!({"binding":binding,"export":export})),
             },
         );
     }
-    let admission = md::admission_for_policy(&policy, MARKDOWN_SHA256)
-        .map_err(|e| error("STD_ADMISSION", format!("standard binding rejected: {e:?}")))?;
-    Ok(Resolved {
-        linked,
-        policy,
-        admission: Some(admission),
-    })
+    Ok(())
 }
 
 #[cfg(all(test, feature = "wasm-validate"))]

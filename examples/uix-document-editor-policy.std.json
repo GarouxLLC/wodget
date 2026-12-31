@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": [
+        "markdown_parse_document",
+        "markdown_export_document",
+        "markdown_normalize_command",
+        "editor"
+      ]
+    }
+  },
+  "records": {
+    "DocumentStyle": {
+      "root": "text",
+      "paragraph": "text",
+      "heading": "text",
+      "list": "text",
+      "table": "text",
+      "cell": "text",
+      "code": "text",
+      "image": "text",
+      "reference": "text",
+      "selection": "text"
+    },
+    "EditorInput": {
+      "document": {
+        "record": "DocDocument"
+      },
+      "revision": "number",
+      "editable": "bool",
+      "style": {
+        "record": "DocumentStyle"
+      },
+      "command": {
+        "option": {
+          "record": "DocEditCommand"
+        }
+      },
+      "command_seq": "number"
+    },
+    "EditorReady": {
+      "revision": "number",
+      "blocks": "number"
+    },
+    "EditorChanged": {
+      "revision": "number",
+      "sequence": "number",
+      "document": {
+        "record": "DocDocument"
+      }
+    },
+    "EditorSelection": {
+      "block_id": "text",
+      "block_kind": "text",
+      "marks": {
+        "list": "text"
+      },
+      "can_undo": "bool",
+      "can_redo": "bool"
+    },
+    "EditorCommandApplied": {
+      "command_seq": "number",
+      "changed": "bool",
+      "sequence": "number"
+    },
+    "EditorRejected": {
+      "reason": "text"
+    }
+  },
+  "unions": {
+    "EditorEvent": {
+      "Ready": {
+        "record": "EditorReady"
+      },
+      "Changed": {
+        "record": "EditorChanged"
+      },
+      "SelectionChanged": {
+        "record": "EditorSelection"
+      },
+      "CommandApplied": {
+        "record": "EditorCommandApplied"
+      },
+      "Rejected": {
+        "record": "EditorRejected"
+      }
+    }
+  },
+  "operations": {
+    "editor": {
+      "kind": "view",
+      "input": {
+        "record": "EditorInput"
+      },
+      "output": {
+        "record": "EditorEvent"
+      },
+      "binding": "editor"
+    }
+  },
+  "providers": {
+    "editor": {
+      "transport": "host",
+      "adapter": "document_editor"
+    }
+  }
+}

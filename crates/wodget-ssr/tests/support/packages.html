@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="host"></div>
+<script type="module">
+window.result = (async () => {
+  const { mount } = await import("/dom-shell.mjs");
+  const params = new URLSearchParams(location.search);
+  const editor = params.has("editor");
+  const hydrate = params.has("hydrate");
+  let root = document.getElementById("host");
+  if (hydrate) {
+    const html = await (await fetch("/snapshot")).text();
+    const snapshot = new DOMParser().parseFromString(html, "text/html");
+    for (const script of snapshot.querySelectorAll('script[type="module"]')) script.remove();
+    root.innerHTML = snapshot.body.innerHTML;
+    root = root.querySelector('[data-wodget-ssr="true"]');
+    if (!root) throw Error("SSR root missing");
+  }
+  const module = editor ? "platform.doc.markdown.v1" : "platform.layout.sankey.v1";
+  const opIds = editor ? {
+    markdown_parse_document: 0, markdown_export_document: 1, markdown_normalize_command: 2
+  } : { charts_sankey: 0 };
+  const handle = await mount(root, {
+    config: "/manifest.json", assetBase: "/", ...(hydrate ? { confirmReplay: () => true } : {}),
+    capabilities: { [module]: { kind: "wasm", url: "/package.wasm", opIds } }
+  });
+  const waitFor = async predicate => {
+    for (let n = 0; n < 300; n++) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw Error(root.innerText.slice(0, 520));
+  };
+  const stats = handle.getStats();
+  if (hydrate && (!stats.hydrated || stats.hydrationFallback)) throw Error("SSR replay failed");
+  if (editor) {
+    await waitFor(() => root.querySelector(".outline-item")?.textContent === "Sales report");
+    root.querySelector(".parse").click();
+    await waitFor(() => root.querySelector(".status")?.textContent.startsWith("Parsed"));
+    root.querySelector(".export").click();
+    await waitFor(() => root.querySelector(".exported"));
+    return root.querySelector(".exported").textContent.trim();
+  }
+  const ribbons = () => root.querySelectorAll("svg path[stroke-width]");
+  await waitFor(() => ribbons().length === 44);
+  const before = ribbons()[0].getAttribute("d");
+  root.querySelectorAll(".scenario-btn")[1].click();
+  await waitFor(() => ribbons().length === 45);
+  const after = ribbons()[0].getAttribute("d");
+  return [before, after, root.querySelector(".studio-title").textContent];
+})();
+</script>

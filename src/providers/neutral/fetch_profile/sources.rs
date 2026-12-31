@@ -5042,6 +5042,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/providers/neutral/local_query.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/neutral/local_query.rs"
+        )),
+    ),
+    (
         "src/providers/neutral/material.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -5079,6 +5087,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/providers/neutral/relays.rs"
+        )),
+    ),
+    (
+        "src/providers/neutral/sankey.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/neutral/sankey.rs"
         )),
     ),
     (

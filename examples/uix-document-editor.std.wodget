@@ -1,0 +1,291 @@
+use std/markdown;
+app "Visual document editor" {
+  layout workspace;
+  style {
+    body {
+      font-family: system-ui, sans-serif;
+      background: #f4f6fa;
+      color: #26344b;
+    }
+    .editor-page {
+      max-width: 960px;
+      margin: 32px auto;
+      padding: 24px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 8px;
+      background: #e8edf5;
+      border-radius: 12px;
+    }
+    .tool {
+      padding: 4px 8px;
+      min-height: 30px;
+      font-size: 12px;
+      line-height: 20px;
+      border: 1px solid #b9c8dc;
+      border-radius: 6px;
+      background: white;
+      color: #203655;
+    }
+    .editor-surface {
+      margin-top: 16px;
+      min-height: 340px;
+      border: 1px solid #b9c8dc;
+      border-radius: 12px;
+      background: white;
+    }
+    .doc-root {
+      padding: 32px;
+      line-height: 1.6;
+    }
+    .doc-paragraph {
+      margin: 12px 0;
+      white-space: pre-wrap;
+    }
+    .doc-heading {
+      color: #163d68;
+      line-height: 1.25;
+    }
+    .status {
+      padding: 8px 0;
+      color: #385675;
+    }
+  }
+
+  record DocumentStyle {
+    root: text;
+    paragraph: text;
+    heading: text;
+    list: text;
+    table: text;
+    cell: text;
+    code: text;
+    image: text;
+    reference: text;
+    selection: text;
+  }
+  record EditorInput {
+    document: DocDocument;
+    revision: number;
+    editable: bool;
+    style: DocumentStyle;
+    command: option<DocEditCommand>;
+    command_seq: number;
+  }
+  record EditorReady {
+    revision: number;
+    blocks: number;
+  }
+  record EditorChanged {
+    revision: number;
+    sequence: number;
+    document: DocDocument;
+  }
+  record EditorSelection {
+    block_id: text;
+    block_kind: text;
+    marks: list<text>;
+    can_undo: bool;
+    can_redo: bool;
+  }
+  record EditorCommandApplied {
+    command_seq: number;
+    changed: bool;
+    sequence: number;
+  }
+  record EditorRejected {
+    reason: text;
+  }
+  union EditorEvent {
+    Ready(EditorReady);
+    Changed(EditorChanged);
+    SelectionChanged(EditorSelection);
+    CommandApplied(EditorCommandApplied);
+    Rejected(EditorRejected);
+  }
+  capability editor view(EditorInput) -> EditorEvent;
+
+  fn empty_doc() -> DocDocument = DocDocument {
+    blocks: [],
+    outline: []
+  };
+
+  fn default_style() -> DocumentStyle = DocumentStyle {
+    root: "doc-root",
+    paragraph: "doc-paragraph",
+    heading: "doc-heading",
+    list: "doc-list",
+    table: "doc-table",
+    cell: "doc-cell",
+    code: "doc-code",
+    image: "doc-image",
+    reference: "doc-reference",
+    selection: ""
+  };
+
+  actor main {
+    uses markdown.parse_document, markdown.export_document, markdown.normalize_command, editor;
+    ref edit: element_ref<editor>;
+    state current: DocDocument = { blocks: [], outline: [] };
+    state revision: number = 1;
+    state sequence: number = 0;
+    state command: option<DocEditCommand> = null;
+    state command_seq: number = 0;
+    state active_block_id: text = "";
+    state can_undo: bool = false;
+    state can_redo: bool = false;
+    state source_text: text = "# Sales report\n\nLocal draft.";
+    state exported: text = "";
+    state status: text = "Loading";
+
+    resource initial: ParseOutput = markdown.parse_document(ParseInput {
+      source: source_text, format: "markdown", references: true
+    }) ready loaded;
+
+    action loaded(v: ParseOutput) {
+      set current = v.document;
+      set revision = revision + 1;
+      set status = "Loaded";
+    }
+
+    action import_markdown() {
+      await settled res = markdown.parse_document(ParseInput {
+        source: source_text,
+        format: "markdown",
+        references: true
+      });
+      match (res) {
+        Returned(out) => {
+          set current = out.document;
+          set revision = revision + 1;
+          set status = "Parsed " + text(length(out.document.blocks)) + " blocks";
+        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
+      }
+    }
+
+    action export_markdown() {
+      await settled res = markdown.export_document(ExportInput {
+        document: current,
+        format: "markdown",
+        references: true
+      });
+      match (res) {
+        Returned(out) => {
+          set exported = out.text;
+          set status = "Exported";
+        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
+      }
+    }
+
+    action apply_normalized_heading(level: number) {
+      await settled res = markdown.normalize_command(NormalizeInput {
+        document: current,
+        command: DocEditCommand {
+          kind: "set_heading",
+          block_id: active_block_id,
+          index: 0,
+          text: "",
+          level: level,
+          mark: "",
+          href: "",
+          language: ""
+        }
+      });
+      match (res) {
+        Returned(out) => {
+          if (out.changed) {
+            set current = out.document;
+            set revision = revision + 1;
+          }
+        }
+        Failed(e) => {}
+        Unknown(e) => {}
+        Cancelled => {}
+      }
+    }
+
+    action send_cmd(kind: text, mark: text) {
+      set command_seq = command_seq + 1;
+      set command = DocEditCommand {
+        kind: kind,
+        block_id: active_block_id,
+        index: 0,
+        text: "",
+        level: 0,
+        mark: mark,
+        href: "",
+        language: ""
+      };
+    }
+
+    action on_editor(ev: EditorEvent) {
+      match (ev) {
+        Ready(info) => {
+          set status = "Ready (" + text(info.blocks) + " blocks)";
+        }
+        Changed(ch) => {
+          set current = ch.document;
+          set sequence = ch.sequence;
+        }
+        SelectionChanged(sel) => {
+          set active_block_id = sel.block_id;
+          set can_undo = sel.can_undo;
+          set can_redo = sel.can_redo;
+        }
+        CommandApplied(res) => {
+          set sequence = res.sequence;
+        }
+        Rejected(rej) => {
+          set status = rej.reason;
+        }
+      }
+    }
+
+    view {
+      <div class="editor-page">
+        <div class="toolbar">
+          <button type="button" class="tool undo" disabled={!can_undo} on:click={send_cmd("undo", "")}>Undo</button>
+          <button type="button" class="tool redo" disabled={!can_redo} on:click={send_cmd("redo", "")}>Redo</button>
+          <button type="button" class="tool bold" on:click={send_cmd("toggle_mark", "strong")}>Bold</button>
+          <button type="button" class="tool italic" on:click={send_cmd("toggle_mark", "emphasis")}>Italic</button>
+          <button type="button" class="tool heading" on:click={apply_normalized_heading(2)}>H2</button>
+          <button type="button" class="tool parse" on:click={import_markdown()}>Parse Markdown</button>
+          <button type="button" class="tool export" on:click={export_markdown()}>Export Markdown</button>
+        </div>
+        <p class="status">{status}</p>
+        <nav class="doc-outline" aria-label="Document outline">
+          {#each current.outline as h key h.node}
+            <span class="outline-item">{h.text}</span>
+          {/each}
+        </nav>
+        <section class="editor-surface">
+          <host
+            ref={edit}
+            capability="editor"
+            value={EditorInput {
+              document: current,
+              revision: revision,
+              editable: true,
+              style: default_style(),
+              command: command,
+              command_seq: command_seq
+            }}
+            on:event={on_editor(event)}
+          ></host>
+        </section>
+        {#if exported != ""}
+          <pre class="exported">{exported}</pre>
+        {/if}
+      </div>
+    }
+  }
+}

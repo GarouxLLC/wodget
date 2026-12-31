@@ -3,8 +3,10 @@
 [Guide index](README.md) · [Security model](security.md) · [Build workflow](building.md)
 
 For WASM embeds, [offline standard packages](../functional-package-decisions.md#p2-offline-standard-packages)
-explains how to select `use std/markdown;` in the entry app, pin the package
-in a manifest and grant a specific query to an actor.
+explains how to select `use std/markdown;`, `use std/charts;` or both, pin
+each package in a manifest and grant a specific query to an actor. The
+[editor and Sankey examples](../standard-package-examples.md) show how to
+build the apps and register the local modules.
 
 Use `let needle = lower_ascii(query) in ...` for an expression-local value
 and `row with { stage: "Won" }` for a shallow copy. See the

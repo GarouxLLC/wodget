@@ -425,3 +425,93 @@ fn wasm_render_rejection_rolls_back_even_after_error_history_fills() {
         }
     }
 }
+
+#[path = "../../../../tests/support/package_examples.rs"]
+mod package_examples;
+
+#[test]
+#[ignore = "requires real Chromium and both runtime pairs"]
+fn offline_package_examples() {
+    use wodget::{language::stdlib, wasm, web::profile::Profile};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    for (entry, bytes, editor) in [
+        ("editor", stdlib::MARKDOWN_WASM, true),
+        ("sankey", stdlib::CHARTS_WASM, false),
+    ] {
+        let mut expected = None;
+        for explicit in [false, true] {
+            let app = package_examples::example(&root, editor, explicit);
+            let (inputs, approval) = app.admission.unwrap();
+            for mode in MODES {
+                for hydrate in [false, true] {
+                    eprintln!("package {entry} explicit={explicit} {mode:?} hydrate={hydrate}");
+                    let mut bundle = wasm::compile_wasm_neutral_linked(
+                        &app.linked,
+                        &app.policy,
+                        Profile::Uix1,
+                        &inputs,
+                        &approval,
+                        &wasm::WasmEmitOptions {
+                            embed: true,
+                            enable_ssr: hydrate,
+                            value_profile: Some(wasm::ValueProfile::Complete),
+                            per_actor_isolation: !matches!(mode, Mode::Shared),
+                            staged_isolation: matches!(mode, Mode::Staged),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    let key = if matches!(mode, Mode::Staged) {
+                        "WODGET_STAGED_RUNTIME_DIR"
+                    } else {
+                        "WODGET_IMMEDIATE_RUNTIME_DIR"
+                    };
+                    bundle
+                        .attach_runtime_dir(&PathBuf::from(env::var_os(key).unwrap()))
+                        .unwrap();
+                    let mut routes = Routes::new();
+                    if hydrate {
+                        routes.insert(
+                            "/snapshot".into(),
+                            ("text/html".into(), render(&bundle).into_bytes()),
+                        );
+                    }
+                    let mut files =
+                        bundle_files(bundle, &mut routes, include_str!("packages.html").into());
+                    serve_files(&mut routes, &mut files, false);
+                    routes.insert(
+                        "/package.wasm".into(),
+                        ("application/wasm".into(), bytes.to_vec()),
+                    );
+                    let server = StaticServer::start(routes);
+                    let mut browser = BrowserSession::launch();
+                    browser.navigate(&format!(
+                        "{}/?{}{}",
+                        server.base_url,
+                        if editor { "editor" } else { "charts" },
+                        if hydrate { "&hydrate" } else { "" }
+                    ));
+                    let result = browser
+                        .cdp
+                        .eval_promise("window.result")
+                        .unwrap_or_else(|e| panic!("{e:?} {:?}", browser.cdp.console_errors));
+                    assert!(
+                        browser.cdp.console_errors.is_empty(),
+                        "{:?}",
+                        browser.cdp.console_errors
+                    );
+                    if editor {
+                        assert_eq!(result, json!("# Sales report\n\nLocal draft."));
+                    } else {
+                        assert_eq!(result[2], "Global Energy Grid Flow");
+                        for path in [&result[0], &result[1]] {
+                            assert!(path.as_str().unwrap().starts_with('M'));
+                        }
+                        assert_ne!(result[0], result[1]);
+                    }
+                    assert_eq!(expected.get_or_insert_with(|| result.clone()), &result);
+                }
+            }
+        }
+    }
+}

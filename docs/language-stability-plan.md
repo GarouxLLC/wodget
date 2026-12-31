@@ -128,11 +128,13 @@ and P2 after L1. Package work can proceed alongside pure builtin work.
   network, storage, time or credential authority. Reject unresolved or
   incompatible packages before execution. Check zero imports and bounded
   input, work and output for confined packages.
-- [ ] **P3 · First packages, after P2.** Adapt the document editor and Sankey
-  examples to `std/markdown` and `std/charts`. Compare with explicit bindings
-  for output, approvals, flow reports, SSR replay and cold bytes. Confirm an
-  unused package adds no runtime payload. Document support or a clear
-  diagnostic for each retained backend.
+- [x] **P3 · First packages, after P2.** The [offline editor and Sankey
+  Studio](standard-package-examples.md) use `std/markdown` and `std/charts`.
+  The explicit-binding comparisons cover output, approvals, flow reports,
+  SSR replay and cold bytes. An empty selection preserves the ordinary
+  application payload. Chromium covered shared, immediate and staged WASM
+  embeds. Web/SES and standalone builds reject package manifests with
+  `STD_TARGET`. Only Sankey is in the initial chart catalog.
 - [ ] **P4 · Remaining catalog.** Trial `std/csv` if the L2 report requires it.
   L1 recommends deferring `std/tz`, `std/encoding` and `std/json_schema`. For selected packages
   pin data versions, test DST ambiguity, malformed records, invalid encodings
