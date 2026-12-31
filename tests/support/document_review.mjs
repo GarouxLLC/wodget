@@ -45,12 +45,22 @@ try {
   expect(!q("iframe"), "no early frame");
   const first = await open("R2");
   await pause(1500);
+  if ("__MODE__" === "end") {
+    // Exercise a desktop resize before navigating the native document.
+    // Give the child compositor time to redraw at both viewport sizes.
+    for (const width of [1280, 1440]) {
+      await drive("testMetrics", JSON.stringify({width, height: 1000, deviceScaleFactor: 1}));
+      await until(() => window.innerWidth === width, "desktop viewport");
+      await pause(750);
+      expect(q("iframe") === first, "desktop resize preserved preview");
+    }
+  }
   const rect = first.getBoundingClientRect();
   expect(rect.width > 400 && rect.height > 300 && rect.right < q("form").getBoundingClientRect().left, "adjacent panes");
   if ("__MODE__" === "end") {
     await drive("testClick", JSON.stringify([rect.x + rect.width / 2, rect.y + rect.height / 2]));
     await drive("testKey", "End");
-    await pause(700);
+    await pause(1500);
   }
   await click(".save");
   expect(q(".error"), "empty review rejected");
