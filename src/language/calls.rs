@@ -3,6 +3,12 @@
 use Binding::*;
 use Callback::*;
 
+/// Only functions and scalar constructors occupy the free-call namespace.
+pub(crate) fn callback_conflict(name: &str, function: bool, scalar: bool) -> Option<String> {
+    (function || scalar)
+        .then(|| format!("{name} resolves to a declaration and cannot take an inline callback"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Callback {

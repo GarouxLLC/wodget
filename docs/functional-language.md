@@ -45,7 +45,9 @@ error. Absence is a value. A callback error aborts the action.
 
 Declare `record StageGroup { key: text; items: list<Deal>; }`. The two fields
 must exactly match the key and input types. The type argument can be omitted
-when the expected list type or a unique matching declaration determines it.
+when the expected list type or a unique matching declaration visible at the
+call site determines it. Importing an unrelated function does not make the
+defining module's private record types candidates for inference.
 Keys can be text, numbers, booleans or named scalars except JSON. Numeric
 zeros compare equal. No sorting, string coercion or last-writer replacement
 occurs. A missing or ambiguous group type is a compile error.
@@ -53,12 +55,15 @@ occurs. A missing or ambiguous group type is a compile error.
 An empty list produces no groups or output elements. The list limit applies
 even when only the result length is read. Each retained member and new group
 is checked against the result type and remaining value budget before insertion.
-The default list maximum is 1,000. A 1,001-item expansion fails with
+In bounded mode the plain-text byte limit and nested list limit apply
+recursively, even to intermediate results observed only through option
+presence. The default list maximum is 1,000. A 1,001-item expansion fails with
 `VALUE_REJECTED` unless the configured limit admits it. Complete values retain
 the operation limit and use the complete depth limit. Their ordinary aggregate
 node and byte checks follow the existing complete-value policy. Flow lowering
 tracks member fields separately from option presence, returned list shape and
-group membership. These are C1 rules with regression tests.
+group membership. An implicitly present record keeps independent field
+paths within the optional payload. These are C1 rules with regression tests.
 
 ### Deferred collection trials
 
@@ -82,8 +87,10 @@ Defer `partition`, `scan` and `map_accum` pending additional use cases.
 The proposed Date, Instant, Text, Parse and Math families use existing
 nominal scalar declarations, associated conversions and free functions.
 No namespace import is required. The [call catalog](../src/language/calls.rs)
-marks the new free functions as fallbacks. A declared function or imported
-alias wins. A declaration that cannot take a callback reports an error.
+marks the new free functions as fallbacks. A declared function or scalar
+constructor, including an imported alias of either, wins. A record name alone
+does not block a callback. A callable declaration that cannot take a callback
+reports an error.
 Declare `type Day = date;` and `type Moment = instant;` to name the types
 used below. Distinct aliases stay distinct.
 

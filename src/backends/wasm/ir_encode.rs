@@ -570,12 +570,13 @@ fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Resul
                 let bound = |n: &str, v| limits.get(n).copied().unwrap_or(v);
                 let ty = w.intern_type_spec(&expr.ty, ctx)?;
                 w.str(&format!(
-                    "$collect:{}:{}:{}:{}:{ty}:{}:{name}",
+                    "$collect:{}:{}:{}:{}:{ty}:{}:{}:{name}",
                     bound("value_nodes", d.value_nodes),
                     bound("value_bytes", d.value_bytes),
                     bound("value_depth", d.value_depth),
                     bound("complete_value_depth", d.complete_value_depth),
-                    bound("list_items", d.list_items)
+                    bound("list_items", d.list_items),
+                    bound("text_bytes", d.text_bytes)
                 ))?;
             } else {
                 w.str(name)?;

@@ -12,6 +12,8 @@
       "paths": [
         "docs/contracts.md",
         "docs/functional-language.md",
+        "docs/language-conformance.md",
+        "src/language/modules/mod.rs",
         "src/language/ast.rs",
         "src/language/parser.rs",
         "src/language/components.rs",

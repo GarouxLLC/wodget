@@ -2016,8 +2016,10 @@ only; no whole-compiler, whole-browser, or noninterference claim follows):
 The compiler resolves immutable expression locals, shallow nominal record
 copies, inline collection callbacks and checked scalar operations. Copies
 evaluate the base once and preserve untouched field dependencies. Flow
-lowering accounts for callback data, option presence, group membership and
-output length. Web and WASM enforce ordered evaluation, typed result budgets
+lowering distinguishes implicitly present record fields from option presence,
+group membership and output length. Inferred grouping uses the caller's
+visible records. Web and WASM enforce ordered evaluation, per-value limits
+on nested callback outputs in bounded mode, aggregate result budgets
 and explicit overflow behavior. No new clock, network or storage authority is
 introduced. The [language rules](functional-language.md) and the Rust and
 Chromium tests give C1 evidence only. Cross-browser qualification is separate.

@@ -3561,29 +3561,37 @@ impl<'a> Resolver<'a> {
                 if condition.ty != Type::Bool {
                     return Err(error("TYPE", "if condition must be bool", condition.span));
                 }
-                if context == Some(&Type::Anchor)
+                // Keep the concrete arm types when joining T and option<T>.
+                // Flow lowering needs the source of the implicit Some lift,
+                // and backend calls need their actual (non-option) result type.
+                let ty = if context == Some(&Type::Anchor)
                     && crate::types::assignable(&yes.ty, &Type::Anchor)
                     && crate::types::assignable(&no.ty, &Type::Anchor)
                 {
                     yes.ty = Type::Anchor;
                     no.ty = Type::Anchor;
+                    Type::Anchor
                 } else if crate::types::assignable(&yes.ty, &no.ty) {
-                    yes.ty = no.ty.clone();
+                    if !matches!(no.ty, Type::Option(_)) {
+                        yes.ty = no.ty.clone();
+                    }
+                    no.ty.clone()
                 } else if crate::types::assignable(&no.ty, &yes.ty) {
-                    no.ty = yes.ty.clone();
+                    if !matches!(yes.ty, Type::Option(_)) {
+                        no.ty = yes.ty.clone();
+                    }
+                    yes.ty.clone()
                 } else if yes.ty == Type::Null {
-                    yes.ty = Type::Option(Box::new(no.ty.clone()));
-                    no.ty = yes.ty.clone();
+                    Type::Option(Box::new(no.ty.clone()))
                 } else if no.ty == Type::Null {
-                    no.ty = Type::Option(Box::new(yes.ty.clone()));
-                    yes.ty = no.ty.clone();
+                    Type::Option(Box::new(yes.ty.clone()))
                 } else {
                     return Err(error(
                         "TYPE",
                         format!("if branches differ: {:?} and {:?}", yes.ty, no.ty),
                         span,
                     ));
-                }
+                };
                 merge(&mut dependencies, &condition.dependencies, true);
                 merge(&mut dependencies, &yes.dependencies, false);
                 merge(&mut dependencies, &no.dependencies, false);
@@ -3598,7 +3606,6 @@ impl<'a> Resolver<'a> {
                 computed_fields = condition.computed_fields.clone();
                 computed_fields.extend_from_set(&yes.computed_fields);
                 computed_fields.extend_from_set(&no.computed_fields);
-                let ty = yes.ty.clone();
                 (
                     ExprKind::If(Box::new(condition), Box::new(yes), Box::new(no)),
                     ty,
@@ -3755,20 +3762,8 @@ impl<'a> Resolver<'a> {
                     .as_ref()
                     .map(|e| self.expression_at(e, depth + 1))
                     .transpose()?;
-                if self
-                    .program
-                    .functions
-                    .iter()
-                    .any(|f| f.name == name.as_str())
-                    || self.program.scalars.contains_key(name.as_str())
-                {
-                    return Err(error(
-                        "TYPE",
-                        format!(
-                            "{name} resolves to a declaration and cannot take an inline callback"
-                        ),
-                        span,
-                    ));
+                if let Some(message) = callback_conflict(self.program, name) {
+                    return Err(error("TYPE", message, span));
                 }
                 let second_type = match (name.as_str(), &other) {
                     ("map_indexed", None) => Type::Number,
@@ -3942,17 +3937,8 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let lexical = matches!(name.as_str(), "$let" | "$with");
-                if !lexical
-                    && (self.program.functions.iter().any(|f| f.name == *name)
-                        || self.program.scalars.contains_key(name))
-                {
-                    return Err(error(
-                        "TYPE",
-                        format!(
-                            "{name} resolves to a declaration and cannot take an inline callback"
-                        ),
-                        span,
-                    ));
+                if !lexical && let Some(message) = callback_conflict(self.program, name) {
+                    return Err(error("TYPE", message, span));
                 }
                 let optional = matches!(name.as_str(), "map_option" | "and_then");
                 let item = match &items.ty {
@@ -4054,8 +4040,13 @@ impl<'a> Resolver<'a> {
                             Some(Type::List(t)) => Some(t.as_ref()),
                             _ => None,
                         });
+                        let visible = span
+                            .file
+                            .and_then(|file| self.program.visible_types.get(&file));
                         let mut candidates = self.program.records.iter().filter(|r| {
                             r.type_parameters.is_empty()
+                                && (target.is_some()
+                                    || visible.is_none_or(|set| set.contains(&r.name)))
                                 && target.is_none_or(|t| *t == Type::Record(r.name.clone()))
                                 && r.fields.len() == 2
                                 && r.fields.iter().any(|f| f.name == "key" && f.ty == body.ty)
@@ -5432,6 +5423,14 @@ fn push_resolver_diag(diagnostics: &mut Vec<Diagnostic>, diagnostic: Diagnostic)
         return;
     }
     diagnostics.push(diagnostic);
+}
+
+fn callback_conflict(program: &ast::Program, name: &str) -> Option<String> {
+    super::calls::callback_conflict(
+        name,
+        program.functions.iter().any(|f| f.name == name),
+        program.scalars.contains_key(name),
+    )
 }
 
 fn missing_callback(program: &ast::Program, name: &str, span: ast::Span) -> Option<Diagnostic> {

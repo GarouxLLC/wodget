@@ -6048,6 +6048,8 @@ struct ResultBudget {
     nodes: usize,
     bytes: usize,
     depth: usize,
+    text_bytes: usize,
+    list_items: usize,
 }
 
 impl ResultBudget {
@@ -6073,9 +6075,15 @@ impl ResultBudget {
             (Value::Null, _) => (),
             (_, TypeSpec::Option(inner)) => self.visit(value, inner, table, depth + 1)?,
             (Value::Text(text), _) => {
+                if matches!(ty, TypeSpec::Text) && text.len() > self.text_bytes {
+                    return Err(REJECT);
+                }
                 self.bytes = self.bytes.checked_sub(text.len()).ok_or(REJECT)?;
             }
             (Value::List(items), _) => {
+                if items.len() > self.list_items {
+                    return Err(REJECT);
+                }
                 let inner = match ty {
                     TypeSpec::List(inner) => inner.as_ref(),
                     _ => &TypeSpec::Any,
@@ -6150,6 +6158,10 @@ fn result_budget<'a, 'p>(
     let budget = ResultBudget {
         nodes: profile.limit(nodes),
         bytes: profile.limit(bytes),
+        // Legacy $result calls carry only aggregate limits. $collect
+        // additionally supplies the per-value limits for callback results.
+        text_bytes: usize::MAX,
+        list_items: usize::MAX,
         depth: if profile == ValueProfile::Complete {
             complete_depth
         } else {

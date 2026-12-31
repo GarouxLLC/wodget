@@ -23,6 +23,15 @@ pub(super) fn collect(
     let (mut budget, ty, rest) = result_budget(spec, program)?;
     let (max, op) = rest.split_once(':').ok_or(REJECT)?;
     let max = max.parse::<u32>().map_err(|_| REJECT)? as usize;
+    // Earlier $collect descriptors omitted the plain-text limit.
+    let (text_bytes, op) = match op.split_once(':') {
+        Some((limit, name)) => (limit.parse::<u32>().map_err(|_| REJECT)? as usize, name),
+        None => (4096, op),
+    };
+    // Only the outer operation has an unconditional list bound. Nested
+    // payloads use the same profile as Web's recursive typed check.
+    budget.text_bytes = program.value_profile.limit(text_bytes);
+    budget.list_items = program.value_profile.limit(max);
     let table = &program.type_table;
     if matches!(op, "map_option" | "and_then") {
         let output = if matches!(input, Value::Null) {

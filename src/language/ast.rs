@@ -111,6 +111,10 @@ pub struct Program {
     pub(crate) asset_snapshots: std::sync::Arc<crate::assets::source::Snapshots>,
     pub scalar_spans: std::collections::BTreeMap<String, Span>,
     pub sources: std::collections::BTreeMap<usize, super::source::SourceFile>,
+    /// Linked nominal type identities accessible at each source file.
+    /// Standalone programs have only their own declarations.
+    #[serde(skip)]
+    pub(crate) visible_types: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>>,
     #[serde(skip)]
     pub(crate) native_profile: bool,
     #[serde(skip)]

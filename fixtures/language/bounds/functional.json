@@ -48,5 +48,10 @@
   {"id":"date_high","type":"bool","expr":"has_value(add_days(last_day,1))","reads":["last_day"],"limit":"date high","expect":{"value":false}},
   {"id":"date_span","type":"number","expr":"diff_days(last_day,first_day)","reads":["first_day","last_day"],"limit":"date span","expect":{"value":3652058}},
   {"id":"bounded_units","type":"number","expr":"length(replace(short_name,\"a\",\"🌱\"))","reads":["short_name"],"limit":"bounded units","expect":{"error":"VALUE_REJECTED"}},
-  {"id":"instant_fraction","type":"number","expr":"diff_seconds(after_epoch,before_epoch)","reads":["after_epoch","before_epoch"],"limit":"instant fraction","expect":{"value":0.5}}
+  {"id":"instant_fraction","type":"number","expr":"diff_seconds(after_epoch,before_epoch)","reads":["after_epoch","before_epoch"],"limit":"instant fraction","expect":{"value":0.5}},
+  {"id":"longopt","type":"bool","expr":"has_value(map_option(present,x=>source+source+source+source+source))","reads":["present","source"],"limit":"longopt","expect":{"error":"VALUE_REJECTED"},"complete":{"value":true}},
+  {"id":"longflat","type":"number","expr":"length(flat_map(xs,x=>[source+source+source+source+source]))","reads":["source","xs"],"limit":"longflat","expect":{"error":"VALUE_REJECTED"},"complete":{"value":3}},
+  {"id":"longkept","type":"number","expr":"length(filter_map(xs,x=>map_option(present,z=>source+source+source+source+source)))","reads":["present","source","xs"],"limit":"longkept","expect":{"error":"VALUE_REJECTED"},"complete":{"value":3}},
+  {"id":"nested_list","type":"bool","expr":"has_value(map_option(present,x=>append(split(substring(source,0,1000),\"\"),word)))","reads":["present","source","word"],"limit":"nested_list","expect":{"error":"VALUE_REJECTED"},"complete":{"value":true},"raised":{"value":true}},
+  {"id":"callback_text_at_raised","type":"bool","expr":"has_value(map_option(present,x=>source+source+source+source+substring(source,0,93)))","reads":["present","source"],"limit":"4097 byte callback","expect":{"error":"VALUE_REJECTED"},"raised":{"value":true},"complete":{"value":true}}
 ]

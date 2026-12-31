@@ -8,9 +8,13 @@ to Web/SES and every actor mode.
 
 ## F2, F3 and P1
 
-The [50 additional cases](../fixtures/language/bounds/functional.json)
-extend the 78 earlier cases to 128 each for default, raised and complete
-values. Reduced limits use their own fixture. The [invoice terms app](../fixtures/language/functional/app.wodget)
+The [55 additional cases](../fixtures/language/bounds/functional.json)
+extend the 78 earlier cases to 133 each for default, raised and complete
+values. They include transient callback results observed only through
+`length` or `has_value`. A 4,097-byte string and a nested 1,001-item
+list distinguish default from raised limits. A 5,005-byte plain string
+exceeds both bounded configurations. Reduced limits use their own fixture.
+The [invoice terms app](../fixtures/language/functional/app.wodget)
 exercises the price and reference inputs, calendar buttons and expiry interval
 across the same seven Chromium configurations. The [language guide](functional-language.md)
 specifies absence, overflow, evaluation order and the deferred trials.

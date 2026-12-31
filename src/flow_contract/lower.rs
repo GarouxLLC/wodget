@@ -1788,6 +1788,26 @@ impl Lower<'_> {
         out
     }
 
+    // An implicit T -> option<T> conversion always produces a present
+    // payload. Keep its fields below Some. Optional producers already model
+    // their own presence, including the control paths of fallible calls.
+    fn eval_as(
+        &mut self,
+        actor: &ir::Actor,
+        env: &Env,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Val {
+        let value = self.eval(actor, env, expr);
+        if matches!(expected, Some(Type::Option(_)))
+            && !matches!(expr.ty, Type::Option(_) | Type::Null)
+        {
+            with(&value, &[Step::Wrap(variant("some"))])
+        } else {
+            value
+        }
+    }
+
     fn eval(&mut self, actor: &ir::Actor, env: &Env, expr: &Expr) -> Val {
         if self.spent() {
             return Val::new();
@@ -1866,8 +1886,8 @@ impl Lower<'_> {
             }
             ExprKind::If(condition, yes, no) => {
                 let condition = self.eval(actor, env, condition);
-                let yes = self.eval(actor, env, yes);
-                let no = self.eval(actor, env, no);
+                let yes = self.eval_as(actor, env, yes, Some(&expr.ty));
+                let no = self.eval_as(actor, env, no, Some(&expr.ty));
                 join(join(yes, no), with(&condition, &[Step::Control]))
             }
             ExprKind::Length(inner) => {
@@ -1892,8 +1912,17 @@ impl Lower<'_> {
                     with(&value, &[Step::Wrap(variant(variant_name))])
                 } else {
                     let mut out = Val::new();
+                    let schema = match &expr.ty {
+                        Type::Record(name) => self.schemas.get(name),
+                        Type::Patch(t) => match t.as_ref() {
+                            Type::Record(name) => self.schemas.get(name),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     for (name, value) in fields {
-                        let value = self.eval(actor, env, value);
+                        let value =
+                            self.eval_as(actor, env, value, schema.and_then(|s| s.get(name)));
                         out = join(out, with(&value, &[Step::Wrap(field(name))]));
                     }
                     out
@@ -1901,8 +1930,12 @@ impl Lower<'_> {
             }
             ExprKind::List(items) => {
                 let mut out = Val::new();
+                let member = match &expr.ty {
+                    Type::List(t) => Some(t.as_ref()),
+                    _ => None,
+                };
                 for item in items {
-                    let value = self.eval(actor, env, item);
+                    let value = self.eval_as(actor, env, item, member);
                     out = join(out, with(&value, &[Step::Wrap(Seg::Each)]));
                 }
                 out

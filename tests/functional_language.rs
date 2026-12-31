@@ -153,6 +153,114 @@ fn modules_formatting_and_editor_follow_the_binder() {
 }
 
 #[test]
+fn grouping_is_scoped_to_visible_types() {
+    let policy=Policy::from_json(r#"{"schema_version":3,"actors":{"main":{"reads":[],"uses":[]}},"capabilities":{},"data":{}}"#).unwrap();
+    let library = r#"module {
+        record Hidden { key:number;items:list<number>; }
+        export fn count(xs:list<number>)->number=length(group_by(xs,x=>x));
+    }"#;
+    for (declaration, accepted) in [
+        ("", false),
+        ("record Bucket { key:number;items:list<number>; }", true),
+        (
+            "record B {key:number;items:list<number>;} record C {key:number;items:list<number>;}",
+            false,
+        ),
+    ] {
+        let entry = format!(
+            r#"app "Scoped" {{import {{count}} from "./ops.wodget"; layout workspace;
+          {declaration}
+          actor main {{state xs:list<number>=[1];derive result:number=count(xs)+length(group_by(xs,x=>x));view{{<p>{{result}}</p>}}}}}}"#
+        );
+        let files = [
+            ("app.wodget".into(), entry),
+            ("ops.wodget".into(), library.into()),
+        ]
+        .into();
+        let linked = wodget::modules::link("app.wodget", &files).unwrap();
+        let checked = linked.check(&policy);
+        if accepted {
+            wasm::emit(&checked.unwrap()).unwrap();
+        } else {
+            let err = checked.err().unwrap();
+            assert_eq!(err.code, "TYPE");
+            assert!(err.message.contains("group_by"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn callback_collisions_agree_across_linking_modes() {
+    let policy=Policy::from_json(r#"{"schema_version":3,"actors":{"main":{"reads":[],"uses":[]}},"capabilities":{},"data":{}}"#).unwrap();
+    for (name, expr) in [
+        ("filter_map", "filter_map(xs,x=>number(text(x)))"),
+        ("map_indexed", "map_indexed(xs,(x,i)=>x+i)"),
+    ] {
+        for (decl, allowed) in [
+            (format!("record {name} {{id:number;}}"), true),
+            (format!("fn {name}(n:number)->number=n;"), false),
+            (format!("type {name}=date;"), false),
+        ] {
+            for import in ["", r#"import {id} from "./ops.wodget";"#] {
+                let entry = format!(
+                    r#"app "Callbacks" {{{import}layout workspace;{decl}
+                    actor main {{state xs:list<number>=[1];derive result:number=length({expr});view{{<p>{{result}}</p>}}}}}}"#
+                );
+                let files = [
+                    ("app.wodget".into(), entry),
+                    (
+                        "ops.wodget".into(),
+                        "module {export fn id(x:number)->number=x;}".into(),
+                    ),
+                ]
+                .into();
+                let result = wodget::modules::link("app.wodget", &files)
+                    .and_then(|linked| linked.check(&policy).map(|_| ()));
+                if allowed {
+                    result.unwrap();
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.message.contains("inline callback"),
+                        "{decl} {import}: {err}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn editor_tracks_group_names_and_inferred_members() {
+    for call in ["group_by::<Bucket>", "group_by"] {
+        let src = format!(
+            r#"app "Groups" {{layout workspace;
+            record Bucket {{key:number;items:list<number>;}}
+            record Other {{key:text;items:list<number>;}}
+            actor main {{state xs:list<number>=[1];
+            derive result:number=fold({call}(xs,x=>x),0,(acc,g)=>acc+length(g.items));
+            view{{<p>{{result}}</p>}}}}}}"#
+        );
+        let mut snap = WorkspaceSnapshot::new();
+        snap.set_file("app.wodget", &src).unwrap();
+        snap.set_entry("app.wodget").unwrap();
+        let mut ide = IdeEngine::new(snap);
+        let line = src.lines().nth(4).unwrap();
+        for token in ["items", "Bucket"] {
+            if let Some(at) = line.find(token) {
+                let def = ide.goto_definition("app.wodget", 5, at + 1);
+                assert_eq!(def.len(), 1, "{token} in {call}: {def:?}");
+                assert_eq!(def[0].span.start_line, 2);
+                assert_eq!(
+                    def[0].span.start_col,
+                    src.lines().nth(1).unwrap().find(token).unwrap() + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn field_and_cardinality_flows_survive_lowering() {
     let policy:Policy=serde_json::from_value(json!({"schema_version":3,"data":{"shared":{"fields":{"value":"number"}}},"capabilities":{"publish":{"store":"shared","field":"value"}},"actors":{"main":{"reads":[],"uses":["publish"]}}})).unwrap();
     let contract = flow::contract(
@@ -164,6 +272,42 @@ fn field_and_cardinality_flows_survive_lowering() {
     );
     for (expr, violates) in [
         ("let x = secret in length(x)", true),
+        (
+            r#"value_or(map_option(if yes then Pair {a:secret,b:"fixed"} else null,p=>length(p.a)),0)"#,
+            true,
+        ),
+        (
+            r#"value_or(map_option(if yes then Pair {a:secret,b:"fixed"} else null,p=>length(p.b)),0)"#,
+            false,
+        ),
+        (
+            r#"value_or(map_option(Holder {v:Pair {a:secret,b:"fixed"}}.v,p=>length(p.a)),0)"#,
+            true,
+        ),
+        (
+            r#"value_or(map_option(Holder {v:Pair {a:secret,b:"fixed"}}.v,p=>length(p.b)),0)"#,
+            false,
+        ),
+        (
+            r#"value_or(and_then(if yes then Pair {a:secret,b:"1"} else null,p=>number(p.a)),0)"#,
+            true,
+        ),
+        (
+            r#"value_or(and_then(if yes then Pair {a:secret,b:"1"} else null,p=>number(p.b)),0)"#,
+            false,
+        ),
+        (
+            r#"fold(filter_map([1],x=>if yes then Pair {a:secret,b:"fixed"} else null),0,(acc,p)=>acc+length(p.a))"#,
+            true,
+        ),
+        (
+            r#"fold(filter_map([1],x=>if yes then Pair {a:secret,b:"fixed"} else null),0,(acc,p)=>acc+length(p.b))"#,
+            false,
+        ),
+        (
+            r#"length(filter_map([1],x=>if secret=="" then Pair {a:"a",b:"b"} else null))"#,
+            true,
+        ),
         ("(Pair {a:secret,b:\"public\"} with {b:\"new\"}).a", true),
         ("(Pair {a:secret,b:\"public\"} with {a:\"new\"}).a", false),
         ("(Pair {a:secret,b:\"public\"} with {a:\"new\"}).b", false),
@@ -197,7 +341,8 @@ fn field_and_cardinality_flows_survive_lowering() {
             r#"app "Flow" {{layout workspace;
         record Pair {{a:text;b:text;}} record Grouped {{key:text;items:list<number>;}}
         data shared {{value:number=0;}} capability publish writes shared.value;
-        actor main {{uses publish;state secret:text="";action send(){{invoke publish({number});}}
+        record Holder {{v:option<Pair>;}}
+        actor main {{uses publish;state secret:text="";state yes:bool=true;action send(){{invoke publish({number});}}
         view{{<input type="text" input="secret" bind:value={{secret}}><button on:click={{send()}}>Send</button>}}}}}}"#
         );
         let program = parser::parse(&src).unwrap();

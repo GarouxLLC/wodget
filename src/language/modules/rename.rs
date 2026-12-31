@@ -80,6 +80,7 @@ fn type_scope(parameters: &[TypeParameter], env: &Bindings) -> Result<Bindings, 
         inner.insert(
             parameter.name.clone(),
             super::Symbol {
+                scalar: false,
                 identity: parameter.name.clone(),
                 kind: Kind::Type,
                 origins: Vec::new(),
@@ -115,6 +116,15 @@ fn expression(e: &mut Expr, env: &Bindings) -> Result<(), Diagnostic> {
         e.origins.extend(symbol.origins.iter().cloned());
     }
     expression_kind(&mut e.kind, env).map_err(|error| error.with_fallback_span(span))
+}
+fn callback(name: &str, env: &Bindings) -> Result<(), Diagnostic> {
+    if let Some(s) = env.get(name)
+        && let Some(message) =
+            crate::language::calls::callback_conflict(name, s.kind == Kind::Function, s.scalar)
+    {
+        return Err(error("TYPE", message));
+    }
+    Ok(())
 }
 fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic> {
     use ExprKind::*;
@@ -174,14 +184,7 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             body,
             ..
         } => {
-            if env.contains_key(name.as_str()) {
-                return Err(error(
-                    "TYPE",
-                    format!(
-                        "{name} resolves to a declaration in this module and cannot take an inline callback"
-                    ),
-                ));
-            }
+            callback(name, env)?;
             expression(items, env)?;
             if let Some(other) = other {
                 expression(other, env)?;
@@ -191,12 +194,7 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
         Transform {
             name, items, body, ..
         } => {
-            if env.contains_key(name) {
-                return Err(error(
-                    "TYPE",
-                    format!("{name} resolves to a declaration and cannot take an inline callback"),
-                ));
-            }
+            callback(name, env)?;
             expression(items, env)?;
             expression(body, env)?;
         }

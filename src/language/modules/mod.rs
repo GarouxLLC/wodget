@@ -40,6 +40,8 @@ enum Kind {
 }
 #[derive(Clone, Serialize)]
 struct Symbol {
+    #[serde(skip)]
+    scalar: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     origins: Vec<super::source::Origin>,
     #[serde(skip)]
@@ -67,6 +69,20 @@ pub struct ModuleInfo {
 pub struct LinkedProgram {
     pub program: Program,
     pub manifest: Manifest,
+}
+
+fn attach_sources(program: &mut Program, files: &[ModuleInfo]) {
+    for file in files {
+        program.sources.insert(file.id, file.source.clone());
+        program.visible_types.insert(
+            file.id,
+            file.bindings
+                .values()
+                .filter(|s| s.kind == Kind::Type)
+                .map(|s| s.identity.clone())
+                .collect(),
+        );
+    }
 }
 impl LinkedProgram {
     /// Attach already acquired bytes. The deterministic boundary validates only
@@ -499,10 +515,7 @@ pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedPro
     entry_program.styles = styles;
     tokens.append(&mut entry_program.tokens);
     entry_program.tokens = tokens;
-    entry_program.sources = files
-        .iter()
-        .map(|file| (file.id, file.source.clone()))
-        .collect();
+    attach_sources(&mut entry_program, &files);
     let program = super::behaviors::lower(entry_program).map_err(|e| locate(e, &files))?;
     let schema_version = if program.assets.is_empty() && program.fonts.is_empty() {
         2
@@ -647,6 +660,7 @@ impl Linker<'_> {
         {
             valid_name(name, kind).map_err(|e| at(e.at_span(span), path))?;
             let symbol = Symbol {
+                scalar: kind == Kind::Type && unit.program.scalars.contains_key(name),
                 origins: vec![],
                 origin_paths: vec![],
                 kind,
@@ -1007,6 +1021,7 @@ pub fn link_recovering(
                     self.push_diag(at(e.at_span(span), path));
                 }
                 let symbol = Symbol {
+                    scalar: kind == Kind::Type && unit.program.scalars.contains_key(name),
                     origins: vec![],
                     origin_paths: vec![],
                     kind,
@@ -1257,10 +1272,7 @@ pub fn link_recovering(
     }
     styles.append(&mut entry_program.styles);
     entry_program.styles = styles;
-    entry_program.sources = files
-        .iter()
-        .map(|file| (file.id, file.source.clone()))
-        .collect();
+    attach_sources(&mut entry_program, &files);
 
     let fallback = entry_program.clone();
     let program = match super::behaviors::lower(entry_program) {
