@@ -7,6 +7,27 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "TRANSFER-LIFECYCLE",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/t1-transfer-lifecycle.md",
+        "docs/t1-transfer-review.md",
+        "crates/transfer-core/Cargo.toml",
+        "crates/transfer-core/src/lib.rs",
+        "crates/transfer-core/src/config.rs",
+        "crates/transfer-core/src/resources.rs",
+        "crates/transfer-core/src/execution.rs",
+        "crates/transfer-core/tests/lifecycle.rs",
+        "src/execution/outcome.rs",
+        "src/language/transfer/admission.rs",
+        "src/language/transfer/admission/model.rs",
+        "src/language/transfer/transport.rs",
+        "src/language/transfer/flow.rs",
+        "tests/transfer_lifecycle.rs"
+      ]
+    },
+    {
       "id": "TRANSFER-DESIGN-REVIEW",
       "level": "C1",
       "paths": [

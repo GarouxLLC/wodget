@@ -9,7 +9,8 @@ mod flow;
 mod ports;
 mod selection;
 mod transport;
-pub use admission::{Requirements, check, requirements};
+pub use admission::{Requirements, check, requirements, reviewed_binding};
+pub use transfer_core as model;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Locality(bool);

@@ -48,6 +48,8 @@ Deployment must authenticate its inputs.
   a plan with `schema_version` 3 and empty `network`. Omit `network_limits`.
   Its empty `connect_src` set requires no network destinations.
 - Requirements and approval use version 3 with `transfer.local.v1`. The
+  `actions` map pins each action's explicit await sites to its operations.
+  Earlier draft approvals without these bindings must be reviewed again. The
   SHA-256 digest covers compact serialization of the typed plan in declaration
   order, with sorted map keys. The manifest includes the plan itself.
   Reports include reviewed public route constraints and schema names. They
@@ -90,8 +92,9 @@ separate from the shipping provider and flow-contract formats. Do not infer
 runtime support from proposed version numbers.
 
 [Regression cases](../tests/transfer_admission.rs) exercise the review inputs.
-T1.3 owns resource accounting, private descriptors and individual dispatch
-decisions. T1.4 must bind installed digests, typed delivery, CSP and runtime
+T1.3 [lowers approved inputs](../src/language/transfer/admission/model.rs)
+for pure resource accounting, private descriptors and dispatch decisions.
+T1.4 must bind installed digests, typed delivery, CSP and runtime
 versions before enabling a bundle. Real services always retain authorization.
 See the [architecture](t1-file-transfer-design.md) and
 [lifecycle](t1-transfer-lifecycle.md).

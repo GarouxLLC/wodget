@@ -14,6 +14,15 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T1.3 transfer decisions.** The [pure broker](t1-transfer-lifecycle.md#rust-decision-interface)
+  accepts typed host facts and immutable reviewed bindings. Picker delivery
+  and execution commits are distinct barriers. One-use tickets govern each
+  private step. The actor and mount share the same charged entries.
+  Cancellation preserves evidence for possible writes. Release invalidates
+  aliases immediately and retains the physical charge through disposal.
+  Tests use synthetic facts and a command recorder. No runtime transport,
+  host authentication, server authorization or proof is supplied here.
+
 - **T1.2 transfer review.** The [non-emitting checker](t1-transfer-review.md)
   matches resolved operation signatures, local paths, picker delivery, actor
   grants and finite supplier steps. Each reviewed sink carries possible

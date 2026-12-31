@@ -123,6 +123,35 @@ fn invalid(reason: &str) -> Diagnostic {
 }
 
 impl Protocol {
+    pub(super) fn decisions(&self, query: bool) -> Result<Vec<transfer_core::Step>, Diagnostic> {
+        use sha2::{Digest, Sha256};
+        use transfer_core::Kind;
+        self.steps
+            .iter()
+            .map(|s| {
+                let kind = match s.id.as_str() {
+                    "direct" => Kind::Direct,
+                    "prepare" => Kind::Prepare,
+                    "put" => Kind::Put,
+                    "confirm" => Kind::Confirm,
+                    "control" if query => Kind::Query,
+                    "control" => Kind::Mutation,
+                    _ => return Err(invalid("unmodeled transfer decision")),
+                };
+                let encoded =
+                    serde_json::to_vec(s).map_err(|_| invalid("cannot normalize step"))?;
+                Ok(transfer_core::Step {
+                    kind,
+                    fingerprint: Sha256::digest(encoded).into(),
+                    request_bytes: s.max_request_bytes,
+                    response_bytes: s.max_response_bytes,
+                    timeout: s.timeout_seconds,
+                    statuses: s.success_statuses.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub fn is_control(&self) -> bool {
         self.profile == Profile::Control
     }

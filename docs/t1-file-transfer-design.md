@@ -165,7 +165,8 @@ concurrent sends exhaust the mount limit even if a fourth fits its actor.
 
 ## Execution architecture
 
-Keep the decision logic in a proposed Rust crate `crates/transfer-core`.
+The [transfer-core crate](../crates/transfer-core/src/lib.rs) implements
+the T1.3 decisions. See the [broker interface](t1-transfer-lifecycle.md#rust-decision-interface).
 One transition consumes an admitted plan, current state and a typed fact,
 and returns a candidate delta, an optional bounded public result and at
 most one private command. The caller supplies clock and IO facts. The core
@@ -348,8 +349,8 @@ unchanged. A transfer app requires all applicable gates together.
 
 Follow [the release checklist](language-stability-plan.md#t-file-and-binary-transfer).
 T1.1a checks the minimal upload draft and rejects emission. T1.2 must report
-the complete effect graph before T1.3 implements pure resource and execution
-decisions. T1.4 tests runtime pairing, rollback, SSR and inert legacy bundles.
+the complete effect graph before T1.3 can lower a reviewed binding to pure
+resource and execution decisions. T1.4 tests runtime pairing, rollback, SSR and inert legacy bundles.
 T2–T7 require the [conformance suite](file-binary-transfer-spec.md#acceptance-suite).
 D1–D4 supply separate R2 evidence. Keep the existing backend hold.
 

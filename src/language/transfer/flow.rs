@@ -156,6 +156,7 @@ struct Analysis<'a> {
     plan: &'a Plan,
     ir: &'a Resolved,
     graph: Graph,
+    sites: &'a mut BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Analysis<'_> {
@@ -309,6 +310,10 @@ impl Analysis<'_> {
                     settled: true,
                     ..
                 } => {
+                    self.sites
+                        .entry(action.name.clone())
+                        .or_default()
+                        .insert(operation.clone());
                     let outcome = self.operation(operation, argument, &guard, false)?;
                     if let Some(var) = name {
                         self.graph.add(
@@ -467,12 +472,14 @@ pub(super) fn analyze(
     ir: &Resolved,
     policy: &Policy,
     plan: &Plan,
+    sites: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Vec<Sink>, Diagnostic> {
     let mut a = Analysis {
         ir,
         policy,
         plan,
         graph: Graph::default(),
+        sites,
     };
     for d in &ir.derived {
         a.graph.add(

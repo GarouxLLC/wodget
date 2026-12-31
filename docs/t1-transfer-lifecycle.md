@@ -1,10 +1,66 @@
 # T1 · Resource and effect lifecycle
 
-These proposed transition rules cover [T1–T7](file-binary-transfer-spec.md).
+These transition rules cover [T1–T7](file-binary-transfer-spec.md).
 The [D1 application and service](document-reference-application.md#durable-service-state-and-reconciliation)
 own durable recovery. The runtime has two machines, one for the lifetime
 of each selection and one for each authorized execution. Neither assumes
 a database, publication phase or server history.
+
+## Rust decision interface
+
+T1.3 implements a non-emitting model in [transfer-core](../crates/transfer-core/src/lib.rs).
+The [compiler bridge](../src/language/transfer/admission/model.rs) requires
+`transfer::reviewed_binding` to recompute and check the complete T1.2 manifest.
+It lowers the actor, purpose, picker, optional operations, action sites,
+limits and ordered step fingerprints. The low-level Rust constructors also
+accept synthetic configurations for tests. They are trusted broker inputs.
+They do not authenticate a caller, issue a runtime grant or open a network path.
+
+1. Construct one broker per fresh mount epoch. Bind an authenticated instance,
+   generation, session and policy revision once. Supply a fresh public request
+   namespace distinct from the private identifiers. A slot is never rebound
+   in that mount. The model allows up to 32 bindings with identical mount
+   ceilings, 64 concurrent actions overall and one live execution per action.
+   The compiler still reviews a single actor and picker family at a time.
+2. Supply host observations using `apply`, including monotonic seconds and,
+   for grants, a wall clock. Drain `poll` to `None` after each transition.
+   Schedule the earliest `deadline_seconds` and poll on clock changes.
+   On `Drain`, process due work before retrying input. Never retry a lost
+   gesture. A rejected or stale picker envelope stays with its host for
+   disposal. A candidate observation transfers the ordered batch into the
+   broker's accounting. A disposal command remains charged until the host
+   acknowledges the exact file. Failure to acknowledge can exhaust capacity.
+3. The runtime supplies the current action and operation from checked code.
+   Stage an immutable argument context and file, then commit using the exact
+   frame ticket. Commit one upload at most per action. Other authorized
+   control awaits may follow in fresh segments. A recovery render observes
+   cleared pending state while its execution slot stays fenced until its
+   acknowledgement. Partial application retires the owner.
+4. At reserve and issue, supply the current complete plan digest, step
+   fingerprint, argument context and encoded request size. The fingerprint
+   covers the normalized step, including destination, credentials and
+   disclosures. Only the issued command releases work. The host must keep
+   the checked arguments immutable and use that exact step. The broker
+   rechecks the live owner, file, remaining budgets and deadlines.
+5. A delegated preparation ticket indexes one private descriptor. Keep
+   signed material outside the model. Report the decoded staging key,
+   approved target fingerprint, file length, echoed request ID and expiry.
+   `request_id` is available only at prepare and confirm. The body command
+   consumes the reference. Discard unaccepted replies immediately and obey
+   `DiscardDescriptor` on abandonment. Dropping a grant cannot revoke a URL
+   at the storage service. Abort acknowledgements drain IO permits, with a
+   30-second cleanup deadline. Physical files still require disposal.
+6. Keep the latest terminal evidence through failed frame delivery. Outcomes
+   on retirement go only to the retiring session's host channel. Destroy
+   owner-private state on close and drain outstanding disposal commands.
+
+The [decision traces](../crates/transfer-core/tests/lifecycle.rs) record
+commands and model adversarial event ordering. The [integration cases](../tests/transfer_lifecycle.rs)
+also exercise compiler lowering. These are C1 test evidence. Browser gesture
+facts, authenticated principals, actual frame rollback, argument sizing,
+validated portable results, descriptor decoding, strict text decoding and
+physical IO remain host responsibilities to integrate and test in T1.4–T7.
+No production authorization or proof follows from these traces.
 
 ## Common rules
 

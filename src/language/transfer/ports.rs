@@ -19,11 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     schema_version: u32,
-    actor: String,
-    purpose: String,
+    pub actor: String,
+    pub purpose: String,
     pub ports: BTreeMap<String, Port>,
     pub records: BTreeMap<String, BTreeMap<String, String>>,
-    scalars: BTreeMap<String, Scalar>,
+    pub scalars: BTreeMap<String, Scalar>,
     unions: BTreeMap<String, BTreeMap<String, Option<String>>>,
 }
 

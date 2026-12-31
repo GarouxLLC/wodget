@@ -21,7 +21,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — implement T1.3 ownership and dispatch decisions.
+**Next on integration** — bind T1.4 runtime delivery and commit tickets to
+the [T1.3 Rust decisions](t1-transfer-lifecycle.md).
 Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
 C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
@@ -237,9 +238,10 @@ See the [implementation spec](file-binary-transfer-spec.md) and
   hidden adapter steps. Reject unmodeled paths and automatic effects from
   picker delivery. Derive diagnostics and operator reports from the same plan.
   Unmodeled compositions fail closed. Installation and dispatch remain pending.
-- [ ] **T1.3 · Ownership and dispatch.** Implement the two
-  [Rust state machines](t1-transfer-lifecycle.md), private attempt authority,
-  accounting, revocation and bounded cleanup. Test commit and callback races.
+- [x] **T1.3 · Ownership and dispatch.** The [Rust core](../crates/transfer-core/src/lib.rs)
+  implements both [state machines](t1-transfer-lifecycle.md), private attempt
+  authority, accounting, revocation and bounded cleanup. [Decision traces](../crates/transfer-core/tests/lifecycle.rs)
+  exercise commit and callback races. No shipping path can invoke the model.
 - [ ] **T1.4 · Runtime handshake.** Bind delivery, identity and segment commit
   on Web/SES and every VM path. Check mixed versions, SSR omission and
   disabled-feature overhead before T2.

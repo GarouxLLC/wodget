@@ -8,12 +8,11 @@ pub enum Disposition {
     Cancelled,
 }
 pub fn classify(mutation: bool, dispatched: bool, refused: bool, cancelled: bool) -> Disposition {
-    if mutation && dispatched && !refused {
-        Disposition::Unknown
-    } else if cancelled && !refused {
-        Disposition::Cancelled
-    } else {
-        Disposition::Failed
+    use transfer_core::Disposition as Exchange;
+    match transfer_core::classify(mutation, dispatched, refused, cancelled) {
+        Exchange::Unknown => Disposition::Unknown,
+        Exchange::Cancelled => Disposition::Cancelled,
+        Exchange::Failed => Disposition::Failed,
     }
 }
 /// Runtime consumes the Rust decision table, not a second set of rules.

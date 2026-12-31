@@ -4,7 +4,8 @@
 define language and runtime work. Provider integrations and the
 [Wodget reference application](document-reference-application.md) supply
 release evidence. T1.1a and the [T1.2 design checker](t1-transfer-review.md)
-are non-emitting. Runtime authority, file IO, version changes and browser
+are non-emitting. T1.3 adds the [deterministic decision core](t1-transfer-lifecycle.md#rust-decision-interface).
+Runtime authority, file IO, version changes and browser
 acceptance below remain pending. The local D3 prototype is separate.
 
 ## T1 · Surface and authority

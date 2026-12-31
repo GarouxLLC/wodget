@@ -243,6 +243,7 @@ pub struct Requirements {
     plan: Plan,
     connect_src: BTreeSet<String>,
     flows: Vec<flow::Sink>,
+    actions: BTreeMap<String, BTreeSet<String>>,
 }
 
 const MAX_BYTES: usize = 1_048_576;
@@ -270,7 +271,8 @@ pub fn requirements(
     let plan: Plan = parse(plan, "TRANSFER_PLAN")?;
     plan.validate()?;
     let resolved = ports::resolve(program, &policy, &plan)?;
-    let flows = flow::analyze(&resolved, &policy, &plan)?;
+    let mut actions = BTreeMap::new();
+    let flows = flow::analyze(&resolved, &policy, &plan, &mut actions)?;
     let connect_src = plan
         .network
         .values()
@@ -286,12 +288,27 @@ pub fn requirements(
         plan,
         connect_src,
         flows,
+        actions,
     };
     let json = serde_json::to_string(&report)
         .map_err(|_| err("TRANSFER_PLAN", "unable to normalize requirements"))?;
     parse::<serde_json::Value>(&json, "TRANSFER_REPORT_LIMIT")?;
     Ok(report)
 }
+
+/// Build pure simulation inputs only after checking the independent approval.
+/// A requirements report alone never installs any capability.
+pub fn reviewed_binding(
+    program: &Program,
+    policy: &str,
+    plan: &str,
+    approval: &str,
+) -> Result<transfer_core::Binding, Diagnostic> {
+    let report = check(program, policy, plan, approval)?;
+    model::lower(report)
+}
+
+mod model;
 
 /// The operator supplies the complete reviewed manifest separately. Exact
 /// comparison also rejects additional permissions, destinations and flow edges.
