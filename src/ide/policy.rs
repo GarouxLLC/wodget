@@ -246,6 +246,7 @@ pub fn describe_policy(
                 | HostAdapter::TimerCountdown
                 | HostAdapter::RelativeClock
                 | HostAdapter::Shortcut
+                | HostAdapter::DocumentPreview
                 | HostAdapter::Visibility
         );
         let configured_bindings = configured

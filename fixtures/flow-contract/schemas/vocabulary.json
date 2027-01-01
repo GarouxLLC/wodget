@@ -56,6 +56,10 @@
     "document_editor": {
       "position": "no_outward_effect"
     },
+    "document_preview": {
+      "effect": "asset_request",
+      "position": "selectable"
+    },
     "external_open": {
       "effect": "external_open",
       "position": "selectable"

@@ -21,9 +21,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — T5 exercises cancellation, uncertainty,
-teardown and recovery using [T4's local providers](t4-provider-interchange.md).
-Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
+**Next on integration** — Review the [D1–D4 Chromium evidence](d3-viewer-prototype.md)
+and select the shipping host profile at R1.
 C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
 for ongoing browser and security review on the same source tree. Exercise changes
@@ -344,36 +343,91 @@ provider success cases and 88 failure cases, including teardown. The
 [validation record](t5-t7-transfer.md#evidence-map) separates the local
 results from remote CI and release qualification. This closes the nine
 remediation tasks for the opt-in profile. Ordinary backend emission,
-general SSR, B3 and the D3 release demonstration remain open.
+general SSR, B3 and release qualification remain open.
 
 **Release handoff.** [Transfer evidence](t5-t7-transfer.md) contributes
 to L3 and B2 for the paired profile. S1 tracks the B24 inventory and the
 nine assurance targets. C2/C3 include the keyboard and editor cases.
-Shipping admission, human review, B3 browser coverage, D1 reconciliation
-and the D3–D4 demonstration remain separate gates.
+Shipping admission, human review and B3 browser coverage remain separate
+gates. D1–D4 exercise the paired profile below.
 
 ## D. Wodget reference application
 
-[Document review](document-reference-application.md) is a separate delivery
-track with an explicit R2 demonstration. Exercise the real service before qualification.
+The [document review application](document-reference-application.md) runs
+on local HTTPS with synthetic data. The [walkthrough and evidence](d3-viewer-prototype.md)
+identify the tested configurations and the remaining release decisions.
 
-- [ ] **D1 · Attachment workflow.** Implement the application and local
-  service, publication, status, idempotency, fencing, history and recovery.
-  Use T4 as integration evidence. Test lost replies across remounts.
-- [ ] **D2 · Delivery.** Reauthorize exact revisions, support bounded ranges
-  and provide separate approved external view and download paths.
-- [x] **D3 prototype · Split-screen viewer.** [Wodget example](../examples/document-review/app.wodget)
-  and [fixture journey](d3-viewer-prototype.md) exercise layout, form, revision
-  selection, validation, in-memory save and fallback with local synthetic PDFs.
-- [ ] **D3 integration.** Review host lifecycle gaps at R1. Replace the
-  fixture companion with a separately admitted host view, connect D1 and D2,
-  enforce revision checks on the server and qualify focus, isolation and
-  teardown. Keep PDF details in the adapter and service. No viewer grammar.
-- [ ] **D4 · Qualification.** Run [A10–A13](document-reference-application.md#d4--document-viewing-qualification).
-  **A12 must pass before R2** on a named shipping configuration and each
-  configuration claiming embedded support. Demonstrate a real PDF beside
-  editable fields, navigate, save and preserve drafts on fallback. A separate
-  tab alone cannot satisfy A12. Keep B3 and backend retirement independent.
+The second independent review reopened D1, D3 and D4. D2 remained closed.
+The five follow-up tasks cover six findings. All 29 document-review tests
+passed locally, including the browser journeys on Windows Chrome
+159.0.8154.113. See the [local evidence](d3-viewer-prototype.md#local-evidence).
+
+- [x] **D1.3** Retire file selections, pending work and bootstrap on session
+  rotation. Exercise actual concurrent tabs on both attachment routes (1).
+- [x] **D3.3** Preserve the viewer on connected keyed moves across all
+  backends. Exercise page two and a browser without state-preserving moves (2).
+- [x] **D3.4** Match rollback by host site, capability and keyed instance.
+  Share recovery across named surfaces and single roots and exercise a
+  denied duplicate and a cross-surface patch failure (3, 4).
+- [x] **D4.2** Hold, reject and release hydration with two initially
+  active viewers on shared, immediate and staged WASM (5).
+- [x] **D4.3** Compare the pinned Rust build with the embedded preview
+  module in CI and check that source-only behavior drift fails the gate (6).
+
+The independent review of these fixes added two regression cases to the
+[browser suite](../examples/document-review/journey.rs).
+
+- D1.3 interrupts sign-in after server rotation and before notification.
+  The old attachment tab must retire with zero retained files, an idle
+  broker and no attempted upload.
+- D3.4 removes the owning row before a later patch fails. Restore the same
+  frame on both single-root and named-surface layouts. A denied sibling
+  must not replay the rejected edit. Check that the owner can still change
+  revisions after recovery.
+
+The first review mapped seven completed tasks to 13 findings.
+
+- [x] **D1.1** Rotate sessions and bind expiring, single-use retry and mount
+  tickets to the selected predecessor. Test concurrent tabs and reclamation (1, 2, 4).
+- [x] **D1.2** Preserve revision evidence through failure and enforce both
+  directions of request and upload identity (3).
+- [x] **D2.1** Reauthorize mutations and list permitted document actions (5, 6).
+- [x] **D2.2** Test representation lengths on the wire for HEAD, ranges and 304 (7).
+- [x] **D3.1** Partition viewer reservations by actor. Reconcile flow replay
+  and check explicit inter-actor document handoff through to external sends
+  (8, 9). The [two-actor review](d3-viewer-prototype.md#two-actor-review)
+  adapts the signing prototype. Studio controls the editable fields. Audit
+  receives the selected field via a declared store write and owns dispatch.
+  Require the flow contract to cover both steps and forbid export of notes.
+- [x] **D3.2** Cover rollback, session teardown, missing adapters and delayed
+  review results (10, 11).
+- [x] **D4.1** Gate visible PDF navigation, distinguish ranges from navigation,
+  retain evidence and drive recovery across all phases (12, 13).
+
+| Regression suite | Cases |
+| --- | --- |
+| [Service](../examples/document-review/service_tests.rs) | D1.1 and D2.1. Race retry links, reuse a ticket, exhaust and reclaim capacity, rotate sessions with pending work, revoke access before a write. |
+| [Browser](../examples/document-review/journey.rs) | D1.2 and D2.1. Lose a page cursor, replay stale or conflicting rows in either identity direction and hide denied downloads. |
+| [Delivery](../examples/document-review/acceptance.rs) and [HTTP](../crates/transfer-provider-tests/tests/support/tls.rs) | D2.2. Compare metadata with the serialized response for whole, partial and conditional reads. |
+| [Broker](../crates/document-preview/lib.rs) and [flow checks](../tests/document_review.rs) | D3.1. Exhaust one actor's quota, exercise two live views, reject an undeclared send and private data substitution, replay accepted and rejected evidence. |
+| [Browser](../examples/document-review/journey.rs) | D3.2 and D4.1. Exercise rollback, missing factory, revocation and delayed approval. Check both page banners, navigation count and recovery through all seven phases. |
+
+- [x] **D1 · Attachment workflow.** Wire the Wodget selection and upload
+  screen to the signed local providers. Journal exact revisions, serialize
+  cancellation and publication, fence replacement and recover from a lost
+  confirm reply after remount through paged history.
+- [x] **D2 · Delivery.** Reauthorize each request, including bounded ranges,
+  and separate PDF preview, external view and original download.
+- [x] **D3 · Split-screen review.** Replace the prototype companion with a
+  separately admitted, versioned host view. Keep draft, validation, revision
+  selection and fallback in Wodget. Check current revision on the server.
+- [x] **D4 · Local qualification.** Exercise [A10–A13](document-reference-application.md#d4--document-viewing-qualification)
+  on Windows Chromium. Observe both PDF pages and a saved adjacent review on
+  Web/SES and fresh and hydrated shared, immediate and staged WASM.
+  Check isolation, recovery, keyboard traversal and accessible names.
+- [ ] **Release evidence.** At R1 name the shipping profiles. Repeat A12
+  on each embedded candidate before R2 and record any fallback-only paths.
+  Complete human assistive technology review. B3 remains independent.
 
 ## R. Freeze and release
 

@@ -233,6 +233,27 @@ jobs:
             grep -F "test result: ok. $expected passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/$crate.log"
           done
 
+      - name: Document attachment, delivery and split-screen review
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc +1.99.1 --edition 2024 --test crates/document-preview/lib.rs -o "$RUNNER_TEMP/preview-tests"
+          "$RUNNER_TEMP/preview-tests"
+          rustc +1.99.1 --edition 2024 --crate-type cdylib --target wasm32-unknown-unknown -C opt-level=z -C panic=abort -C strip=symbols -C lto=fat crates/document-preview/lib.rs -o "$RUNNER_TEMP/preview.wasm"
+          cmp "$RUNNER_TEMP/preview.wasm" crates/document-preview/preview.wasm
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/actor-wasm-runtime/Cargo.toml
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/fetch-broker-wasm/Cargo.toml
+          cargo build --locked --release --target wasm32-unknown-unknown --manifest-path crates/fetch-broker-wasm/Cargo.toml --features candidate-host --target-dir crates/fetch-broker-wasm/target/candidate
+          cargo test --locked --features release-evidence --test document_review
+          cargo test --locked --manifest-path crates/transfer-provider-tests/Cargo.toml --example review -- --include-ignored --test-threads=1
+      - name: Keep synthetic document page captures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: document-review-pages
+          path: test-output/D4-*/*.png
+          retention-days: 7
+
   browser:
     name: Chromium / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

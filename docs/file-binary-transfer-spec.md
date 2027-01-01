@@ -12,7 +12,7 @@ approved upload bindings. [T4](t4-provider-interchange.md) exercises those
 bindings against local providers. [T5–T7](t5-t7-transfer.md) add effect
 recovery, conformance evidence and separately approved read and save.
 Shipping authorization, release versions and B3 browser coverage remain pending.
-The local D3 prototype is separate.
+The [local review application](d3-viewer-prototype.md) exercises D1–D4 separately.
 
 ## T1 · Surface and authority
 

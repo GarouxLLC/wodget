@@ -1,0 +1,53 @@
+app "Viewer retention fixture" {
+  layout workspace;
+  type PreviewState = enum { values: ["requested", "unavailable"]; };
+  record PreviewInput { id: text; revision: text; }
+  record PreviewEvent { state: PreviewState; }
+  capability preview_document view(PreviewInput) -> PreviewEvent;
+  actor studio {
+    uses preview_document;
+    state rows: list<text> = ["other", "empty", "owner"];
+    state duplicate: bool = false;
+    state owner_state: text = "";
+    state other_state: text = "";
+    state status: text = "ready";
+    state revision: text = "R1";
+    action observed(row: text, ev: PreviewEvent) {
+      if (row == "owner") { set owner_state = text(ev.state); }
+      else { set other_state = text(ev.state); }
+    }
+    action rotate() { set rows = ["owner", "other", "empty"]; }
+    action reset() { set rows = ["other", "empty", "owner"]; }
+    action expose() { set duplicate = true; }
+    action change() { set status = "updated"; }
+    action remove_owner() { set rows = ["other", "empty"]; set status = "removed"; }
+    action revise() { set revision = "R0"; }
+    scoped style {
+      .viewer { width: 800px; height: 660px; }
+      .row { display: flex; }
+    }
+    view {
+      <div>
+        <button class="rotate" on:click={rotate()}>First</button>
+        <button class="reset" on:click={reset()}>Last</button>
+        <button class="expose" on:click={expose()}>Duplicate</button>
+        <button class="change" on:click={change()}>Change</button>
+        <button class="remove-owner" on:click={remove_owner()}>Remove viewer</button>
+        <button class="revise" on:click={revise()}>Change revision</button>
+        {#each rows as row key row}
+          <section class="row">
+            <span>{row}</span>
+            {#if row == "owner" || (duplicate && row == "other")}
+              <host class="viewer" capability="preview_document" value={PreviewInput { id:"marsh", revision:revision }} on:event={observed(row,event)} aria-label="Survey PDF"></host>
+            {/if}
+          </section>
+        {/each}
+      </div>
+      <div class="feedback">
+        <p class="status">{status}</p>
+        <p class="owner-state">{owner_state}</p>
+        <p class="other-state">{other_state}</p>
+      </div>
+    }
+  }
+}

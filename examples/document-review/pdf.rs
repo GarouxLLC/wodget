@@ -46,7 +46,7 @@ pub fn survey(revision: &str) -> String {
             content.len()
         ));
     }
-    let mut pdf = "%PDF-1.4\n".to_string();
+    let mut pdf = "%PDF-1.4\n%xxxx\n".to_string();
     let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (index, object) in objects.iter().enumerate() {
         writeln!(xref, "{:010} 00000 n ", pdf.len()).unwrap();

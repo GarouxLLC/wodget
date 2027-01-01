@@ -41,6 +41,8 @@ struct Shortcut {
 #[serde(deny_unknown_fields)]
 struct External {
     hosts: Vec<String>,
+    #[serde(default, rename = "new_tab")]
+    _new_tab: bool,
 }
 pub(crate) fn admit(p: &Program, op: &Operation, b: &Binding) -> Result<Binding, Diagnostic> {
     let fields = |t: &Type| -> Option<BTreeMap<String, Type>> {
@@ -217,17 +219,16 @@ async function browserRequest(op,arg,signal,onItem,evidence,context,navigationCu
    return focusRequest(actors.get(op.actor),arg,signal,evidence);
  }
 "# }; }
-macro_rules! legacy_session { () => { r#" if(adapter==='session_info'){
-  return {available:sessionStorage.getItem('interface-signed-out')!=='yes',principal:'user:local:synthetic-user',name:'Synthetic member'};
- }
- if(adapter==='session_end'){
-  sessionStorage.setItem('interface-signed-out','yes');
-  return {};
- }
-"# }; }
-macro_rules! services_navigation { () => { r#" if(adapter==='external_open'){const url=externalUrl(op.provider.configuration,arg);if(!await allowNavigation(signal)||signal.aborted||!navigationCurrent())fail('CANCELLED');approveDocumentUnload();try{location.assign(url);}catch(e){revokeDocumentUnload();throw e;}return {};}
- if(!adapter.startsWith('preference_'))return historyRequest(op,arg,signal,onItem,navigationCurrent);
-"# }; }
+macro_rules! legacy_session {
+    () => {
+        include_str!("session_service.mjs")
+    };
+}
+macro_rules! services_navigation {
+    () => {
+        include_str!("navigation_service.mjs")
+    };
+}
 macro_rules! legacy_preferences { () => { r#" if(signal.aborted)fail('CANCELLED');
  const c=op.provider.configuration,key=JSON.stringify(['interface-preference',c.namespace,c.session,c.version,c.scope==='application'?['application']:['actor',op.actor],c.key,op.output]);preferenceKeys.add(key);
  try{

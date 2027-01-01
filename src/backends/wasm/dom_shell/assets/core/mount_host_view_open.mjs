@@ -7,9 +7,10 @@
       return mountLazyHostView(el, adapter, cfg, getLid, dispatchJsonEvent);
     }
     for(const factory of viewFactories){
-      const view=factory(el,adapter,cfg,getLid,dispatchJsonEvent);
+      const view=factory(el,adapter,cfg,getLid,dispatchJsonEvent,hostActorIdx);
       if(view)return view;
     }
+    if (adapter === 'document_preview') throw Error('MISSING_PREVIEW_FACTORY');
     return { update() {}, dispose() {} };
   }
 

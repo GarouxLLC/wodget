@@ -18,7 +18,7 @@ impl Drop for BrowserCleanup {
         let _ = close_browser(&self.0);
     }
 }
-fn browser_socket(active: &Path) -> Result<(u16, Socket), Error> {
+pub(crate) fn browser_socket(active: &Path) -> Result<(u16, Socket), Error> {
     let active = fs::read_to_string(active)?;
     let mut lines = active.lines();
     let port: u16 = lines.next().ok_or("missing debugger port")?.parse()?;
@@ -79,7 +79,7 @@ fn selection_quiet(events: &[Value], from: f64, until: f64) -> bool {
             .iter()
             .all(|r| r["start"].as_f64().is_some_and(|t| t < from || t >= until))
 }
-struct Socket {
+pub(crate) struct Socket {
     stream: TcpStream,
     next: u64,
     // Opt-in synthetic conformance evidence, independent of page JS/performance.
@@ -87,13 +87,14 @@ struct Socket {
     transfer_base: Option<String>,
     network: Option<Vec<Value>>,
     network_bytes: usize,
-    chooser: Option<u64>,
+    pub(crate) preview_navigations: usize,
+    pub(crate) chooser: Option<u64>,
     download_complete: bool,
     effects: Option<Vec<Value>>,
     effect_bytes: usize,
 }
 impl Socket {
-    fn connect(url: &str) -> Result<Self, Error> {
+    pub(crate) fn connect(url: &str) -> Result<Self, Error> {
         let url = url
             .strip_prefix("ws://127.0.0.1:")
             .ok_or("non-loopback debugger")?;
@@ -124,6 +125,7 @@ impl Socket {
             transfer_base: None,
             network: None,
             network_bytes: 0,
+            preview_navigations: 0,
             chooser: None,
             download_complete: false,
             effects: None,
@@ -190,7 +192,7 @@ impl Socket {
             }
         }
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
         self.next += 1;
         let id = self.next;
         self.send(&serde_json::to_vec(
@@ -204,6 +206,14 @@ impl Socket {
                     Some("canceled") => return Err("local download cancelled".into()),
                     _ => {}
                 }
+            }
+            if response["method"] == "Network.requestWillBeSent"
+                && response["params"]["type"] == "Document"
+                && response["params"]["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/preview.pdf"))
+            {
+                self.preview_navigations += 1;
             }
             if response["method"] == "Page.fileChooserOpened" {
                 self.chooser = response["params"]["backendNodeId"].as_u64();
@@ -279,7 +289,7 @@ impl Socket {
     }
 }
 
-fn targets(port: u16) -> Result<Value, Error> {
+pub(crate) fn targets(port: u16) -> Result<Value, Error> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     write!(

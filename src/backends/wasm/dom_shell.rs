@@ -66,6 +66,8 @@ pub struct DomShellFeatures {
     pub has_tile_map: bool,
     #[serde(default, alias = "has_documents")]
     pub has_document_editor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_document_preview: bool,
     pub has_history: bool,
     pub has_timers_shortcuts: bool,
     pub has_clipboard_print: bool,
@@ -88,6 +90,7 @@ impl DomShellFeatures {
             has_force_graph: true,
             has_tile_map: true,
             has_document_editor: true,
+            has_document_preview: true,
             has_history: true,
             has_timers_shortcuts: true,
             has_clipboard_print: true,
@@ -99,7 +102,7 @@ impl DomShellFeatures {
         }
     }
 
-    /// Compact deterministic bitmask across all 14 feature flags.
+    /// Compact deterministic bitmask across all 15 feature flags.
     pub const fn bitmask(self) -> u16 {
         (if self.has_drag { 1 << 0 } else { 0 })
             | (if self.has_canvas { 1 << 1 } else { 0 })
@@ -123,9 +126,14 @@ impl DomShellFeatures {
                 0
             })
             | (if self.has_canvas_board { 1 << 13 } else { 0 })
+            | (if self.has_document_preview {
+                1 << 14
+            } else {
+                0
+            })
     }
 
-    /// Reconstructs [`DomShellFeatures`] from a 14-bit mask produced by [`Self::bitmask`].
+    /// Reconstructs [`DomShellFeatures`] from a 15-bit mask produced by [`Self::bitmask`].
     pub const fn from_bitmask(mask: u16) -> Self {
         Self {
             has_drag: (mask & (1 << 0)) != 0,
@@ -134,6 +142,7 @@ impl DomShellFeatures {
             has_force_graph: (mask & (1 << 2)) != 0,
             has_tile_map: (mask & (1 << 3)) != 0,
             has_document_editor: (mask & (1 << 4)) != 0,
+            has_document_preview: (mask & (1 << 14)) != 0,
             has_history: (mask & (1 << 5)) != 0,
             has_timers_shortcuts: (mask & (1 << 6)) != 0,
             has_clipboard_print: (mask & (1 << 7)) != 0,
@@ -180,6 +189,7 @@ impl DomShellFeatures {
         for host_op in derived.host_ops.values() {
             match host_op.adapter.as_str() {
                 "document_editor" => features.has_document_editor = true,
+                "document_preview" => features.has_document_preview = true,
                 "canvas_points" => features.has_canvas = true,
                 "canvas_board" => features.has_canvas_board = true,
                 "force_graph" => features.has_force_graph = true,
@@ -886,6 +896,9 @@ fn emit_isolated_variant(features: DomShellFeatures, staged: bool) -> String {
         core::NO_LAZY
     });
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
+    if features.has_document_preview {
+        out.push_str(&crate::web::document_preview::emit(false));
+    }
     if features.has_timers_shortcuts {
         out.push_str(if staged {
             timers::STAGED_TIMED
@@ -1386,7 +1399,7 @@ mod tests {
             ..Default::default()
         };
         let src = emit_staged_csr(isolated).unwrap();
-        for mask in 0..1 << 14 {
+        for mask in 0..1 << 15 {
             if mask & 0x1800 != 0x1000 {
                 assert!(emit_staged_csr(DomShellFeatures::from_bitmask(mask)).is_none());
             }

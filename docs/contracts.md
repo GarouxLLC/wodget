@@ -92,11 +92,33 @@ noninterference claim.
   must match the separately supplied operator approval. The checker cannot
   create an installed plan, transfer bytes or issue a runtime grant. It is
   independent of the existing flow contract and its scoped assurance work.
-- **D3 fixture.** The [reference viewer](d3-viewer-prototype.md) runs on
-  loopback with synthetic revisions, local draft and save state, and a
-  fixture-only host companion. Visibility grants describe visibility only.
-  No shipping PDF permission, server authorization or A12 qualification
-  follows from the prototype.
+- **D1–D4 document review (B24–B26).** The [reference application](d3-viewer-prototype.md)
+  runs on loopback with one synthetic principal. Only the journal publishes a
+  verified revision or fences a replacement. Each delivery checks the document
+  session and exact revision, including range requests. Sign-in rotates both
+  cookies and invalidates cursors, mounts and retry tickets. Each retry names
+  one predecessor revision. The demo worker adds same-origin credentials and
+  the client session generation only on eight fixed JSON POST routes.
+  Attachment and retry pages bind their pin requests to the page generation.
+  Retirement aborts pending setup and closes the paired host before navigation.
+  The attachment page checks its generation on return to the foreground and
+  every three seconds via a same-origin session check. This also detects a
+  sign-in that rotated the server session but never finished loading.
+  The worker forwards prepare and confirm unchanged and signals a 401 to the client.
+  The service checks current access again on mutation and delivery.
+  The separately granted `document_preview` view sends two bounded identifiers
+  to the approved PDF origin. Its input and control dependencies reach the
+  `asset_request` sink. Each actor has its own Rust broker for one live frame
+  and 64 reservations per mount. Only the live shell acknowledges a retained
+  node. Connected moves preserve the browsing context or retire the frame
+  before reinsertion. Web rollback requires the same template site, keyed
+  ancestors, input and installation within the actor. A provisional deletion
+  retains the accepted frame until the patch commits or rolls back. A viewer grants no
+  authority to share data. The [handoff contract](../examples/document-review/handoff.flow.json)
+  tracks the studio input through the write to `workspace.packet` and the
+  audit actor's dispatch argument. It forbids private notes reaching dispatch.
+  Navigation reports requested or unavailable. Rendering, browser PDF parsing,
+  physical disposal and user decisions are outside the Rust model.
 
 - **T1.1a local file type.** Only `local::file` denotes a transfer
   resource in source. Attempt grants stay private to the proposed broker.

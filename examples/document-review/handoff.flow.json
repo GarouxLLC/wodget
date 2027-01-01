@@ -1,0 +1,60 @@
+{
+  "schema_version": 2,
+  "nodes": [
+    {
+      "id": "packet",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:studio/packet",
+        "field_path": []
+      }
+    },
+    {
+      "id": "notes",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:studio/notes",
+        "field_path": []
+      }
+    },
+    {
+      "id": "handoff",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "handoff",
+        "field_path": []
+      }
+    },
+    {
+      "id": "dispatch_packet",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "dispatch_packet",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "private_notes",
+      "label": "forbid",
+      "from": "notes",
+      "to": "dispatch_packet"
+    }
+  ],
+  "restrictions": [
+    {
+      "id": "approved_route",
+      "label": "allow_only",
+      "from": "packet",
+      "allow": [
+        "handoff",
+        "dispatch_packet"
+      ]
+    }
+  ]
+}

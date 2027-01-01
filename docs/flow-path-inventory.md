@@ -112,13 +112,13 @@ and [activation](../src/backends/web/activation.rs).
 | ID | Program influence → observable destination | Status | Selection and qualifications |
 | --- | --- | --- | --- |
 | K01 | Action invoke/await, activation, resource or view input → capability request | Covered | `capability_argument`; covers application values at the operation boundary, not all consequences of executing the provider. |
-| K02 | Store-write capability → shared field → other actors | Covered | Write is selectable as `capability_argument`; read side is an internal relay. |
+| K02 | Store-write capability → shared field → other actors | Covered | The write is selectable as `capability_argument`. The read relays dependencies to the receiving actor. For a subsequent K01 send, [the review contract](../examples/document-review/handoff.flow.json) lists both arguments under `allow_only`. |
 | K03 | Navigation operation/native external link/reader link → external destination | Covered | `host_effect:external_open`, plus invoked operation requests where applicable; unload consequences are F12. |
 | K04 | History push/replace/native route link → page URL | Covered | `host_effect:route_publish`; URL becomes history ingress via P26. |
 | K05 | `history_watch` fallback on an invalid location → replacement URL | Covered | Watch request now feeds `route_publish` as control. Static adapter classification alone does not reveal this effect. |
 | K06 | Clipboard operation → OS clipboard | Covered | `host_effect:clipboard_write`; native browser copy is K11. |
 | K07 | Preference write or retirement cleanup → browser storage | Coarse | `host_effect:preference_store`; write and same-location relay P25, plus session-end/read-registration cleanup P32. Browser quota F10 and error-driven retirement F11 remain missing. |
-| K08 | Dynamic image selection/mount, document image or editor command → request | Coarse | `host_effect:asset_request` under file delivery; selection/render controls modeled. By the owner decision of 2026-11-15 (analysis §9.7) the effect is that the actor can request the asset at all: a lazy image counts as requested whenever it is shown, as an eager one does, so scrolling (program or person), `scroll-key` restoration, a class that hides a shown image and drag-preview copies of shown images do not decide the request (limit 46 states what this leaves out). Cache behavior remains outside coverage. |
+| K08 | Dynamic image selection/mount, document image, editor command or PDF preview → request | Coarse | `host_effect:asset_request` includes preview identity, revision and the control flow enabling a request. Physical PDF rendering and subsequent viewer range requests are browser effects. By the owner decision of 2026-11-15 (analysis §9.7) the effect is that the actor can request the asset at all: a lazy image counts as requested whenever it is shown, as an eager one does, so scrolling (program or person), `scroll-key` restoration, a class that hides a shown image and drag-preview copies of shown images do not decide the request (limit 46 states what this leaves out). Cache behavior remains outside coverage. |
 | K09 | Conditional text/font choice → lazy font request | Partial | `compile` and `compile-web-static` preload fonts unconditionally. The provider-neutral `embed`, `shared_document` and `embed_static` targets all emit through `web::embed` and leave fonts to lazy CSS loading; their conditional font dependency is missing, and none of them is contract-checked (coverage review R2-S4). |
 | K10 | Rendered document → `print_page` | Excluded | Request arguments can be selected, but the empty argument does not represent printed DOM content. No print effect endpoint; shared-document packaging separately denies this adapter. |
 | K11 | Rendered selection/document → native copy/manual print/screenshot/accessibility consumer | Excluded | Presentation and user/browser-operated extraction are outside v1; no absence-of-egress claim follows. |
@@ -318,7 +318,8 @@ Second-round test-source index (all in
 | U07 | `an_enabled_shortcut_decides_document_links_and_host_view_reports` |
 | U12 | `program_directed_focus_decides_where_key_presses_go`, `what_decides_validation_decides_where_focus_goes` |
 | U19/U20 | `a_captured_pointer_decides_which_element_a_release_reaches`, `program_directed_scrolling_decides_what_a_visibility_view_reports` |
-| K08 | `a_lazy_image_is_requested_whenever_it_is_shown` (owner decision of 2026-11-15) |
+| K01/K02 | `review_data_crosses_only_the_declared_store_and_send` and `preview_evidence_round_trip` in [document_review.rs](../tests/document_review.rs) |
+| K08 | `a_lazy_image_is_requested_whenever_it_is_shown` (owner decision of 2026-11-15) and `preview_identity_and_visibility_reach_the_asset_request_sink` in [document_review.rs](../tests/document_review.rs) |
 | P30/F04 | `the_document_ledger_decides_whether_typed_text_is_stored`; no isolated case for the direct ledger-to-editor-snapshot rejection edge |
 | P32 | `retiring_the_page_decides_what_it_leaves_in_preference_storage` |
 | F14 | `standalone_and_static_pages_send_no_referrer` in [compiler.rs](../tests/compiler.rs); mounted targets not tested |

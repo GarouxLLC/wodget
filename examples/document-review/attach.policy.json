@@ -1,0 +1,54 @@
+{
+  "schema_version": 4,
+  "actor": "main",
+  "purpose": "review",
+  "ports": {
+    "choose_pdf": {
+      "input": "PickOptions",
+      "output": "list<Row>",
+      "kind": {
+        "select": {
+          "file": "file",
+          "multiple": true
+        }
+      }
+    },
+    "release_pdf": {
+      "input": "local::file",
+      "output": "Empty",
+      "kind": "release"
+    },
+    "upload_document": {
+      "input": "UploadRequest",
+      "output": "UploadResult",
+      "kind": {
+        "upload": {
+          "file": "file",
+          "send_name": false
+        }
+      }
+    }
+  },
+  "records": {
+    "PickOptions": {
+      "multiple": "bool"
+    },
+    "Row": {
+      "file": "local::file",
+      "selection_id": "text",
+      "name": "text",
+      "size": "number",
+      "media_type": "text"
+    },
+    "Empty": {},
+    "UploadRequest": {
+      "file": "local::file",
+      "document_id": "text"
+    },
+    "UploadResult": {
+      "id": "text"
+    }
+  },
+  "scalars": {},
+  "unions": {}
+}

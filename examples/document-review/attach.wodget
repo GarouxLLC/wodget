@@ -1,0 +1,70 @@
+app "Survey attachment" {
+  layout workspace;
+  record PickOptions { multiple:bool; }
+  record Row { size:number; media_type:text; file:local::file; name:text; selection_id:text; }
+  record Empty {}
+  capability choose_pdf mutation(PickOptions) -> list<Row>;
+  capability release_pdf mutation(local::file) -> Empty;
+  record UploadRequest { file:local::file; document_id:text; }
+  record UploadResult { id:text; }
+  capability upload_document mutation(UploadRequest) -> UploadResult;
+  actor main {
+    uses upload_document,choose_pdf,release_pdf;
+    state rows:list<Row>=[];
+    state sent:bool=false;
+    state before_release:list<Row>=[];
+    state message:text="Select the survey PDF";
+    action picked(result:outcome<list<Row>>) {
+      match(result) {
+        Returned(items)=>{set rows=items; set before_release=[];}
+        Failed(problem)=>{set message="Selection failed";}
+        Cancelled=>{set message="Cancelled";}
+        Unknown(receipt)=>{set message="Unknown";}
+      }
+    }
+    action send() concurrency drop lifetime actor {
+      match(find(rows,row=>true)){
+        None=>{set message="Choose a PDF";}
+        Some(row)=>{
+          set sent=true;
+          await settled result=upload_document(UploadRequest{file:row.file,document_id:"marsh"});
+          match(result){
+            Returned(info)=>{set message="Attached";}
+            Failed(problem)=>{set message="Upload failed";}
+            Cancelled=>{set message="Cancelled";}
+            Unknown(receipt)=>{set message=receipt.id;}
+          }
+        }
+      }
+    }
+    action discard(id:text) concurrency drop lifetime actor {
+      match(find(rows,row=>row.selection_id==id)){
+        None=>{set message="Choose a note";}
+        Some(row)=>{
+          set before_release=rows;
+          set rows=filter(rows,r=>r.selection_id!=row.selection_id);
+          await settled released=release_pdf(row.file);
+          match(released){
+            Returned(info)=>{set message="File released";}
+            Failed(problem)=>{set rows=before_release; set message="Release failed";}
+            Cancelled=>{set rows=before_release; set message="Cancelled";}
+            Unknown(receipt)=>{set message="Check selection";}
+          }
+          set before_release=[];
+        }
+      }
+    }
+    view {
+      <div>
+        <button type="button" activate:click={choose_pdf(PickOptions{multiple:true})} on:activation={picked(event)}>Choose PDF</button>
+        <button type="button" disabled={sent || send.pending} on:click={send()}>Attach</button>
+        {#each map(rows,r=>r.selection_id) as id key id}
+          <button type="button" on:click={discard(id)}>Remove</button>
+        {/each}
+        <p>{match(find(rows,r=>true)){Some(item)=>item.name; None=>"No file selected";}}</p>
+        <p role="status">{message}</p>
+
+      </div>
+    }
+  }
+}

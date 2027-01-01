@@ -1,37 +1,77 @@
 app "Field report review" {
   layout workspace;
-  record Watch { enabled: bool; threshold: number; }
-  record Visibility { visible: bool; }
-  // The loopback fixture decorates these fixed slots. Their only typed
-  // events are intersections, never evidence that the PDF rendered.
-  capability observe_r1 view(Watch) -> Visibility;
-  capability observe_r2 view(Watch) -> Visibility;
-  capability observe_links view(Watch) -> Visibility;
-  record Review {
-    parent: text;
-    revision: text;
-    reviewer: text;
-    notes: text;
-  }
+  type PreviewState = enum { values: ["requested", "unavailable"]; };
+  record PreviewInput { id: text; revision: text; }
+  record PreviewEvent { state: PreviewState; }
+  record Review { parent: text; revision: text; reviewer: text; notes: text; }
+  record Empty {  }
+  record Lookup { parent: text; cursor: text; request: text; upload: text; }
+  record Decision { parent: text; request: text; upload: text; revision: number; }
+  record Entry { request: text; upload: text; revision: number; phase: text; retry: text; document: text; }
+  record Actions { revision:text; view_ok:bool; download:bool; preview:bool; }
+  record Page { ticket:text; entries: list<Entry>; cursor: text; }
+  record Result { ok: bool; message: text; }
+  capability document_actions query(PreviewInput) -> Actions;
+  capability retry_page mutation(text) -> Empty;
+  capability preview_document view(PreviewInput) -> PreviewEvent;
+  capability open_document mutation(text) -> Empty;
+  capability download_document mutation(text) -> Empty;
+  capability attachment_status query(Lookup) -> Page;
+  capability recover_attachment mutation(Decision) -> Page;
+  capability cancel_attachment mutation(Decision) -> Page;
+  capability retry_attachment mutation(Decision) -> Page;
+  capability save_review mutation(Review) -> Result;
+  capability approve_review mutation(Review) -> Result;
   fn entry(reviews: list<Review>, parent: text, revision: text) -> Review =
     fold(reviews, Review { parent: parent, revision: revision, reviewer: "", notes: "" },
       (found, item) => if item.parent == parent && item.revision == revision then item else found);
+  fn fenced(phase: text) -> bool = phase == "cancelled" || phase == "expired" || phase == "rejected";
+  fn consistent(item: Entry) -> bool =
+    item.request != "" && item.upload != "" && item.revision > 0 &&
+    (if item.phase == "attached" then item.document != "" && item.retry == "never"
+     else item.document == "" && (if fenced(item.phase) then item.retry == "never" || item.retry == "fenced_retry"
+       else (item.phase == "pending" || item.phase == "stored" || item.phase == "closing") && item.retry == "wait"));
+  fn advances(old: Entry, next: Entry) -> bool =
+    old.upload == next.upload &&
+    (if old.revision == next.revision then old.phase == next.phase && old.document == next.document && old.retry == next.retry
+     else old.revision < next.revision && (if fenced(old.phase) then old.phase == next.phase && old.retry == "fenced_retry" && next.retry == "never"
+       else old.phase == "pending" || (old.phase == "stored" && next.phase != "pending") || (old.phase == "closing" && fenced(next.phase))));
+  fn accepts(known: list<Entry>, item: Entry) -> bool =
+    consistent(item) && !has_value(find(known, x => x.upload == item.upload && x.request != item.request)) && match(find(known, x => x.request == item.request)) { None => true; Some(old) => advances(old, item); };
+  fn matches_page(known: list<Entry>, page: Page, request: text, upload: text, cursor: text) -> bool =
+    length(page.entries) <= 2 && (page.cursor == "" || page.cursor != cursor) &&
+    !has_value(find(page.entries, item => !accepts(known, item) ||
+      (request != "" && item.request != request) || (upload != "" && item.upload != upload) ||
+      length(filter(page.entries, candidate => candidate.request == item.request || candidate.upload == item.upload)) != 1));
+  fn merge_page(known: list<Entry>, entries: list<Entry>) -> list<Entry> =
+    fold(entries, known, (rows, item) => append(filter(rows, old => old.request != item.request), item));
   actor main {
-    uses observe_r1, observe_r2, observe_links;
+    uses document_actions, retry_page, preview_document, open_document, download_document, attachment_status, recover_attachment, cancel_attachment, retry_attachment, save_review, approve_review;
     state saved: list<Review> = [];
-    state draft: Review = { parent: "marsh", revision: "R2", reviewer: "", notes: "" };
+    state draft: Review = { parent: "marsh", revision: "R1", reviewer: "", notes: "" };
     state pending: text = "";
     state attempted: bool = false;
     state preview: bool = false;
     state fallback: bool = false;
-    state in_view: bool = false;
+    state ticket:text = "";
+    state permissions: Actions = { revision:"", view_ok:false, download:false, preview:false };
+    resource allowed: Actions = document_actions(PreviewInput {id:draft.parent, revision:draft.revision}) ready got_actions;
+    action got_actions(result: Actions) {
+      if (result.revision == draft.revision) { set permissions = result; }
+    }
+    derive listed:bool = permissions.revision == draft.revision;
+    state busy: bool = false;
+    state feedback: text = "";
+    state response: text = "";
+    state cursor: text = "";
+    state attempts: list<Entry> = [];
+    state known: list<Entry> = [];
+    state lookup_id: text = "";
+    derive route: text = "https://documents.wodget.test/v1/documents/marsh/revisions/" + draft.revision + "/";
     ref trigger: element_ref<focusable>;
     derive original: Review = entry(saved, draft.parent, draft.revision);
     derive dirty: bool = draft.notes != original.notes || draft.reviewer != original.reviewer;
     derive valid: bool = trim(draft.reviewer) != "" && trim(draft.notes) != "";
-    derive watch: Watch = Watch { enabled: true, threshold: 0 };
-    derive silent: Watch = Watch { enabled: false, threshold: 0 };
-    action ignore(ev: Visibility) {}
     action select_revision(next: text, discard: bool) {
       if (dirty && !discard) {
         set pending = next;
@@ -41,7 +81,7 @@ app "Field report review" {
         set attempted = false;
         set preview = false;
         set fallback = false;
-        set in_view = false;
+        set response = "";
       }
     }
     action cancel_switch() { set pending = ""; }
@@ -49,30 +89,164 @@ app "Field report review" {
       if (preview || fallback) {
         set preview = false;
         set fallback = false;
-        set in_view = false;
+        set response = "";
       } else {
-        set preview = draft.revision != "R0";
-        set fallback = draft.revision == "R0";
+        set preview = listed && permissions.preview;
+        set fallback = !listed || !permissions.preview;
       }
     }
     action use_links() {
       set preview = false;
       set fallback = true;
-      set in_view = false;
+      set response = "";
     }
-    action observe(ev: Visibility) { set in_view = ev.visible; }
-    action save(expected: text) {
+    action observe(ev: PreviewEvent) {
+      if (text(ev.state) == "unavailable") { set preview = false; set fallback = true; }
+    }
+    action history(input: Lookup) concurrency drop lifetime actor {
+      if (!busy) {
+        set busy = true;
+        await settled answer = attachment_status(input);
+        match(answer) {
+          Returned(page) => {
+            if (matches_page(known, page, input.request, input.upload, input.cursor)) {
+              set known = merge_page(known, page.entries);
+              set ticket = page.ticket;
+              set attempts = page.entries;
+              set cursor = page.cursor;
+              set feedback = if length(page.entries) == 0 then "No match. Check again before retrying." else "History updated";
+            } else {
+              set feedback = "History changed. Refresh for the latest status.";
+              set cursor = "";
+            }
+          }
+          Failed(problem) => { set attempts = []; set ticket = ""; set cursor = ""; set feedback = "History unavailable. Check access and refresh."; }
+          Cancelled => { set feedback = "Refresh to check the outcome."; }
+          Unknown(receipt) => { set feedback = "Outcome unknown. Check history before retrying."; }
+        }
+        set busy = false;
+      }
+    }
+    action recover(input: Decision) concurrency drop lifetime actor {
+      if (!busy) {
+        set busy = true;
+        await settled answer = recover_attachment(input);
+        match(answer) {
+          Returned(page) => {
+            if (matches_page(known, page, input.request, input.upload, "")) {
+              set known = merge_page(known, page.entries);
+              set ticket = page.ticket;
+              set attempts = page.entries;
+              set cursor = page.cursor;
+              set feedback = if length(page.entries) == 0 then "No match. Check again before retrying." else "History updated";
+            } else {
+              set feedback = "History changed. Refresh for the latest status.";
+              set cursor = "";
+            }
+          }
+          Failed(problem) => { set attempts = []; set ticket = ""; set cursor = ""; set feedback = "History unavailable. Check access and refresh."; }
+          Cancelled => { set feedback = "Refresh to check the outcome."; }
+          Unknown(receipt) => { set feedback = "Outcome unknown. Check history before retrying."; }
+        }
+        set busy = false;
+      }
+    }
+    action abandon(input: Decision) concurrency drop lifetime actor {
+      if (!busy) {
+        set busy = true;
+        await settled answer = cancel_attachment(input);
+        match(answer) {
+          Returned(page) => {
+            if (matches_page(known, page, input.request, input.upload, "")) {
+              set known = merge_page(known, page.entries);
+              set ticket = page.ticket;
+              set attempts = page.entries;
+              set cursor = page.cursor;
+              set feedback = if length(page.entries) == 0 then "No match. Check again before retrying." else "History updated";
+            } else {
+              set feedback = "History changed. Refresh for the latest status.";
+              set cursor = "";
+            }
+          }
+          Failed(problem) => { set attempts = []; set ticket = ""; set cursor = ""; set feedback = "History unavailable. Check access and refresh."; }
+          Cancelled => { set feedback = "Refresh to check the outcome."; }
+          Unknown(receipt) => { set feedback = "Outcome unknown. Check history before retrying."; }
+        }
+        set busy = false;
+      }
+    }
+    action replace_file(input: Decision) concurrency drop lifetime actor {
+      if (!busy) {
+        set busy = true;
+        await settled answer = retry_attachment(input);
+        match(answer) {
+          Returned(page) => {
+            if (matches_page(known, page, input.request, input.upload, "")) {
+              set known = merge_page(known, page.entries);
+              set ticket = page.ticket;
+              set attempts = page.entries;
+              set cursor = page.cursor;
+              set feedback = if length(page.entries) == 0 then "No match. Check again before retrying." else "Retry reserved. Choose Retry PDF to continue.";
+            } else {
+              set feedback = "History changed. Refresh for the latest status.";
+              set cursor = "";
+            }
+          }
+          Failed(problem) => { set attempts = []; set ticket = ""; set cursor = ""; set feedback = "History unavailable. Check access and refresh."; }
+          Cancelled => { set feedback = "Refresh to check the outcome."; }
+          Unknown(receipt) => { set feedback = "Outcome unknown. Check history before retrying."; }
+        }
+        set busy = false;
+      }
+    }
+    action save(snapshot: Review) concurrency drop lifetime actor {
       set attempted = true;
-      if (valid && expected == draft.revision && pending == "") {
-        set saved = append(filter(saved, row => row.parent != draft.parent || row.revision != expected), draft);
-        set attempted = false;
+      if (valid && snapshot.revision == draft.revision && pending == "" && !busy) {
+        set busy = true;
+        await settled answer = save_review(snapshot);
+        match(answer) {
+          Returned(result) => {
+            if (snapshot.revision == draft.revision && snapshot.notes == draft.notes && snapshot.reviewer == draft.reviewer) {
+              set response = result.message;
+            } else { set response = ""; }
+            if (result.ok) {
+              set saved = append(filter(saved, row => row.parent != snapshot.parent || row.revision != snapshot.revision), snapshot);
+              set attempted = false;
+            }
+          }
+          Failed(problem) => { set response = "Review refused. Refresh history and check the revision."; }
+          Cancelled => { set response = "Review cancelled"; }
+          Unknown(receipt) => { set response = "Review unconfirmed. Check with the service."; }
+        }
+        set busy = false;
+      }
+    }
+    action approve(snapshot: Review) concurrency drop lifetime actor {
+      set attempted = true;
+      if (valid && snapshot.revision == draft.revision && pending == "" && !busy) {
+        set busy = true;
+        await settled answer = approve_review(snapshot);
+        match(answer) {
+          Returned(result) => {
+            if (snapshot.revision == draft.revision && snapshot.notes == draft.notes && snapshot.reviewer == draft.reviewer) {
+              set response = result.message;
+            } else { set response = ""; }
+            if (result.ok) {
+              set saved = append(filter(saved, row => row.parent != snapshot.parent || row.revision != snapshot.revision), snapshot);
+              set attempted = false;
+            }
+          }
+          Failed(problem) => { set response = "Review refused. Refresh history and check the revision."; }
+          Cancelled => { set response = "Review cancelled"; }
+          Unknown(receipt) => { set response = "Review unconfirmed. Check with the service."; }
+        }
+        set busy = false;
       }
     }
     scoped style {
       .review { min-height: 100vh; background: #edf2f0; color: #193536; font-family: system-ui, sans-serif; }
       .page { max-width: 1440px; margin: 0 auto; padding: 24px; }
       .head, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-      .observe_r0, .observe_r1, .observe_r2 { display: flex; gap: 16px; flex-wrap: wrap; }
       .head { justify-content: space-between; margin-bottom: 20px; }
       .eyebrow { color: #31665f; font-size: 12px; letter-spacing: 1px; font-weight: 700; }
       h1, h2, p { margin: 0; }
@@ -81,6 +255,8 @@ app "Field report review" {
       p { font-size: 15px; line-height: 1.5; color: #415b5a; }
       .panes { display: grid; grid-template-columns: minmax(0, 5fr) minmax(300px, 3fr); align-items: start; gap: 20px; }
       .panel, .warning { background: #ffffff; border: 1px solid #c6d6d2; border-radius: 12px; padding: 20px; display: grid; gap: 16px; min-width: 0; }
+      .panes { margin-bottom: 20px; }
+      .actions span { overflow-wrap: anywhere; }
       .warning { background: #fff7dd; margin-bottom: 16px; }
       .cover { background: #ecf5f0; padding: 24px; display: grid; gap: 12px; border-left: 5px solid #207666; }
       .viewer { height: 66vh; min-height: 320px; background: #f0f3f3; }
@@ -108,12 +284,12 @@ app "Field report review" {
               <h1>Salt marsh survey</h1>
             </div>
             <div class="actions">
-              <span>Published revisions</span>
-              {#each ["R0", "R1", "R2"] as version key version}
+              <span>Sample revisions</span>
+              {#each ["R0", "R1"] as version key version}
                 {#if version == draft.revision}
                   <button disabled={true} aria-pressed="true">{version}</button>
                 {:else}
-                  <button aria-pressed="false" on:click={select_revision(version, false)}>{version}</button>
+                  <button disabled={busy} aria-pressed="false" on:click={select_revision(version, false)}>{version}</button>
                 {/if}
               {/each}
             </div>
@@ -124,7 +300,7 @@ app "Field report review" {
               <p>Discard unsaved changes to {draft.revision} and switch to {pending}?</p>
               <div class="actions">
                 <button class="stay" on:click={cancel_switch()}>Keep editing</button>
-                <button class="discard" on:click={select_revision(pending, true)}>Discard and switch</button>
+                <button class="discard" disabled={busy} on:click={select_revision(pending, true)}>Discard and switch</button>
               </div>
             </div>
           {/if}
@@ -133,17 +309,13 @@ app "Field report review" {
             <section class="panel">
               <h2>Source document · {draft.revision}</h2>
               <div class="actions">
-                <button class="toggle" ref={trigger} on:click={toggle_preview()}>{if preview || fallback then "Close preview" else "Preview PDF"}</button>
+                <button class="toggle" disabled={!listed && !preview && !fallback} ref={trigger} on:click={toggle_preview()}>{if preview || fallback then "Close preview" else "Preview PDF"}</button>
                 {#if preview}
                   <button class="alternate" on:click={use_links()}>PDF blank? Show other options</button>
                 {/if}
               </div>
               {#if preview}
-                {#if draft.revision == "R2"}
-                  <host class="viewer" capability="observe_r2" value={watch} on:event={observe(event)} aria-label="Salt marsh survey, revision R2"></host>
-                {:else}
-                  <host class="viewer" capability="observe_r1" value={watch} on:event={observe(event)} aria-label="Salt marsh survey, revision R1"></host>
-                {/if}
+                <host class="viewer" capability="preview_document" value={PreviewInput { id: draft.parent, revision: draft.revision }} on:event={observe(event)} aria-label="Salt marsh survey PDF"></host>
               {:else}
                 {#if !fallback}
                   <div class="cover">
@@ -155,30 +327,60 @@ app "Field report review" {
               {/if}
               <div role="status">{#if fallback}<p>Preview unavailable. You can keep editing here.</p>{/if}</div>
               <div class="actions">
-                {#if draft.revision == "R0"}
-                  <host class="observe_r0" capability="observe_links" value={silent} on:event={ignore(event)}></host>
-                {:else}
-                  {#if draft.revision == "R1"}
-                    <host class="observe_r1" capability="observe_links" value={silent} on:event={ignore(event)}></host>
-                  {:else}
-                    <host class="observe_r2" capability="observe_links" value={silent} on:event={ignore(event)}></host>
-                  {/if}
+                {#if listed && permissions.view_ok}
+                <a class="open" external:open_document={route + "view"}>Open in a new tab</a>
+                {/if}
+                {#if listed && permissions.download}
+                <a class="download" external:download_document={route + "download"}>Download original</a>
                 {/if}
               </div>
             </section>
-            <form class="panel" on:submit={save(draft.revision)}>
+            <form class="panel" on:submit={save(draft)}>
               <h2>Review · {draft.revision}</h2>
               <label>Reviewer<input class="reviewer" bind:value={draft.reviewer}></label>
               <label>Review notes<textarea class="notes" bind:value={draft.notes}></textarea></label>
               <div role="alert">{#if attempted && !valid}<p class="error">Enter a reviewer and review notes.</p>{/if}</div>
               <div class="actions">
-                <button class="primary save" type="submit" disabled={pending != ""}>Save review</button>
+                <button class="primary save" type="submit" disabled={busy || pending != ""}>Save review</button>
+                <button class="approve" type="button" disabled={busy || pending != ""} on:click={approve(draft)}>Approve review</button>
                 <p class="status" role="status">{if dirty then "Unsaved changes" else if original.notes != "" then "Saved for " + draft.revision else "New review"}</p>
               </div>
-              {#if preview && !in_view}<p>The preview pane is above the review on small screens.</p>{/if}
-              <p>Reviews stay in this page until you reload it.</p>
+              <p role="status" class="response">{response}</p>
             </form>
           </div>
+          <section class="panel">
+            <h2>Attachments</h2>
+            <div class="actions">
+              <button class="history" disabled={busy} on:click={history(Lookup { parent: draft.parent, cursor: "", request: "", upload: "" })}>Check history</button>
+              {#if cursor != ""}
+                <button disabled={busy} on:click={history(Lookup { parent: draft.parent, cursor: cursor, request: "", upload: "" })}>Next page</button>
+              {/if}
+              <label>Request ID<input bind:value={lookup_id}></label>
+              <button disabled={busy || lookup_id == ""} on:click={history(Lookup { parent: draft.parent, cursor: "", request: lookup_id, upload: "" })}>Look up request</button>
+            </div>
+            <p role="status">{feedback}</p>
+            {#if ticket != ""}
+              <a class="retry-link" external:retry_page={"https://review.wodget.test/retry/" + ticket + "/attach"}>Retry PDF</a>
+            {/if}
+            {#each attempts as row key row.request}
+              <div class="actions">
+                <span>{row.request} · {row.phase} · {row.document}</span>
+                <button disabled={busy} on:click={history(Lookup { parent: draft.parent, cursor: "", request: "", upload: row.upload })}>Refresh</button>
+                {#if row.phase == "attached"}
+                  <button class="published" disabled={busy} on:click={select_revision(row.document, false)}>Review {row.document}</button>
+                {/if}
+                {#if row.phase == "stored"}
+                  <button disabled={busy} on:click={recover(Decision { parent: draft.parent, request: row.request, upload: row.upload, revision: row.revision })}>Confirm</button>
+                {/if}
+                {#if row.phase == "pending" || row.phase == "stored"}
+                  <button disabled={busy} on:click={abandon(Decision { parent: draft.parent, request: row.request, upload: row.upload, revision: row.revision })}>Cancel reservation</button>
+                {/if}
+                {#if row.retry == "fenced_retry"}
+                  <button disabled={busy} on:click={replace_file(Decision { parent: draft.parent, request: row.request, upload: row.upload, revision: row.revision })}>Request retry</button>
+                {/if}
+              </div>
+            {/each}
+          </section>
         </div>
       </div>
     }

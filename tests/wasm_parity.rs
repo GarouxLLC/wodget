@@ -508,8 +508,8 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 fn all_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        23,
-        "expected exactly 23 closed HostAdapter variants after Pre-Stage 6 decoupling"
+        24,
+        "expected 24 closed host adapters including document preview"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -518,8 +518,15 @@ fn all_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_
 
     let mut covered: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Real repository apps covering 24 of 29 HostAdapters via `wodget compile-wasm`.
-    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 9] = [
+    // 1. Real repository apps compiled via `wodget compile-wasm`.
+    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 10] = [
+        (
+            "document-review",
+            "examples/document-review/app.wodget",
+            "examples/document-review/policy.json",
+            Some("web-uix-1"),
+            true,
+        ),
         (
             "uix-document-editor",
             "examples/uix-document-editor.wodget",

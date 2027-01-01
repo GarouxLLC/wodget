@@ -1,0 +1,45 @@
+app "Synthetic signing review" {
+  layout workspace;
+  type PreviewState = enum { values: ["requested", "unavailable"]; };
+  record PreviewInput { id: text; revision: text; }
+  record PreviewEvent { state: PreviewState; }
+  data workspace { packet: text = ""; }
+  capability handoff writes workspace.packet;
+  capability preview_document view(PreviewInput) -> PreviewEvent;
+  capability audit_view view(PreviewInput) -> PreviewEvent;
+  capability dispatch_packet mutation(text) -> text;
+  actor studio {
+    uses handoff, preview_document;
+    state packet: text = "";
+    state notes: text = "";
+    state status: text = "";
+    action share() { invoke handoff(packet); }
+    action observe(ev: PreviewEvent) { set status = text(ev.state); }
+    view {
+      <section>
+        <host capability="preview_document" value={PreviewInput { id:"marsh", revision:"R1" }} on:event={observe(event)} aria-label="Studio PDF"></host>
+        <p class="studio-status">{status}</p>
+        <label>Document field<input class="packet" input="packet" bind:value={packet}></label>
+        <label>Private notes<input input="notes" bind:value={notes}></label>
+        <button class="share" on:click={share()}>Share document field</button>
+      </section>
+    }
+  }
+  actor audit {
+    reads workspace;
+    uses audit_view, dispatch_packet;
+    state status: text = "";
+    state result: text = "";
+    action observe(ev: PreviewEvent) { set status = text(ev.state); }
+    action send() { let receipt = await dispatch_packet(workspace.packet); set result = receipt; }
+    view {
+      <section>
+        <host capability="audit_view" value={PreviewInput { id:"marsh", revision:"R1" }} on:event={observe(event)} aria-label="Audit PDF"></host>
+        <p class="audit-status">{status}</p>
+        <p class="received">{workspace.packet}</p>
+        <button class="dispatch" on:click={send()}>Send shared field</button>
+        <p class="receipt">{result}</p>
+      </section>
+    }
+  }
+}

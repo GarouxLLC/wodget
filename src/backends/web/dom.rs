@@ -38,6 +38,7 @@ function interactionPayload(name,e,el){
 }
 function mount(a,n,v,scope='',parent=a.viewLifetime){
  const owner=lifetime(parent);a.preparation?.fresh.push(owner);
+ if(n.rowKey!==undefined)owner.rowKey=n.rowKey;
  owner.referenceParent=parent.referenceParent??null;
  owner.nativeComponent=n.kind==='fragment'||n.kind==='scope'&&n.slot!==undefined?owner.id:parent.nativeComponent??a.lifetime.id;
  owner.nativeForm=n.kind==='element'&&n.tag==='form'?owner.id:parent.nativeForm??0;
@@ -59,7 +60,7 @@ function mount(a,n,v,scope='',parent=a.viewLifetime){
        const snapshot=localSnapshot([r.v[n.slot],captures]);
        return dispatch(a,binding.action,args,false,{scope:owner,admit,admissionOnly:!!receipt,admitted:receipt?.admitted,current:()=>owner.live&&el.isConnected&&(!receipt||receipt.current())&&localSnapshot([r.v[n.slot],binding.captures.map(i=>r.v[i])])===snapshot}).catch(e=>{setStatus(a,'Rejected: '+(e.code||'RUNTIME_ERROR'));return false;});
      }catch(e){setStatus(a,'Rejected: '+(e.code||'RUNTIME_ERROR'));return false;}
-   },{signal:listeners.signal,configuration:op.provider.configuration,actor:a,readCurrent:()=>currentViewInput(a,r),onDispose:release=>owner.cleanup.add(release)});
+   },{signal:listeners.signal,configuration:op.provider.configuration,actor:a,site:n,owner,readCurrent:()=>currentViewInput(a,r),onDispose:release=>owner.cleanup.add(release)});
    update(a,r,v);return r;
  }
  if(n.kind==='text')return {n,lifetime:owner,live:true,el:document.createTextNode(String(v[n.slot]))};

@@ -1,77 +1,266 @@
 {
   "schema_version": 3,
+  "scalars": {
+    "PreviewState": {
+      "kind": "enum",
+      "values": [
+        "requested",
+        "unavailable"
+      ]
+    }
+  },
   "data": {},
   "capabilities": {},
   "actors": {
     "main": {
       "reads": [],
       "uses": [
-        "observe_r1",
-        "observe_r2",
-        "observe_links"
+        "preview_document",
+        "open_document",
+        "download_document",
+        "attachment_status",
+        "recover_attachment",
+        "cancel_attachment",
+        "retry_attachment",
+        "save_review",
+        "approve_review",
+        "retry_page",
+        "document_actions"
       ]
     }
   },
   "records": {
-    "Review": {
-      "notes": "text",
-      "parent": "text",
-      "reviewer": "text",
+    "PreviewInput": {
+      "id": "text",
       "revision": "text"
     },
-    "Visibility": {
-      "visible": "bool"
+    "PreviewEvent": {
+      "state": {
+        "record": "PreviewState"
+      }
     },
-    "Watch": {
-      "enabled": "bool",
-      "threshold": "number"
+    "Review": {
+      "parent": "text",
+      "revision": "text",
+      "reviewer": "text",
+      "notes": "text"
+    },
+    "Empty": {},
+    "Lookup": {
+      "parent": "text",
+      "cursor": "text",
+      "request": "text",
+      "upload": "text"
+    },
+    "Decision": {
+      "parent": "text",
+      "request": "text",
+      "upload": "text",
+      "revision": "number"
+    },
+    "Entry": {
+      "request": "text",
+      "upload": "text",
+      "revision": "number",
+      "phase": "text",
+      "retry": "text",
+      "document": "text"
+    },
+    "Page": {
+      "entries": {
+        "list": {
+          "record": "Entry"
+        }
+      },
+      "cursor": "text",
+      "ticket": "text"
+    },
+    "Result": {
+      "ok": "bool",
+      "message": "text"
+    },
+    "Actions": {
+      "revision": "text",
+      "view_ok": "bool",
+      "download": "bool",
+      "preview": "bool"
     }
   },
   "unions": {},
   "operations": {
-    "observe_r1": {
+    "preview_document": {
       "kind": "view",
       "input": {
-        "record": "Watch"
+        "record": "PreviewInput"
       },
       "output": {
-        "record": "Visibility"
+        "record": "PreviewEvent"
       },
-      "binding": "observe_r1"
+      "binding": "preview_document"
     },
-    "observe_r2": {
-      "kind": "view",
-      "input": {
-        "record": "Watch"
-      },
+    "open_document": {
+      "kind": "mutation",
+      "input": "text",
       "output": {
-        "record": "Visibility"
+        "record": "Empty"
       },
-      "binding": "observe_r2"
+      "binding": "open_document"
     },
-    "observe_links": {
-      "kind": "view",
+    "download_document": {
+      "kind": "mutation",
+      "input": "text",
+      "output": {
+        "record": "Empty"
+      },
+      "binding": "download_document"
+    },
+    "attachment_status": {
+      "kind": "query",
       "input": {
-        "record": "Watch"
+        "record": "Lookup"
       },
       "output": {
-        "record": "Visibility"
+        "record": "Page"
       },
-      "binding": "observe_links"
+      "binding": "attachment_status"
+    },
+    "recover_attachment": {
+      "kind": "mutation",
+      "input": {
+        "record": "Decision"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "binding": "recover_attachment"
+    },
+    "cancel_attachment": {
+      "kind": "mutation",
+      "input": {
+        "record": "Decision"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "binding": "cancel_attachment"
+    },
+    "retry_attachment": {
+      "kind": "mutation",
+      "input": {
+        "record": "Decision"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "binding": "retry_attachment"
+    },
+    "save_review": {
+      "kind": "mutation",
+      "input": {
+        "record": "Review"
+      },
+      "output": {
+        "record": "Result"
+      },
+      "binding": "save_review"
+    },
+    "approve_review": {
+      "kind": "mutation",
+      "input": {
+        "record": "Review"
+      },
+      "output": {
+        "record": "Result"
+      },
+      "binding": "approve_review"
+    },
+    "retry_page": {
+      "kind": "mutation",
+      "input": "text",
+      "output": {
+        "record": "Empty"
+      },
+      "binding": "retry_page"
+    },
+    "document_actions": {
+      "kind": "query",
+      "input": {
+        "record": "PreviewInput"
+      },
+      "output": {
+        "record": "Actions"
+      },
+      "binding": "document_actions"
     }
   },
   "providers": {
-    "observe_r1": {
+    "preview_document": {
       "transport": "host",
-      "adapter": "visibility"
+      "adapter": "document_preview",
+      "configuration": {
+        "version": 1,
+        "origin": "https://documents.wodget.test",
+        "parent_origin": "https://review.wodget.test",
+        "route": "revision_pdf_v1",
+        "max_live_views": 1
+      }
     },
-    "observe_r2": {
+    "open_document": {
       "transport": "host",
-      "adapter": "visibility"
+      "adapter": "external_open",
+      "configuration": {
+        "new_tab": true,
+        "hosts": [
+          "documents.wodget.test"
+        ]
+      }
     },
-    "observe_links": {
+    "download_document": {
       "transport": "host",
-      "adapter": "visibility"
+      "adapter": "external_open",
+      "configuration": {
+        "new_tab": true,
+        "hosts": [
+          "documents.wodget.test"
+        ]
+      }
+    },
+    "attachment_status": {
+      "transport": "json",
+      "path": "/api/attachment_status"
+    },
+    "recover_attachment": {
+      "transport": "json",
+      "path": "/api/recover_attachment"
+    },
+    "cancel_attachment": {
+      "transport": "json",
+      "path": "/api/cancel_attachment"
+    },
+    "retry_attachment": {
+      "transport": "json",
+      "path": "/api/retry_attachment"
+    },
+    "save_review": {
+      "transport": "json",
+      "path": "/api/save_review"
+    },
+    "approve_review": {
+      "transport": "json",
+      "path": "/api/approve_review"
+    },
+    "retry_page": {
+      "transport": "host",
+      "adapter": "external_open",
+      "configuration": {
+        "hosts": [
+          "review.wodget.test"
+        ]
+      }
+    },
+    "document_actions": {
+      "transport": "json",
+      "path": "/api/actions"
     }
   }
 }

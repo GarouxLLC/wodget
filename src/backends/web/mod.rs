@@ -12,6 +12,7 @@ pub mod countdown;
 pub(crate) mod css;
 mod dialogs;
 pub(crate) mod document_editor;
+pub(crate) mod document_preview;
 mod dom;
 mod drag;
 pub mod embed;

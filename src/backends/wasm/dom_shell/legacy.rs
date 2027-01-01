@@ -112,6 +112,9 @@ pub(super) fn emit_legacy_for_unminified(features: DomShellFeatures) -> String {
     // 4. Host views (`OP_SYNC_HOST` — rich views load lazily from manifest.runtime.adapters)
     out.push_str(core::MOUNT_LAZY);
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
+    if features.has_document_preview {
+        out.push_str(&crate::web::document_preview::emit(false));
+    }
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
     }

@@ -43,13 +43,7 @@ pub(super) fn emit_at(
         s
     };
     format!(
-        r#"<!doctype html>
-<html {document}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src {connect}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
-<title>{title}</title>{fonts}<link rel="stylesheet" href="{base}app.css"></head>
-<body>{before}
-<{root_tag} id="app" class="{layout}"></{root_tag}><p data-session-status hidden role="status"></p>{after}
-<script src="{base}ses.js"></script><script src="{base}app.js"></script></body></html>"#,
+        include_str!("page.html"),
         document = document_attributes(checked.program.document.as_ref()),
         root_tag = if checked.program.layout_nodes.is_empty() {
             "main"
@@ -68,6 +62,7 @@ pub(super) fn emit_at(
             "'self'"
         },
         img_src = img_src,
+        frames = super::document_preview::frame_policy(checked),
         title = escape(&checked.program.title),
         font_policy = if checked
             .assets
@@ -100,4 +95,6 @@ pub(super) fn emit_at(
         before = chrome.before_app,
         after = chrome.after_app,
     )
+    .trim_end()
+    .to_owned()
 }

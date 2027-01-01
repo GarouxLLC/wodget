@@ -1311,6 +1311,7 @@ pub(crate) fn resolve_page_csp(
         &extra_assets,
         &extra_styles,
     )
+    .map(|csp| csp + &wodget::wasm::manifest::preview_csp(&bundle.manifest))
 }
 
 /// Validates a root-level `.wasm` filename (`/<ASCII [A-Za-z0-9._-]+>.wasm`)
@@ -2756,7 +2757,8 @@ impl SsrBundle {
             .assets
             .values()
             .any(|a| a.kind == AssetKind::Font || a.mime.starts_with("font/"));
-        let csp = build_wasm_csp(has_fonts, &manifest.origins)?;
+        let csp = build_wasm_csp(has_fonts, &manifest.origins)?
+            + &wodget::wasm::manifest::preview_csp(&manifest);
 
         let bundle = Self {
             manifest,
@@ -2909,7 +2911,8 @@ impl SsrBundle {
             .assets
             .values()
             .any(|a| a.kind == AssetKind::Font || a.mime.starts_with("font/"));
-        let csp = build_wasm_csp(has_fonts, &manifest.origins)?;
+        let csp = build_wasm_csp(has_fonts, &manifest.origins)?
+            + &wodget::wasm::manifest::preview_csp(&manifest);
 
         let ssr = Self {
             manifest,

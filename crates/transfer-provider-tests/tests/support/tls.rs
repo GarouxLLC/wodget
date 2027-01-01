@@ -114,6 +114,18 @@ impl Host {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                let mut i = 0;
+                while i < connections.len() {
+                    let job: &thread::JoinHandle<()> = &connections[i];
+                    if job.is_finished() {
+                        connections
+                            .swap_remove(i)
+                            .join()
+                            .expect("local HTTP worker failed");
+                    } else {
+                        i += 1
+                    }
+                }
                 if connections.len() >= 64 {
                     invalid.store(true, Ordering::Release);
                     break;
@@ -163,15 +175,29 @@ fn exchange(
     let request = read_request(&mut reader).inspect_err(|_| {
         invalid.store(true, Ordering::Release);
     })?;
+    let head = request.method == "HEAD";
     let Response(status, mime, extra, body) = handle(request);
     if status == 0 {
         return Ok(());
     }
+    write_response(&mut s, head, Response(status, mime, extra, body))?;
+    s.conn.send_close_notify();
+    s.flush()
+}
+
+fn write_response(mut s: impl Write, head: bool, response: Response) -> io::Result<()> {
+    let Response(status, mime, extra, body) = response;
     write!(
         s,
-        "HTTP/1.1 {status} Local\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n{extra}\r\n",
-        body.len()
+        "HTTP/1.1 {status} Local\r\nConnection: close\r\nCache-Control: private, no-store\r\nContent-Type: {mime}\r\n"
     )?;
+    if !matches!(status, 204 | 304) {
+        write!(s, "Content-Length: {}\r\n", body.len())?;
+    }
+    write!(s, "{extra}\r\n")?;
+    if head || matches!(status, 204 | 304) {
+        return Ok(());
+    }
     if mime.starts_with("text/html") {
         let split = body.len() / 2;
         s.write_all(&body[..split])?;
@@ -179,12 +205,37 @@ fn exchange(
         thread::sleep(Duration::from_millis(12));
         s.write_all(&body[split..])?;
     } else {
-        s.write_all(&body)?;
+        for part in body.chunks(8192) {
+            s.write_all(part)?;
+        }
     }
-    s.conn.send_close_notify();
-    s.flush()
+    Ok(())
 }
-
+#[test]
+fn representation_length_on_wire() {
+    for (status, head, len) in [
+        (200, true, 42),
+        (200, false, 42),
+        (206, false, 8),
+        (304, false, 0),
+    ] {
+        let mut wire = Vec::new();
+        write_response(
+            &mut wire,
+            head,
+            Response(status, "application/pdf", String::new(), vec![65; len]),
+        )
+        .unwrap();
+        let text = String::from_utf8(wire).unwrap();
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.len(), if head { 0 } else { len });
+        if status == 304 {
+            assert!(!headers.contains("Content-Length"))
+        } else {
+            assert!(headers.contains(&format!("Content-Length: {len}")))
+        }
+    }
+}
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     let mut line = String::new();
     reader.read_line(&mut line)?;

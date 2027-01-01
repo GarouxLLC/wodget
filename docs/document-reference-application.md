@@ -10,10 +10,11 @@ to this example. They are excluded from language conformance for other apps.
 
 ## D1 · Attachment workflow
 
-Build a runnable app under `examples/document-review/` with Wodget source,
-scoped styling, synthetic fixtures, a separate policy and provider plans.
-The [attachment sketch](t1-attachment.wodget.txt) illustrates the public
-contracts. Fill out history, cancellation, release and retry controls in D1.
+The [local walkthrough and qualification record](d3-viewer-prototype.md)
+covers D1–D4. The [attachment screen](../examples/document-review/attach.wodget)
+selects, releases and sends the sample. The [review screen](../examples/document-review/app.wodget)
+reconciles history, cancellation, confirmation and retry after remount.
+Both use the [same service](../examples/document-review/service.rs).
 Use a single explicit upload mutation. The [delegated binding](t1-delegated-put.example.json)
 privately executes prepare, PUT and confirm. Expose status, recovery and cancel
 as separately granted ordinary application operations. No private grant or
@@ -241,8 +242,8 @@ already published by the service. This path needs no grammar extension.
 T7 covers local exports. D2 covers navigation to a server-managed document.
 Selection, successful PUT and possession of a receipt confer no read access.
 
-The following fragments illustrate the existing syntax. Declare the operation
-at app scope, add `uses open_document;` to the actor and place the links
+The following fragments illustrate the existing syntax. Declare both operations
+at app scope, add `uses open_document, download_document;` to the actor and place the links
 in its view. The authorized document listing supplies the two HTTPS links
 for a particular published revision. Both links contain only non-secret
 identifiers. Render each control only when its action is available.
@@ -250,9 +251,10 @@ identifiers. Render each control only when its action is available.
 ```text
 record Empty {}
 capability open_document mutation(text) -> Empty;
+capability download_document mutation(text) -> Empty;
 
 <a external:open_document={document.view_url}>Open PDF in a new tab</a>
-<a external:open_document={document.download_url}>Download original</a>
+<a external:download_document={document.download_url}>Download original</a>
 ```
 
 ```json
@@ -261,14 +263,15 @@ capability open_document mutation(text) -> Empty;
     "open_document": {
       "transport": "host",
       "adapter": "external_open",
-      "configuration": { "hosts": ["documents.example.invalid"] }
+      "configuration": { "hosts": ["documents.example.invalid"], "new_tab": true }
     }
   }
 }
 ```
 
-This is a provider fragment. The runnable example must also declare the
-operation schema, actor grant and flow policy. Keep the existing
+The [reference policy](../examples/document-review/policy.json) grants a
+separate `download_document` operation with the same host restriction.
+Web defaults to same-tab navigation unless `new_tab` is enabled. Keep the existing
 [link admission](../src/backends/web/navigation.rs) and navigation guard.
 Use an exact dedicated HTTPS host with no open redirects. Host approval
 only restricts the destination host. The server checks the requested action,
@@ -352,16 +355,11 @@ deny preview entirely.
 
 ### Split-screen workflow
 
-The [D3 prototype](d3-viewer-prototype.md) runs the Wodget page against
-synthetic revisions and a fixture-only host companion. Review the reusable
-gaps in focus, event delivery, isolation and disposal at R1.
-Implement those narrowly in the shared host mechanism. Keep adapter admission
-closed and separately versioned. No app-specific JavaScript may implement the
-layout, draft, status, selection or save logic. Qualify the real adapter and
-service together before the freeze.
-
-Build a runnable review example using the existing
+The [review application](d3-viewer-prototype.md) uses the existing
 [typed host view pattern](../examples/document-editor/app.wodget).
+The compiler admits a closed versioned adapter. The Rust host module
+handles reservations and routes. The browser creates and disposes the
+native frame. Layout, draft, status, selection and save logic live in Wodget.
 After A1 confirmation, the user selects a published revision and chooses
 “Preview PDF”. Render the browser viewer on the left and an editable
 review form on the right. Keep fields, validation, draft state and explicit
@@ -370,7 +368,7 @@ review actions. Use scoped styles for layout. At narrow widths or high zoom,
 stack the panes or switch between them without dropping edits. Keep external
 view, authorized download and close controls outside the frame.
 
-Illustrative fragments for the proposed adapter follow. Use the existing
+The installed adapter uses the following shapes. Use the existing
 `view`, `uses` and `<host>` forms. The actor grants and policy bind
 `preview_document` separately from `open_document`.
 
@@ -388,7 +386,7 @@ capability preview_document view(PreviewInput) -> PreviewEvent;
 {/if}
 ```
 
-This proposed binding is a fragment of the provider configuration.
+The provider configuration includes this binding.
 
 ```json
 {
@@ -399,6 +397,7 @@ This proposed binding is a fragment of the provider configuration.
       "configuration": {
         "version": 1,
         "origin": "https://documents.example.invalid",
+        "parent_origin": "https://review.example.invalid",
         "route": "revision_pdf_v1",
         "max_live_views": 1
       }
@@ -408,8 +407,13 @@ This proposed binding is a fragment of the provider configuration.
 ```
 
 The installer approves the exact dedicated origin, fixed route identifier,
-allowed parent origins and finite per-actor and mount limits. The reference
-profile permits one live viewer per actor. The actor supplies only two
+allowed parent origins and finite limits. Each actor in a mount has a separate
+broker with one live viewer and 64 reservations. Two actors may display the
+same revision independently. Neither may spend the other's quota or release
+its frame. Sharing a document field requires a separate declared write and
+read. The [two-actor example](d3-viewer-prototype.md#two-actor-review)
+checks the path through that write to a second actor's outbound mutation.
+For display the actor supplies only two
 opaque public identifiers. Require 1–128 ASCII letters, digits, hyphens
 or underscores for each. Construct the D2 preview path from those segments
 inside the trusted implementation. Reject unknown fields, unsafe identifiers,
@@ -440,7 +444,9 @@ No new general frame, object or embed syntax enters the language.
 4. Create one adapter-owned, titled frame under the admitted host node.
    Pin identity to mount generation, actor, node, document and revision.
    Preserve the frame across unrelated form edits so page position and
-   zoom survive. Replacing a revision retires the old view before the next
+   zoom survive. Use state-preserving DOM moves for keyed reorders or retire
+   the preview and report unavailability. During rollback match the exact
+   template and keyed instance on every surface. Replacing a revision retires the old view before the next
    navigation. Bound live instances and replacements. On close, revocation
    notification, actor disposal or logout, remove the frame, detach listeners,
    release reservations and discard stale callbacks. No direct viewer DOM

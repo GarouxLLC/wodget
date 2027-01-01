@@ -717,9 +717,12 @@ fn every_host_adapter_has_one_contract_position() {
             AdapterEffect::NoOutwardEffect => {}
         }
     }
-    // `asset_request` is a compiler delivery with no host adapter.
-    let mut effects: BTreeSet<_> = HostEffect::ALL.iter().copied().collect();
-    assert!(effects.remove(&HostEffect::AssetRequest));
+    // Static assets and the separately granted PDF view share the request sink.
+    let effects: BTreeSet<_> = HostEffect::ALL.iter().copied().collect();
+    assert_eq!(
+        host_adapter_effect(HostAdapter::DocumentPreview),
+        AdapterEffect::Selectable(HostEffect::AssetRequest)
+    );
     assert_eq!(selectable, effects);
     assert_eq!(
         outside,

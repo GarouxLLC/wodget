@@ -502,6 +502,17 @@ pub struct HostOpConfig {
     pub configuration: Option<serde_json::Value>,
 }
 
+/// Derive the one optional frame directive from closed host plans.
+pub fn preview_csp(manifest: &WasmManifest) -> String {
+    crate::web::document_preview::csp(
+        manifest
+            .host_ops
+            .values()
+            .filter(|op| op.adapter == "document_preview" && op.kind == "view")
+            .filter_map(|op| op.configuration.as_ref()),
+    )
+}
+
 /// Execution confinement mode recorded in `manifest.json`.
 ///
 /// Strictly separate from `fetch_profile`, `runtime_profile`, and `flow_contract`.
