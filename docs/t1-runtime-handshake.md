@@ -91,7 +91,7 @@ scripts. SES uses its evaluation profile. Static Web and the VM paths permit
 WebAssembly compilation without general JavaScript evaluation. Additional
 HTTP policy and the bootstrap itself remain deployment responsibilities.
 
-Header schema 3 now binds transfer ABI 5 (ABI 4 at T2.1), the
+Header schema 3 now binds transfer ABI 7 (ABI 4 at T2.1), the
 compiled program digest (including native or simulated input mode and
 the resolved source identity), owner slot order, binding, plan, shell,
 renderer, CSP profile and helper. The transfer checker emits IR 62 for

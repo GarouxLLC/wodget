@@ -83,6 +83,109 @@
       ]
     },
     {
+      "to": "host.announcement",
+      "payload": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.occurrence",
+        "choose_notes.outcome",
+        "state:message"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.capacity",
+      "payload": [
+        "choose_notes.count",
+        "choose_notes.size"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.controls",
+      "payload": [],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.selection",
+      "payload": [
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.order",
+        "choose_notes.size"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
       "to": "release_note.release",
       "payload": [
         "projection:Row.file"

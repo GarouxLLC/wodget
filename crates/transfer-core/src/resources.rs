@@ -62,7 +62,7 @@ fn safe_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
         && !matches!(name, "." | "..")
 }
-fn save_name(name: &str) -> bool {
+pub fn save_name(name: &str) -> bool {
     if !safe_name(name) {
         return false;
     }

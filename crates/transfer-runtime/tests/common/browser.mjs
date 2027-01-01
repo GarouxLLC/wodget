@@ -14,34 +14,16 @@ function click(){
     };next();
   });
 }
-// Fixture-only consumer for the projection's closed p/text vocabulary.
-function applyFrame(bytes,count,staged,nodes,target){
-  const d=new DataView(bytes.buffer);
-  let i=0;
-  const u8=()=>d.getUint8(i++),u16=()=>{i+=2;return d.getUint16(i-2,true);},u32=()=>{i+=4;return d.getUint32(i-4,true);};
-  const str=()=>{const n=u32(); i+=n;return new TextDecoder().decode(bytes.slice(i-n,i));};
-  if(!staged){assert(u32()===0x5746524d && u32()===count);}
-  for(let j=0;j<count;j++){
-    const tag=staged?u16():u8();
-    let end;
-    if(staged){const size=u32();end=i+size;assert(u32()===j);}
-    const id=u32();
-    if(tag===0){u32();str();nodes.set(id,target);}
-    else if(tag===1){assert(str()==="p");u8();nodes.set(id,document.createElement("p"));}
-    else if(tag===2)nodes.set(id,document.createTextNode(str()));
-    else if(tag===3)nodes.get(id).data=str();
-    else if(tag===8)nodes.get(id).insertBefore(nodes.get(u32()),nodes.get(u32())||null);
-    else throw Error("unexpected projection command "+tag);
-    if(staged)assert(end===i,"frame length");
-  }
-  return count;
-}
-
+import {applyFrame} from "/projection.mjs";
 async function main(){
   if(typeof lockdown==="function")lockdown();
   const plans=await (await fetch("/pins")).json(),module=await (await fetch("/helper")).arrayBuffer();
   const pdf={name:"example.pdf",media:"application/pdf",bytes:4};
   const note={name:"example.txt",media:"text/plain",bytes:4};
+  if(["read","save","text","combined"].includes(plans[0].case)){
+    const {local}=await import("/local.mjs");
+    return local({profile:plans[0].case,pins:plans[0].pins,module,root,out,bootstrap,applyFrame,assert,data});
+  }
   if(plans[0].case==="network"){
     const {upload}=await import("/upload.mjs");
     return upload({plans,module,root,out,bootstrap,assert,rejects,data});
@@ -179,13 +161,12 @@ async function main(){
       assert(release.status==="settling");
       reject=true;
       const failed=host.resume(release);
-      assert(recorded("resumed","Returned"));
       if(pins.path!=="Staged"){
         assert(failed.status==="recovering");
         assert(host.recover(failed).status==="retired");
-        assert(recorded("recovery","Returned"));
       }
       assert(recorded("retired","Returned"),"lost release");
+      assert(observed.filter(r=>r.evidence?.tag==="Returned").length===1,"duplicate release");
       host.close();
       assert(disposed()===2);
       continue;
@@ -210,9 +191,9 @@ async function main(){
       assert(failed.status==="recovering");
       reject=false;partial=true;
       assert(host.recover(failed).status==="retired");
-      assert(recorded("recovery","Cancelled"));
     }
     assert(recorded("retired","Cancelled"),"lost cancellation");
+    assert(observed.filter(r=>r.evidence?.tag==="Cancelled").length===2,"one observation per invocation");
     rejects(()=>host.begin("send"));
     host.close();
     assert(disposed()===2);

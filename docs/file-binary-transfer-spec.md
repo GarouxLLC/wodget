@@ -8,8 +8,10 @@ are non-emitting. T1.3 adds the [deterministic decision core](t1-transfer-lifecy
 T1.4 executes the [reviewed transfer profile](t1-runtime-handshake.md)
 with synthetic facts. [T2](t2-selection.md) adds native file selection and
 release to that opt-in profile. [T3](t3-transport.md) adds separately
-approved upload bindings. Local reading, provider interchange, export, shipping
-authority, catalog changes and broader browser acceptance remain pending.
+approved upload bindings. [T4](t4-provider-interchange.md) exercises those
+bindings against local providers. [T5–T7](t5-t7-transfer.md) add effect
+recovery, conformance evidence and separately approved read and save.
+Shipping authorization, release versions and B3 browser coverage remain pending.
 The local D3 prototype is separate.
 
 ## T1 · Surface and authority
@@ -145,6 +147,9 @@ base64, whole-file buffers, multipart data or a general fetch proxy.
 Transport success establishes only that step's result.
 
 ## T4 · Provider interchange
+
+See [the isolated provider suite](t4-provider-interchange.md) for the
+reproduction commands, pinned implementations and limits of this evidence.
 
 Run the [two-capability app](t1-upload.wodget.txt) unchanged against two
 synthetic local bindings. Neither requires the D1 business operations.

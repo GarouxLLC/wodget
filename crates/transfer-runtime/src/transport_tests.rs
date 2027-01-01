@@ -44,6 +44,7 @@ fn configured(path: Path, source: &str, policy: &str, plan: Json, delegated: boo
     };
     let (runtime, caller) = Session::install(pins, &image, 1, scope).unwrap();
     Host {
+        exports: local::Exports::default(),
         runtime,
         caller,
         held: vec![],
@@ -128,6 +129,227 @@ fn ready(h: Host) -> Host {
     let ready = ack(&mut h, r);
     assert_eq!(ready["follow"], "Dispatch", "{ready}");
     h
+}
+
+macro_rules! profile {
+    ($name:literal,$path:expr) => {{
+        local_host(
+            $path,
+            include_str!(concat!(
+                "../../../fixtures/language/transfers/",
+                $name,
+                ".wodget"
+            )),
+            include_str!(concat!(
+                "../../../fixtures/language/transfers/",
+                $name,
+                ".policy.json"
+            )),
+            serde_json::from_str(include_str!(concat!(
+                "../../../fixtures/language/transfers/",
+                $name,
+                ".plan.json"
+            )))
+            .unwrap(),
+        )
+    }};
+}
+fn later(seconds: u64) -> Clock {
+    Clock {
+        monotonic: NOW.monotonic + seconds,
+        unix: NOW.unix.map(|n| n + seconds),
+    }
+}
+fn issued_save() -> Input {
+    Input::SaveIssued {
+        serial: 2,
+        requested: true,
+    }
+}
+
+#[test]
+fn independent_url_cleanup_preserves_frame_dispatch_reply_and_resume() {
+    for path in PATHS {
+        for read in [true, false] {
+            for boundary in 0..5 {
+                let mut h = profile!("combined", path);
+                offer_note(&mut h, 2);
+                step(&mut h, save(2));
+                let issued = step(&mut h, issued_save());
+                assert_eq!(issued["evidence"]["tag"], "Returned");
+                ack(&mut h, issued);
+                let time = |stage| later(if stage < boundary { 29 } else { 30 });
+                let f = at(
+                    &mut h,
+                    later(29),
+                    Input::Upload {
+                        action: if read { "read_first" } else { "send" }.into(),
+                    },
+                );
+                assert_eq!(ack_at(&mut h, f, time(0))["follow"], "Dispatch");
+                let dispatch = at(&mut h, time(1), Input::Dispatch);
+                assert_eq!(
+                    dispatch["dispatch"]["method"],
+                    if read { "READ" } else { "POST" }
+                );
+                let reply = if read {
+                    Input::ReadReply(b"ok".to_vec())
+                } else {
+                    reply(200, json!({"id":"accepted"}).to_string())
+                };
+                assert_eq!(at(&mut h, time(2), reply)["follow"], "Resume");
+                let terminal = at(&mut h, time(3), Input::Resume);
+                assert_eq!(terminal["evidence"]["tag"], "Returned");
+                assert_eq!(ack_at(&mut h, terminal, time(4))["status"], "finished");
+                assert_eq!(at(&mut h, later(30), Input::Poll)["revoke"], 2);
+                assert_eq!(at(&mut h, later(31), Input::Poll)["status"], "quiet");
+                assert_eq!(h.runtime.usage().dispatches, u32::from(!read));
+                assert_eq!(at(&mut h, later(31), save(3))["export"]["serial"], 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn url_maintenance_does_not_replace_a_delegated_step_or_cancel() {
+    for stage in 0..3 {
+        for cancel in [true, false] {
+            let mut plan: Json = serde_json::from_str(include_str!(
+                "../../../fixtures/language/transfers/combined.plan.json"
+            ))
+            .unwrap();
+            plan["network"]["upload_document"]["protocol"] = serde_json::from_str(STEPS).unwrap();
+            for owner in ["actor", "mount"] {
+                plan["network_limits"][owner]["max_dispatches"] = json!(3);
+            }
+            let mut h = local_host(
+                Path::WebStatic,
+                include_str!("../../../fixtures/language/transfers/combined.wodget"),
+                include_str!("../../../fixtures/language/transfers/combined.policy.json"),
+                plan,
+            );
+            offer_note(&mut h, 4);
+            step(&mut h, save(2));
+            let issued = step(&mut h, issued_save());
+            ack(&mut h, issued);
+            let frame = at(
+                &mut h,
+                later(29),
+                Input::Upload {
+                    action: "send".into(),
+                },
+            );
+            ack_at(&mut h, frame, later(29));
+            for index in 0..=2 {
+                let request = at(
+                    &mut h,
+                    later(if index > stage { 30 } else { 29 }),
+                    Input::Dispatch,
+                );
+                let now = later(if index >= stage { 30 } else { 29 });
+                assert!(!request["dispatch"].is_null());
+                if cancel && index == stage {
+                    assert_eq!(at(&mut h, now, Input::Cancel)["follow"], "Resume");
+                    break;
+                }
+                let body = match index {
+                    0 => descriptor(&request["dispatch"])
+                        .to_string()
+                        .replace("application/pdf", "text/plain"),
+                    1 => String::new(),
+                    _ => json!({"id":"accepted"}).to_string(),
+                };
+                let r = at(&mut h, now, reply(200, body));
+                assert_eq!(r["follow"], if index == 2 { "Resume" } else { "Dispatch" });
+            }
+            let terminal = at(&mut h, later(30), Input::Resume);
+            assert_eq!(
+                terminal["evidence"]["tag"],
+                if cancel { "Unknown" } else { "Returned" }
+            );
+            ack_at(&mut h, terminal, later(30));
+            if cancel {
+                assert_eq!(at(&mut h, later(30), Input::Poll)["abort"], true);
+                at(&mut h, later(30), Input::Aborted);
+            }
+            assert_eq!(at(&mut h, later(30), Input::Poll)["revoke"], 2);
+            assert_eq!(at(&mut h, later(30), Input::Poll)["status"], "quiet");
+        }
+    }
+}
+
+#[test]
+fn missing_late_and_rejected_save_acknowledgements_do_not_replay_or_leak() {
+    for path in PATHS {
+        for reject in [None, Some(0), Some(1), Some(2)] {
+            let mut h = profile!("save", path);
+            step(&mut h, save(2));
+            let now = later(31);
+            if let Some(result) = reject {
+                let f = at(&mut h, now, issued_save());
+                assert_eq!(f["evidence"]["tag"], "Returned");
+                let key = f["frame"]["key"].as_u64().unwrap();
+                let done = at(
+                    &mut h,
+                    now,
+                    Input::Ack {
+                        key,
+                        result,
+                        applied: u32::from(result == 1)
+                            * f["frame"]["count"].as_u64().unwrap() as u32,
+                    },
+                );
+                assert!(done["evidence"].is_null() && done["export"].is_null());
+            }
+            let revoked = at(&mut h, now, Input::Poll);
+            assert_eq!(revoked["revoke"], 2);
+            if reject.is_none() {
+                assert_eq!(revoked["status"], "save-unacknowledged");
+            }
+            assert!(h.step(now, issued_save(), 0).is_err());
+            assert_eq!(h.runtime.usage().urls, 0);
+            assert_eq!(at(&mut h, now, Input::Poll)["status"], "quiet");
+            if !h.runtime.closed {
+                assert_eq!(at(&mut h, now, save(3))["export"]["serial"], 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn frameless_recovery_and_close_do_not_repeat_continuations() {
+    let source = NOTES.replace("<p>{note}</p>", &"<p>{note}</p>".repeat(4));
+    for path in PATHS {
+        for close in [true, false] {
+            let mut h = local_host(path, &source, NOTES_POLICY, notes_plan());
+            offer_note(&mut h, 65536);
+            let f = step(
+                &mut h,
+                Input::Upload {
+                    action: "read_first".into(),
+                },
+            );
+            ack(&mut h, f);
+            step(&mut h, Input::Dispatch);
+            if close {
+                let end = later(150);
+                at(&mut h, end, Input::Close);
+                let retired = at(&mut h, end, Input::Poll);
+                assert_eq!(retired["status"], "retired");
+                assert!(retired["frame"].is_null() && retired["follow"].is_null());
+                assert!(h.step(end, Input::ReadReply(vec![1]), h.cursor).is_err());
+                continue;
+            }
+            step(&mut h, Input::ReadReply(vec![b'x'; 65536]));
+            let failed = step(&mut h, Input::Resume);
+            assert!(failed["frame"].is_null() && failed["evidence"].is_null());
+            assert_eq!(failed["follow"], "Recover");
+            let recovery = step(&mut h, Input::Recover);
+            assert_eq!(recovery["evidence"]["tag"], "Returned");
+            assert_eq!(ack(&mut h, recovery)["status"], "finished");
+            assert!(step(&mut h, Input::Poll)["evidence"].is_null());
+        }
+    }
 }
 
 #[test]
@@ -296,6 +518,28 @@ fn one_body_and_one_portable_completion_on_every_projection() {
             assert_eq!(done["status"], "finished");
             assert!(h.exchange.is_none());
             assert!(h.step(NOW, Input::Dispatch, h.cursor).is_err());
+            step(&mut h, Input::Close);
+            for _ in 0..8 {
+                let next = step(&mut h, Input::Poll);
+                if next["status"] == "quiet" {
+                    break;
+                }
+                assert_eq!(next["status"], "disposed");
+                step(&mut h, Input::Dropped);
+            }
+            let u = h.runtime.usage();
+            assert_eq!(
+                (
+                    u.held,
+                    u.bytes,
+                    u.grants,
+                    u.reservations,
+                    u.controls,
+                    u.bodies
+                ),
+                (0, 0, 0, 0, 0, 0)
+            );
+            assert!(h.held.is_empty() && h.action.is_none() && h.aborting.is_none());
         }
     }
 }
@@ -647,4 +891,574 @@ fn keyed_removal_tracks_inflight_upload_without_authored_guard() {
     let resumed = step(&mut h, Input::Resume);
     assert_eq!(resumed["evidence"]["tag"], "Returned");
     assert_eq!(ack(&mut h, resumed)["selected"], json!([]));
+}
+
+const PATHS: [Path; 5] = [
+    Path::WebStatic,
+    Path::WebSes,
+    Path::Shared,
+    Path::Immediate,
+    Path::Staged,
+];
+
+fn advance_to(path: Path, stage: usize) -> Host {
+    let mut h = ready(install(path, stage > 0, APP));
+    for i in 1..stage {
+        let issued = step(&mut h, Input::Dispatch);
+        let body = if i == 1 {
+            descriptor(&issued["dispatch"]).to_string()
+        } else {
+            String::new()
+        };
+        let old = h.cursor;
+        let next = step(&mut h, reply(200, body));
+        assert_eq!(next["follow"], "Dispatch");
+        assert!(h.step(NOW, reply(200, String::new()), old).is_err());
+    }
+    h
+}
+
+#[test]
+fn cancellation_loss_late_events_and_next_action_at_every_boundary() {
+    // direct, prepare, put, confirm
+    for path in PATHS {
+        for stage in 0..4 {
+            for stop in 0..4 {
+                let mut h = advance_to(path, stage);
+                if stop != 0 {
+                    let r = step(&mut h, Input::Dispatch);
+                    assert_eq!(r["status"], "issued");
+                    assert!(h.step(NOW, Input::Dispatch, h.cursor).is_err());
+                }
+                let issued = h.cursor;
+                let mut clock = NOW;
+                let interrupted = match stop {
+                    0 | 1 => step(&mut h, Input::Cancel),
+                    2 => step(
+                        &mut h,
+                        Input::NetworkReply {
+                            status: 0,
+                            body: None,
+                        },
+                    ),
+                    _ => {
+                        clock.monotonic = h.runtime.deadline().unwrap();
+                        clock.unix = Some(NOW.unix.unwrap() + clock.monotonic - NOW.monotonic);
+                        at(&mut h, clock, Input::Poll)
+                    }
+                };
+                assert_eq!(
+                    interrupted["follow"], "Resume",
+                    "{path:?}/{stage}/{stop} {interrupted}"
+                );
+                assert!(h.step(clock, reply(200, String::new()), issued).is_err());
+                let result = at(&mut h, clock, Input::Resume);
+                let expected = if stop == 0 && stage < 2 {
+                    "Cancelled"
+                } else {
+                    "Unknown"
+                };
+                assert_eq!(result["evidence"]["tag"], expected, "{stage} {stop}");
+                if expected == "Unknown" {
+                    assert!(result["evidence"]["id"].is_string());
+                }
+                let done = ack_at(&mut h, result, clock);
+                assert_eq!(done["status"], "finished");
+                let mut aborts = 0;
+                loop {
+                    let drain = at(&mut h, clock, Input::Poll);
+                    if drain["status"] == "quiet" {
+                        break;
+                    }
+                    assert_eq!(drain["abort"], true);
+                    aborts += 1;
+                    at(&mut h, clock, Input::Aborted);
+                }
+                assert_eq!(aborts, usize::from(matches!(stop, 1 | 3)));
+                let u = h.runtime.usage();
+                assert_eq!(
+                    (u.bodies, u.controls, u.grants, u.reservations),
+                    (0, 0, 0, 0)
+                );
+                let next = at(
+                    &mut h,
+                    clock,
+                    Input::Upload {
+                        action: "send".into(),
+                    },
+                );
+                assert_eq!(ack_at(&mut h, next, clock)["follow"], "Dispatch");
+                assert!(h.step(clock, reply(200, String::new()), issued).is_err());
+                assert_eq!(at(&mut h, clock, Input::Dispatch)["status"], "issued");
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_evidence_survives_view_failure_without_replay() {
+    for path in PATHS {
+        for stage in [0, 3] {
+            for reject in [0, 1, 2] {
+                let mut h = advance_to(path, stage);
+                step(&mut h, Input::Dispatch);
+                let issued = h.cursor;
+                step(&mut h, reply(200, json!({"id":"accepted"}).to_string()));
+                assert!(h.step(NOW, Input::Cancel, issued).is_err());
+                let result = step(&mut h, Input::Resume);
+                assert_eq!(result["evidence"]["tag"], "Returned");
+                let key = result["frame"]["key"].as_u64().unwrap();
+                let failed = step(
+                    &mut h,
+                    Input::Ack {
+                        key,
+                        result: if reject == 2 { 2 } else { 0 },
+                        applied: 0,
+                    },
+                );
+                assert!(
+                    h.step(
+                        NOW,
+                        Input::Ack {
+                            key,
+                            result: 1,
+                            applied: 0
+                        },
+                        0
+                    )
+                    .is_err()
+                );
+                assert!(failed["dispatch"].is_null());
+                if reject == 2 || path == Path::Staged {
+                    assert_eq!(failed["closed"], true, "{path:?}: {failed}");
+                    assert_eq!(step(&mut h, Input::Poll)["evidence"]["tag"], "Returned");
+                } else {
+                    assert_eq!(failed["follow"], "Recover");
+                    let recovery = step(&mut h, Input::Recover);
+                    assert_eq!(recovery["evidence"]["tag"], "Returned");
+                    if reject == 1 {
+                        let key = recovery["frame"]["key"].as_u64().unwrap();
+                        assert_eq!(
+                            step(
+                                &mut h,
+                                Input::Ack {
+                                    key,
+                                    result: 0,
+                                    applied: 0
+                                }
+                            )["closed"],
+                            true
+                        );
+                    } else {
+                        assert_eq!(ack(&mut h, recovery)["status"], "finished");
+                        assert_eq!(step(&mut h, Input::Poll)["status"], "quiet");
+                        let new = step(
+                            &mut h,
+                            Input::Upload {
+                                action: "send".into(),
+                            },
+                        );
+                        assert_eq!(ack(&mut h, new)["follow"], "Dispatch");
+                    }
+                }
+                assert!(h.step(NOW, reply(200, String::new()), issued).is_err());
+            }
+        }
+    }
+}
+
+fn local_host(path: Path, source: &str, policy: &str, plan: Json) -> Host {
+    let src = wodget::parser::parse(source).unwrap();
+    let plan = plan.to_string();
+    let approval =
+        serde_json::to_string(&transfer::requirements(&src, policy, &plan).unwrap()).unwrap();
+    let deployment = Deployment {
+        actor: 0,
+        path,
+        slots: vec!["main".into()],
+        module: [3; 32],
+    };
+    let combined = source.contains("upload_document");
+    let (pins, image) = if combined {
+        deployment.reviewed_combined(&src, policy, &plan, &approval)
+    } else {
+        deployment.reviewed_local(&src, policy, &plan, &approval)
+    }
+    .unwrap();
+    let (shell, csp) = pins.assets(&image).unwrap();
+    if combined {
+        assert_eq!(shell, COMBINED_SHELL);
+        assert!(csp.contains("connect-src 'self' https://app.example.invalid"));
+        assert_eq!(
+            csp.contains("https://objects.example.invalid"),
+            plan.contains("https://objects.example.invalid")
+        );
+    } else {
+        assert_eq!(shell, LOCAL_SHELL);
+        assert!(!shell.contains("await fetch("));
+        assert_eq!(csp, crate::csp(path));
+    }
+    let (runtime, caller) = Session::install(
+        pins,
+        &image,
+        1,
+        Scope {
+            instance: 1,
+            generation: 1,
+            session: 1,
+            policy_revision: 1,
+            public_namespace: 1,
+        },
+    )
+    .unwrap();
+    let mut h = Host {
+        exports: Default::default(),
+        runtime,
+        caller,
+        held: vec![],
+        exchange: None,
+        aborting: None,
+        dropping: None,
+        action: None,
+        removing: false,
+        cursor: 0,
+        pending: None,
+    };
+    let m = step(&mut h, Input::Mount);
+    ack(&mut h, m);
+    h
+}
+
+const NOTES: &str = include_str!("../../../docs/t1-local.wodget.txt");
+const NOTES_POLICY: &str = include_str!("../../../docs/t1-local.policy.json");
+fn notes_plan() -> Json {
+    json!({"schema_version":3,"local":serde_json::from_str::<Json>(include_str!("../../../docs/t1-local.example.json")).unwrap(),"network":{}})
+}
+
+fn offer_note(h: &mut Host, len: u64) {
+    step(
+        h,
+        Input::Pick {
+            serial: 1,
+            trusted: true,
+            active: true,
+        },
+    );
+    let picked = step(
+        h,
+        Input::Offer {
+            rows: vec![InputRow {
+                bytes: len,
+                name: "note.txt".into(),
+                media: "text/plain".into(),
+            }],
+        },
+    );
+    assert_eq!(ack(h, picked)["status"], "published");
+}
+
+fn read_note(h: &mut Host, raw: Vec<u8>) -> Json {
+    let frame = step(
+        h,
+        Input::Upload {
+            action: "read_first".into(),
+        },
+    );
+    assert_eq!(ack(h, frame)["follow"], "Dispatch");
+    let cmd = step(h, Input::Dispatch);
+    assert_eq!(cmd["dispatch"]["method"], "READ");
+    let cursor = h.cursor;
+    assert!(h.step(NOW, Input::Dispatch, cursor).is_err());
+    assert_eq!(step(h, Input::ReadReply(raw))["follow"], "Resume");
+    assert!(h.step(NOW, Input::ReadReply(vec![]), cursor).is_err());
+    let result = step(h, Input::Resume);
+    let evidence = result["evidence"].clone();
+    assert_eq!(ack(h, result)["status"], "finished");
+    evidence
+}
+fn save(serial: u64) -> Input {
+    Input::Save {
+        serial,
+        active: true,
+        trusted: true,
+    }
+}
+
+#[test]
+fn local_read_export_round_trip_and_cleanup() {
+    for path in PATHS {
+        let mut h = local_host(path, NOTES, NOTES_POLICY, notes_plan());
+        let content = "a\r\n🌊é";
+        let raw = format!("\u{feff}{content}").into_bytes();
+        offer_note(&mut h, raw.len() as u64);
+        assert_eq!(read_note(&mut h, raw)["tag"], "Returned");
+        assert_eq!(h.runtime.usage().reads, 0);
+        assert!(
+            h.step(
+                NOW,
+                Input::Save {
+                    serial: 2,
+                    active: false,
+                    trusted: true
+                },
+                0
+            )
+            .is_err()
+        );
+        let refused = step(&mut h, save(2));
+        assert_eq!(refused["export"]["text"], content);
+        let ack_failed = step(
+            &mut h,
+            Input::SaveIssued {
+                serial: 2,
+                requested: false,
+            },
+        );
+        ack(&mut h, ack_failed);
+        assert_eq!(h.runtime.usage().urls, 0);
+        let request = step(&mut h, save(3));
+        assert_eq!(
+            request["export"],
+            json!({"name":"note.txt","text":content,"serial":3})
+        );
+        assert_eq!(h.runtime.usage().urls, 1);
+        let issued = step(
+            &mut h,
+            Input::SaveIssued {
+                serial: 3,
+                requested: true,
+            },
+        );
+        ack(&mut h, issued);
+        assert!(h.step(NOW, save(3), 0).is_err());
+        // The actor's one-URL ceiling is lower than the mount limit.
+        let denied = step(&mut h, save(4));
+        assert!(denied["export"].is_null());
+        ack(&mut h, denied);
+        assert_eq!(h.runtime.usage().urls, 1);
+        step(&mut h, Input::Close);
+        assert_eq!(step(&mut h, Input::Poll)["revoke"], 3);
+        assert_eq!(step(&mut h, Input::Poll)["status"], "disposed");
+        step(&mut h, Input::Dropped);
+        assert_eq!(step(&mut h, Input::Poll)["status"], "quiet");
+        assert_eq!(h.runtime.usage().urls, 0);
+    }
+}
+#[test]
+fn local_read_refuses_malformed_short_or_oversize_without_partial_delivery() {
+    for raw in [vec![0xff, 0xff], vec![b'x'], vec![b'x'; 3]] {
+        let mut h = local_host(Path::WebStatic, NOTES, NOTES_POLICY, notes_plan());
+        offer_note(&mut h, 2);
+        assert_eq!(read_note(&mut h, raw)["tag"], "Failed");
+        assert_eq!(h.runtime.text(h.caller).unwrap(), "Read failed\n");
+    }
+    let src = NOTES.replace("max_utf16_units:65536", "max_utf16_units:1");
+    let policy = NOTES_POLICY.replace("\"max_utf16_units\": 65536", "\"max_utf16_units\": 1");
+    let mut h = local_host(Path::WebStatic, &src, &policy, notes_plan());
+    offer_note(&mut h, 4);
+    assert_eq!(read_note(&mut h, "🌊".as_bytes().to_vec())["tag"], "Failed");
+}
+#[test]
+fn no_extra_grants_and_no_unsafe_basename() {
+    let (mut h, _) = start(Path::WebStatic, false);
+    assert!(h.step(NOW, save(2), 0).is_err());
+    assert!(h.step(NOW, Input::ReadReply(vec![0]), h.cursor).is_err());
+    for name in ["../note.txt", "CON.txt", "note.exe", "bad/name.txt"] {
+        let mut h = local_host(
+            Path::WebStatic,
+            &NOTES.replace("note.txt", name),
+            NOTES_POLICY,
+            notes_plan(),
+        );
+        let refusal = step(&mut h, save(1));
+        assert!(refusal["export"].is_null());
+        ack(&mut h, refusal);
+        assert_eq!(h.runtime.usage().urls, 0);
+    }
+}
+
+#[test]
+fn rejected_release_continuation_keeps_surviving_identity_usable() {
+    let mut h = profile!("combined", Path::WebStatic);
+    step(
+        &mut h,
+        Input::Pick {
+            serial: 1,
+            active: true,
+            trusted: true,
+        },
+    );
+    let f = step(
+        &mut h,
+        Input::Offer {
+            rows: [2, 3]
+                .into_iter()
+                .map(|bytes| InputRow {
+                    bytes,
+                    name: "same.txt".into(),
+                    media: "text/plain".into(),
+                })
+                .collect(),
+        },
+    );
+    ack(&mut h, f);
+    let first = step(
+        &mut h,
+        Input::Upload {
+            action: "discard".into(),
+        },
+    );
+    assert_eq!(ack(&mut h, first)["follow"], "Resume");
+    let result = step(&mut h, Input::Resume);
+    let rejected = step(
+        &mut h,
+        Input::Ack {
+            key: result["frame"]["key"].as_u64().unwrap(),
+            result: 0,
+            applied: 0,
+        },
+    );
+    assert_eq!(rejected["follow"], "Recover");
+    let recovery = step(&mut h, Input::Recover);
+    assert_eq!(
+        ack(&mut h, recovery)["selected"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(step(&mut h, Input::Poll)["dropIndex"], 0);
+    step(&mut h, Input::Dropped);
+    assert_eq!(h.runtime.usage().bytes, 3);
+    assert_eq!(read_note(&mut h, b"two".to_vec())["tag"], "Returned");
+    assert_eq!(h.runtime.text(h.caller).unwrap(), "Read complete\ntwo");
+}
+
+#[test]
+fn grants_compose_without_inheriting_another_operation() {
+    for path in PATHS {
+        let mut save_only = profile!("save", path);
+        assert!(
+            save_only
+                .step(
+                    NOW,
+                    Input::Pick {
+                        serial: 1,
+                        active: true,
+                        trusted: true
+                    },
+                    0
+                )
+                .is_err()
+        );
+        let requested = step(&mut save_only, save(2));
+        assert_eq!(requested["export"]["text"], "Local note");
+        let f = step(
+            &mut save_only,
+            Input::SaveIssued {
+                serial: 2,
+                requested: true,
+            },
+        );
+        ack(&mut save_only, f);
+        let later = Clock {
+            monotonic: NOW.monotonic + 31,
+            ..NOW
+        };
+        assert_eq!(at(&mut save_only, later, Input::Poll)["revoke"], 2);
+        assert_eq!(save_only.runtime.usage().urls, 0);
+        let mut read = profile!("read", path);
+        offer_note(&mut read, 2);
+        assert!(read.step(NOW, save(2), 0).is_err());
+        assert!(
+            read.step(
+                NOW,
+                Input::Upload {
+                    action: "send".into()
+                },
+                0
+            )
+            .is_err()
+        );
+        assert_eq!(read_note(&mut read, b"ok".to_vec())["tag"], "Returned");
+        let mut both = profile!("combined", path);
+        offer_note(&mut both, 2);
+        assert_eq!(read_note(&mut both, b"ok".to_vec())["tag"], "Returned");
+        assert_eq!(both.runtime.usage().dispatches, 0);
+        let stage = step(
+            &mut both,
+            Input::Upload {
+                action: "send".into(),
+            },
+        );
+        assert_eq!(ack(&mut both, stage)["follow"], "Dispatch");
+        let request = step(&mut both, Input::Dispatch);
+        assert_eq!(
+            request["dispatch"]["url"],
+            "https://app.example.invalid/documents/upload?document_id=document-17"
+        );
+        assert_eq!(request["dispatch"]["file"], 0);
+        assert_eq!(both.runtime.usage().dispatches, 1);
+    }
+}
+
+#[test]
+fn read_budget_is_cumulative_and_stale_replies_cannot_overwrite_text() {
+    let mut plan = notes_plan();
+    plan["local"]["profiles"][1]["limits"]["max_read_bytes"] = json!(65536);
+    let mut h = local_host(Path::WebStatic, NOTES, NOTES_POLICY, plan);
+    offer_note(&mut h, 65536);
+    assert_eq!(read_note(&mut h, vec![b'x'; 65536])["tag"], "Returned");
+    let next = step(
+        &mut h,
+        Input::Upload {
+            action: "read_first".into(),
+        },
+    );
+    let refused = ack(&mut h, next);
+    assert_eq!(refused["follow"], "Resume");
+    assert!(refused["dispatch"].is_null());
+    let terminal = step(&mut h, Input::Resume);
+    assert_eq!(terminal["evidence"]["reason"], "Budget");
+    ack(&mut h, terminal);
+    assert_eq!(h.runtime.usage().read_bytes, 65536);
+    assert!(
+        h.runtime
+            .text(h.caller)
+            .unwrap()
+            .ends_with(&"x".repeat(65536))
+    );
+}
+
+#[test]
+fn a_read_reply_at_expiry_cannot_publish_or_settle_twice() {
+    for path in PATHS {
+        let mut h = local_host(path, NOTES, NOTES_POLICY, notes_plan());
+        offer_note(&mut h, 2);
+        let frame = step(
+            &mut h,
+            Input::Upload {
+                action: "read_first".into(),
+            },
+        );
+        assert_eq!(ack(&mut h, frame)["follow"], "Dispatch");
+        assert_eq!(step(&mut h, Input::Dispatch)["dispatch"]["method"], "READ");
+        let cursor = h.cursor;
+        let end = h.runtime.deadline().unwrap();
+        let now = Clock {
+            monotonic: end,
+            unix: Some(NOW.unix.unwrap() + end - NOW.monotonic),
+        };
+        let settle = at(&mut h, now, Input::ReadReply(b"ok".to_vec()));
+        assert_eq!(settle["follow"], "Resume");
+        let terminal = at(&mut h, now, Input::Resume);
+        assert_eq!(terminal["evidence"]["tag"], "Failed");
+        assert_eq!(ack_at(&mut h, terminal, now)["status"], "finished");
+        assert_eq!(h.runtime.text(h.caller).unwrap(), "Read failed\n");
+        assert!(
+            h.step(now, Input::ReadReply(b"ok".to_vec()), cursor)
+                .is_err()
+        );
+        assert_eq!(at(&mut h, now, Input::Poll)["abort"], true);
+        at(&mut h, now, Input::Aborted);
+        assert_eq!(at(&mut h, now, Input::Poll)["status"], "quiet");
+        assert_eq!(h.runtime.usage().read_bytes, 2);
+    }
 }

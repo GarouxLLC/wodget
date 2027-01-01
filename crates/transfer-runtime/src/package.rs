@@ -4,7 +4,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-pub const ABI: u32 = 5;
+pub const ABI: u32 = 7;
 pub const LOADER: &str = include_str!("../assets/bootstrap.mjs");
 pub(crate) const PROJECTION: &str = include_str!("../assets/projection.js");
 pub fn csp(path: Path) -> &'static str {
@@ -26,8 +26,32 @@ pub const TRANSPORT_SHELL: &str = concat!(
     "\n",
     include_str!("../assets/transfer.mjs")
 );
+pub const LOCAL_SHELL: &str = concat!(
+    include_str!("../assets/local.mjs"),
+    "\n",
+    include_str!("../assets/picker.mjs"),
+    "\n",
+    include_str!("../assets/transfer.mjs")
+);
+pub const COMBINED_SHELL: &str = concat!(
+    include_str!("../assets/transport.mjs"),
+    "\n",
+    include_str!("../assets/local.mjs"),
+    "\n",
+    include_str!("../assets/picker.mjs"),
+    "\n",
+    include_str!("../assets/transfer.mjs")
+);
 fn shell_for(program: &author::Program) -> &'static str {
-    if program.transport.is_some() {
+    if program
+        .transport
+        .as_ref()
+        .is_some_and(|p| p.local && p.has_network())
+    {
+        COMBINED_SHELL
+    } else if program.transport.as_ref().is_some_and(|p| p.local) {
+        LOCAL_SHELL
+    } else if program.transport.is_some() {
         TRANSPORT_SHELL
     } else {
         SHELL
@@ -35,7 +59,9 @@ fn shell_for(program: &author::Program) -> &'static str {
 }
 fn policy_for(path: Path, program: &author::Program) -> String {
     let base = csp(path);
-    if let Some(plan) = &program.transport {
+    if let Some(plan) = &program.transport
+        && plan.has_network()
+    {
         plan.extend_csp(base)
     } else {
         base.to_owned()
@@ -92,6 +118,8 @@ enum Mode {
     Simulation,
     Selection,
     Transport,
+    Local,
+    Combined,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +144,26 @@ impl Deployment {
         approval: &str,
     ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
         self.compile(program, policy, plan, approval, Mode::Transport)
+    }
+    /// Opt in only to approved local text operations. No network transport.
+    pub fn reviewed_local(
+        self,
+        program: &wodget::ast::Program,
+        policy: &str,
+        plan: &str,
+        approval: &str,
+    ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
+        self.compile(program, policy, plan, approval, Mode::Local)
+    }
+    /// Explicit composition only. Both local grants and a network binding are required.
+    pub fn reviewed_combined(
+        self,
+        program: &wodget::ast::Program,
+        policy: &str,
+        plan: &str,
+        approval: &str,
+    ) -> std::result::Result<(Pins, Vec<u8>), wodget::Diagnostic> {
+        self.compile(program, policy, plan, approval, Mode::Combined)
     }
     /// Separate, pinned test deployment. It cannot open native inputs.
     pub fn reviewed_simulation(
@@ -147,9 +195,21 @@ impl Deployment {
         };
         let mut code = lower::compile(program, &reviewed).map_err(bad)?;
         code.picker_ui.native = !matches!(mode, Mode::Simulation);
-        if matches!(mode, Mode::Transport) {
-            code.transport =
-                Some(transport::Plan::compile(program, &reviewed, &code).map_err(bad)?);
+        if matches!(mode, Mode::Combined | Mode::Local)
+            && (matches!(mode, Mode::Local) != reviewed.binding.network.is_empty())
+        {
+            return Err(bad(Error::Pairing));
+        }
+        if matches!(mode, Mode::Transport | Mode::Local | Mode::Combined) {
+            code.transport = Some(
+                transport::Plan::compile(
+                    program,
+                    &reviewed,
+                    &code,
+                    matches!(mode, Mode::Local | Mode::Combined),
+                )
+                .map_err(bad)?,
+            );
         }
         let renderer = lower::renderer(&self).map_err(bad)?;
         let binding = reviewed.binding;

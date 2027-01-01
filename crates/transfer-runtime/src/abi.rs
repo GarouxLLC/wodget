@@ -54,6 +54,17 @@ enum Input {
         action: String,
     },
     Dispatch,
+    #[serde(skip)]
+    ReadReply(Vec<u8>),
+    Save {
+        serial: u64,
+        trusted: bool,
+        active: bool,
+    },
+    SaveIssued {
+        serial: u64,
+        requested: bool,
+    },
     NetworkReply {
         status: u16,
         body: Option<String>,
@@ -74,6 +85,7 @@ enum Input {
     Close,
 }
 struct Host {
+    exports: local::Exports,
     runtime: Session,
     caller: Caller,
     // The browser mirrors this order. A transient disposal index never
@@ -105,17 +117,22 @@ impl Host {
                 .ok_or(Error::Stale)
         };
         let native = rt.program.picker_ui.native;
+        let dropped = matches!(input, Input::Dropped);
+        let accepted = matches!(input, Input::Ack { result: 1, .. });
         let mounting = matches!(input, Input::Mount);
         if self.dropping.is_some() && !matches!(input, Input::Dropped) {
             return Err(Error::Busy);
         }
         let phase = match input {
+            Input::Save { .. } | Input::SaveIssued { .. } => "save",
             Input::Recover => "recovery",
             Input::Resume => "resumed",
             _ => "retired",
         };
         let mut offered = None;
         let mut dispatch = None;
+        let mut export = None;
+        let mut revoke = None;
         let mut abort = false;
         let turn = match input {
             Input::Mount => Turn {
@@ -201,6 +218,24 @@ impl Host {
                 now,
                 Event::Picked(rt.picker.ok_or(Error::Stale)?, PickResult::Failed),
             )?,
+            Input::Save {
+                serial,
+                trusted,
+                active,
+            } => {
+                let gesture = Gesture {
+                    serial,
+                    trusted,
+                    active,
+                    adopted: rt.adopted(),
+                };
+                let (turn, request) = self.exports.begin(rt, now, gesture)?;
+                export = request;
+                turn
+            }
+            Input::SaveIssued { serial, requested } => {
+                self.exports.finish(rt, now, serial, requested)?
+            }
             Input::Upload { action } => {
                 if self.action.is_some()
                     || rt.picker.is_some()
@@ -216,13 +251,15 @@ impl Host {
                 self.exchange = Some(transport::Exchange::default());
                 turn
             }
-            Input::Dispatch | Input::NetworkReply { .. } => {
+            Input::Dispatch | Input::ReadReply(_) | Input::NetworkReply { .. } => {
                 if self.pending.is_some() || rt.saved.is_none() {
                     return Err(Error::Stale);
                 }
                 let exchange = self.exchange.as_mut().ok_or(Error::Stale)?;
                 let ticket = action()?;
-                let result = if let Input::NetworkReply { status, body } = input {
+                let result = if let Input::ReadReply(bytes) = input {
+                    exchange.read_reply(rt, ticket, now, &bytes, &self.held)
+                } else if let Input::NetworkReply { status, body } = input {
                     exchange.reply(rt, ticket, now, status, body, &self.held)
                 } else {
                     exchange
@@ -295,6 +332,10 @@ impl Host {
                 }
                 "disposed"
             }
+            Some(Command::RevokeUrl(t)) => {
+                revoke = Some(self.exports.revoke(t)?);
+                "revoked"
+            }
             Some(Command::Abort(t)) => {
                 if rt.program.transport.is_some() {
                     self.aborting = Some(t);
@@ -333,6 +374,9 @@ impl Host {
                     Selection::Failed(_) => "failed",
                     Selection::Cancelled => "cancelled",
                 },
+                // A missing acknowledgement says nothing about whether a
+                // browser issued a download. Still deliver the revocation.
+                Observation::SaveResult(_, false) => "save-unacknowledged",
                 Observation::Published(_) => "published",
                 Observation::Finished(_) => {
                     self.action = None;
@@ -377,6 +421,13 @@ impl Host {
                 }
             };
         }
+        // A failed continuation can enter recovery without ever proposing
+        // a frame. The broker retains the result for recovery or retirement.
+        if batch.is_none()
+            && (status == "recovering" || rt.closed && matches!(phase, "resumed" | "recovery"))
+        {
+            settled = None;
+        }
         let frame = batch.map(|b| {
             self.pending = Some(b.key);
             json!({
@@ -394,7 +445,9 @@ impl Host {
             let ui = &rt.program.picker_ui;
             json!({"label": ui.label, "multiple": ui.multiple, "media": ui.media,
                    "uploads":rt.program.transport.as_ref().map(|p|&p.buttons),
-                   "remove": ui.remove.is_some()})
+                   "remove": ui.remove.is_some(),
+                   "local":rt.program.transport.as_ref().is_some_and(|p|p.local),
+                   "save": if rt.program.transport.as_ref().is_some_and(|p|p.local){rt.program.save.as_ref().map(|s|s.label.as_str())}else{None}})
         });
         let rows = if native && rt.adopted() {
             rt.selected(c)?
@@ -415,9 +468,28 @@ impl Host {
                 })
                 .collect::<Vec<_>>()
         });
-        let allowed = rt.adopted() && rt.picker_enabled().is_ok();
+        let allowed = rt.adopted() && !rt.program.picker.is_empty() && rt.picker_enabled().is_ok();
+        let can_save = rt.adopted()
+            && !rt.executing
+            && rt.picker.is_none()
+            && rt.program.save.as_ref().is_some_and(|button| {
+                rt.program
+                    .enabled(&button.disabled, &rt.state, None)
+                    .is_ok()
+            });
+        let cleanup = dropped.then(|| {
+            let u = rt.usage();
+            json!({"held":u.held, "idle":([u.held,u.bytes,u.reads,u.urls,u.controls,u.bodies,u.grants,u.reservations].iter().all(|n|*n==0))})
+        });
+        let announcement = (accepted && rt.adopted())
+            .then(|| {
+                rt.program
+                    .announcement(&rt.state, rt.saved.as_ref().map(|s| s.action.as_str()))
+            })
+            .flatten();
         serde_json::to_vec(&json!({
-            "dispatch": dispatch, "abort":abort, "uploads":uploads,
+            "cleanup":cleanup,"announcement":announcement,
+            "export":export,"revoke":revoke,"canSave":can_save,"dispatch": dispatch, "abort":abort, "uploads":uploads,
             "follow": follow, "capacity": rt.capacity(),
             "config": config, "selected": rows, "enabled": allowed,
             "dropIndex": drop_index, "admitted": admitted, "heldBytes": rt.usage().bytes,
@@ -485,6 +557,7 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
         return -1;
     };
     b.host = Some(Host {
+        exports: local::Exports::default(),
         runtime,
         caller,
         held: vec![],
@@ -508,7 +581,16 @@ pub extern "C" fn transfer_step(seconds: u64, predecessor: u64, unix: u64) -> i3
     if b.buf.len() > 6 * 32768 + 1024 {
         return -1;
     }
-    let Ok(input) = serde_json::from_slice::<Input>(&b.buf) else {
+    // A raw read reply is a bounded private frame. Zero cannot begin
+    // a JSON command. No byte array or file slot enters the author IR.
+    let input = if let Some(raw) = b.buf.strip_prefix(&[0]) {
+        if raw.len() > 65536 {
+            return -1;
+        }
+        Input::ReadReply(raw.to_vec())
+    } else if let Ok(input) = serde_json::from_slice::<Input>(&b.buf) {
+        input
+    } else {
         return -1;
     };
     let Some(host) = &mut b.host else { return -1 };

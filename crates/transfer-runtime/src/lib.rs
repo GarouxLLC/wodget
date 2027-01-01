@@ -4,6 +4,8 @@ use transfer_core::*;
 #[cfg(any(target_arch = "wasm32", test))]
 mod abi;
 mod author;
+#[cfg(any(target_arch = "wasm32", test))]
+mod local;
 #[cfg(not(target_arch = "wasm32"))]
 mod lower;
 mod package;
@@ -222,7 +224,7 @@ impl Session {
         if !matches!(kind, Pending::Notice) {
             self.expires = self
                 .expires
-                .min(self.core.deadline_seconds().unwrap_or(u64::MAX));
+                .min(self.core.execution_deadline().unwrap_or(u64::MAX));
         }
         let key = Key {
             caller: self.caller,

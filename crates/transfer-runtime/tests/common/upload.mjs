@@ -12,6 +12,7 @@ export async function upload({plans,module,root,out,bootstrap,assert,rejects,dat
     prepare(text,count){return {apply(){out.textContent=text;return count;}};},
     observe(event){events.push(event);}
   });
+  root.querySelector(":scope > button")?.remove();
   host.mount();
   const button=label=>Array.from(root.querySelectorAll(".wodget-picker button")).find(b=>b.textContent===label);
   const choose=button("Choose file"), send=button("Upload");

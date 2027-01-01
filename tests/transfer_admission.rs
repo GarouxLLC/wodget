@@ -8,6 +8,117 @@ const LOCAL: &str = include_str!("../docs/t1-local.wodget.txt");
 const LOCAL_POLICY: &str = include_str!("../docs/t1-local.policy.json");
 
 #[test]
+fn release_and_retention_control_native_displays() {
+    let src = LOCAL
+        .replace(
+            "on:click={discard()}",
+            r#"disabled={message=="Read failed"} on:click={discard()}"#,
+        )
+        .replace("state message:", "state retain:bool=true; state message:")
+        .replace("set rows=items;", "if (retain){set rows=items;}");
+    let plan = json!({"schema_version":3,"local":json(include_str!("../docs/t1-local.example.json")),"network":{}});
+    let r = report(&src, &json(LOCAL_POLICY), &plan).unwrap();
+    for sink in ["host.selection", "host.capacity", "host.controls"] {
+        let c = flow(&r, sink)["control"].to_string();
+        for origin in ["state:retain", "state:message", "release_note.outcome"] {
+            assert!(c.contains(origin), "{sink} missing {origin}");
+        }
+    }
+}
+
+#[test]
+fn activation_and_implicit_host_sinks_are_reviewed() {
+    let plan = json!({"schema_version":3,"local":json(include_str!("../docs/t1-local.example.json")),"network":{}});
+    let invalid = LOCAL.replace("saved(event)", "labelled(\"Done\")").replace(
+        "action saved(",
+        "action labelled(label:text){set message=label;} action saved(",
+    );
+    assert!(report(&invalid, &json(LOCAL_POLICY), &plan).is_err());
+    let reviewed = report(LOCAL, &json(LOCAL_POLICY), &plan).unwrap();
+    for (sink, field) in [
+        ("host.selection", "choose_notes.name"),
+        ("host.capacity", "choose_notes.size"),
+        ("host.announcement", "choose_notes.cancel"),
+    ] {
+        assert!(
+            flow(&reviewed, sink)["payload"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == field)
+        );
+        let mut bad = reviewed.clone();
+        bad["flows"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["to"] != sink);
+        assert!(
+            transfer::check(
+                &parser::parse(LOCAL).unwrap(),
+                LOCAL_POLICY,
+                &plan.to_string(),
+                &bad.to_string()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn cancellation_controls_steps_within_a_single_await() {
+    let mut plan = json(PLAN);
+    plan["network"]["upload_document"]["protocol"] = json(DELEGATED);
+    let source = DRAFT
+        .replace(
+            "state message:",
+            "state interrupt:bool=false; state message:",
+        )
+        .replace(
+            "action send()",
+            "action stop() { if (interrupt) { cancel action send; } } action send()",
+        )
+        .replace(
+            "<div>",
+            r#"<div><button type="button" on:click={stop()}>Stop</button>"#,
+        )
+        .replace("disabled={send.pending}", "")
+        .replace("disabled={send.pending || !has_value(selection)}", "");
+    let r = report(&source, &json(POLICY), &plan).unwrap();
+    for step in [
+        "put.dispatch",
+        "put.payload.file_content",
+        "confirm.dispatch",
+        "confirm.payload.request_id",
+    ] {
+        let name = format!("upload_document.{step}");
+        assert!(
+            flow(&r, &name)["control"]
+                .to_string()
+                .contains("state:interrupt")
+        );
+        let mut bad = r.clone();
+        bad["flows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["to"] == name)
+            .unwrap()["control"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|f| f != "state:interrupt");
+        assert!(
+            transfer::check(
+                &parser::parse(&source).unwrap(),
+                POLICY,
+                &plan.to_string(),
+                &bad.to_string()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn local_profiles_do_not_inherit_permissions_or_network() {
     let policy = json(LOCAL_POLICY);
     let plan = json!({"schema_version":3,"local":json(include_str!("../docs/t1-local.example.json")),"network":{}});
@@ -295,4 +406,97 @@ fn ordinary_operations_retain_name_provenance_without_adapter_permission() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn content_provenance_reaches_a_separately_reviewed_control_operation() {
+    let mut policy = json(LOCAL_POLICY);
+    policy["ports"]["lookup"] =
+        json!({"kind":{"control":"query"},"input":"Lookup","output":"Requested"});
+    policy["records"]["Lookup"] = json!({"body":"NoteText"});
+    let mut plan = json(PLAN);
+    plan["local"] = json(include_str!("../docs/t1-local.example.json"));
+    let mut protocol = json(DELEGATED);
+    protocol["profile"] = json!("control");
+    protocol["steps"].as_array_mut().unwrap().truncate(1);
+    let step = &mut protocol["steps"][0];
+    step["id"] = json!("control");
+    step["path"] = json!("/lookup");
+    step["route_fields"] = json!([]);
+    step["discloses"] = json!(["body"]);
+    step["result"] = json!("portable_result");
+    plan["network"] = json!({"lookup":{"actor":"main","purpose":"notes","protocol":protocol}});
+    let source=LOCAL.replace("actor main", "record Lookup { body:NoteText; } fn forward(value:NoteText) -> NoteText = value; capability lookup query(Lookup) -> Requested; actor main")
+        .replace("uses choose_notes,","uses lookup,choose_notes,")
+        .replace("action picked(", "derive outgoing:NoteText=forward(note); action picked(")
+        .replace("action discard()", "action inspect() concurrency drop lifetime actor { await settled reply=lookup(Lookup{body:outgoing}); } action discard()")
+        .replace("<div>",r#"<div><button type="button" on:click={inspect()}>Inspect</button>"#);
+    let review = report(&source, &policy, &plan).unwrap();
+    let edge = flow(&review, "lookup.control.payload.body");
+    assert!(
+        edge["payload"]
+            .to_string()
+            .contains("choose_notes.file_content")
+    );
+    let mut removed = review.clone();
+    for row in removed["flows"].as_array_mut().unwrap() {
+        if row["to"] == "lookup.control.payload.body" {
+            row["payload"] = json!([]);
+        }
+    }
+    assert!(
+        transfer::check(
+            &parser::parse(&source).unwrap(),
+            &policy.to_string(),
+            &plan.to_string(),
+            &removed.to_string()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn transfer_cli_reports_match_library_and_reject_missing_approval() {
+    for case in ["read", "save", "combined"] {
+        let base = format!("fixtures/language/transfers/{case}");
+        let source = format!("{base}.wodget");
+        let policy = format!("{base}.policy.json");
+        let plan = format!("{base}.plan.json");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args([
+                "--target-profile=web-uix-1",
+                "transfer-requirements",
+                &source,
+                &policy,
+                &plan,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = report(
+            &std::fs::read_to_string(&source).unwrap(),
+            &json(&std::fs::read_to_string(&policy).unwrap()),
+            &json(&std::fs::read_to_string(&plan).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        let wrong = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args([
+                "--target-profile=web-uix-1",
+                "transfer-check",
+                &source,
+                &policy,
+                &plan,
+                &policy,
+            ])
+            .output()
+            .unwrap();
+        assert!(!wrong.status.success() && wrong.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&wrong.stderr).contains("TRANSFER_APPROVAL"));
+    }
 }

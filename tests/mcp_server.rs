@@ -443,6 +443,29 @@ fn full_mcp_session_exercises_all_13_core_tools_resources_and_prompts() {
         "host_effect:external_open"
     );
 
+    let review = call_tool_ok(
+        &mut server,
+        900,
+        "describe_policy",
+        json!({"transfer":{
+            "source":include_str!("../docs/t1-upload.wodget.txt"),
+            "policy":include_str!("../docs/t1-upload.policy.json"),
+            "plan":include_str!("../docs/t1-upload.plan.json")
+        }}),
+    );
+    assert_eq!(review["actions"]["send"], json!(["upload_document"]));
+    assert_eq!(
+        review["connect_src"],
+        json!(["https://app.example.invalid"])
+    );
+    assert!(
+        review["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|flow| flow["to"] == "upload_document.direct.payload.file_content")
+    );
+
     // 8. Tool: query_dom_vocab
     let dom_script = call_tool_ok(
         &mut server,

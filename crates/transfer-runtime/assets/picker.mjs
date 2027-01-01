@@ -2,7 +2,7 @@
 (() => {
   const mounted = new WeakSet();
   let sequence = 0;
-  document.currentScript.createPicker = function(root, config, open, remove, close, upload) {
+  document.currentScript.createPicker = function(root, config, open, remove, close, upload, cancelTransfer, save) {
     if (mounted.has(root) || !root.isConnected || root.closest("form")) throw Error("TRANSFER_OWNER");
     const group = document.createElement("div");
     group.className = "wodget-picker";
@@ -19,6 +19,7 @@
     const cancel = make("button", "Cancel selection");
     const list = make("ul");
     const status = make("p");
+    let previousStatus, returnFocus;
     hint.id = prefix + "-hint";
     status.id = prefix + "-status";
     status.tabIndex = -1;
@@ -38,6 +39,24 @@
       });
       return {action, button};
     });
+    if (!config.label) {
+      choose.hidden = true;
+      hint.hidden = true;
+      list.hidden = true;
+    }
+    const download = config.save ? make("button",config.save) : null;
+    download?.addEventListener("click", event => {
+      if (!closed && !active && event.isTrusted && group.parentNode === root &&
+          download.parentNode === group && !root.closest("form")) save(event,download);
+    });
+    const stop = uploads.length ? make("button", config.local ? "Cancel transfer" : "Cancel upload") : null;
+    if (stop) {
+      stop.hidden = true;
+      stop.addEventListener("click", event => {
+        if (!closed && event.isTrusted && !stop.hidden && group.parentNode === root &&
+            stop.parentNode === group) cancelTransfer(event, stop);
+      });
+    }
     function announce(text, error = false) {
       if (error) {
         choose.setAttribute("aria-invalid", "true");
@@ -92,7 +111,17 @@
       });
       list.replaceChildren(...nodes);
     }
-    function update(snapshot, notices) {
+    function update(snapshot, notices, pending = false) {
+      const restore = stop && document.activeElement === stop && !pending;
+      if (stop) {
+        if (pending && uploads.some(({button}) => button === document.activeElement)) {
+          returnFocus = document.activeElement;
+          stop.hidden = false;
+          stop.focus();
+        }
+        stop.hidden = !pending;
+      }
+      if (download) download.disabled = !snapshot.canSave;
       if (!snapshot.live || closed) return;
       const {files, bytes, per_file} = snapshot.capacity;
       const items = snapshot.selected;
@@ -102,6 +131,11 @@
       // Disposal affects capacity, so use the final poll after acknowledgement.
       rows(items);
       for (const {action, button} of uploads) button.disabled = !snapshot.uploads.includes(action);
+      if (restore) focusAvailable(returnFocus ?? uploads.find(item => !item.button.disabled)?.button);
+      if (!pending) returnFocus = null;
+      const committed = notices.findLast(n => n.announcement != null)?.announcement ?? snapshot.announcement;
+      const changed = committed != null && previousStatus !== undefined && committed !== previousStatus;
+      if (committed != null) previousStatus = committed;
       const canRemove = items.some(item => item.remove_enabled);
       if (!files) {
         hint.textContent = "No capacity for another selection. " +
@@ -130,7 +164,12 @@
         focusAvailable(next?.querySelector("button") ?? choose);
         return;
       }
-      if (!outcome) return;
+      if (!outcome) {
+        if (notices.some(n => n.phase === "recovery" || n.phase === "save" && n.evidence && n.announcement == null))
+          announce("The view could not be updated. Check the result before trying again.");
+        else if (changed || committed != null && notices.some(n => n.phase === "save")) announce(committed);
+        return;
+      }
       if (outcome === "published") {
         announce(items.length + (items.length === 1 ? " file selected." : " files selected.") +
           (files ? "" : " " + hint.textContent));

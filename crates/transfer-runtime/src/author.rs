@@ -8,6 +8,7 @@ use std::collections::BTreeMap as Map;
 pub(crate) struct Program {
     pub schema: u32,
     pub transport: Option<transport::Plan>,
+    pub save: Option<SaveButton>,
     pub picker_ui: picker::Config,
     pub source: Digest,
     pub initial: Map<String, Expr>,
@@ -19,8 +20,18 @@ pub(crate) struct Program {
     pub parameter: String,
     pub disabled: Option<Expr>,
     pub text: Vec<Expr>,
+    pub status: Option<Expr>,
     pub release: Option<String>,
     pub read: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SaveButton {
+    pub label: String,
+    pub operation: String,
+    pub argument: Expr,
+    pub disabled: Option<Expr>,
+    pub handler: String,
+    pub parameter: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Arm<T>(pub String, pub Option<String>, pub T);
@@ -104,7 +115,7 @@ impl Value {
         }
         Ok((body, env))
     }
-    fn problem(reason: Refusal) -> Self {
+    pub fn problem(reason: Refusal) -> Self {
         let (code, retry) = match reason {
             Refusal::Denied => ("denied", "never"),
             Refusal::Budget | Refusal::Exhausted => ("budget", "never"),
@@ -239,6 +250,24 @@ impl Expr {
     }
 }
 impl Program {
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn export(&self, state: &State) -> Result<(String, String)> {
+        let button = self.save.as_ref().ok_or(Error::Stale)?;
+        self.enabled(&button.disabled, state, None)?;
+        let Value::Record(mut fields) =
+            button
+                .argument
+                .eval(state, &State::new(), Active::default())?
+        else {
+            return Err(Error::Render);
+        };
+        match (fields.remove("name"), fields.remove("content")) {
+            (Some(Value::Text(name)), Some(Value::Text(content))) if fields.is_empty() => {
+                Ok((name, content))
+            }
+            _ => Err(Error::Render),
+        }
+    }
     pub fn init(&self) -> Result<State> {
         self.initial
             .iter()
@@ -249,6 +278,25 @@ impl Program {
                 ))
             })
             .collect()
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub fn announcement(&self, s: &State, pending: Option<&str>) -> Option<String> {
+        match self
+            .status
+            .as_ref()?
+            .eval(
+                s,
+                &State::new(),
+                Active {
+                    current: pending,
+                    parked: None,
+                },
+            )
+            .ok()?
+        {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
     }
     pub fn project(&self, s: &State, pending: Option<&str>) -> Result<String> {
         let mut text = String::new();

@@ -11,6 +11,7 @@ pub(crate) use exchange::*;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Plan {
+    pub local: bool,
     pub buttons: BTreeMap<String, String>,
     purpose: String,
     digest: Digest,
@@ -31,6 +32,9 @@ struct Route {
 }
 
 impl Plan {
+    pub fn has_network(&self) -> bool {
+        !self.routes.is_empty()
+    }
     pub fn extend_csp(&self, base: &str) -> String {
         let origins: BTreeSet<_> = self
             .routes
@@ -50,6 +54,7 @@ impl Plan {
         source: &wodget::ast::Program,
         review: &wodget::language::transfer::ReviewedProgram,
         code: &author::Program,
+        local: bool,
     ) -> Result<Self> {
         use wodget::{ast, ir};
         fn label(nodes: &[ir::Node], name: &str) -> Option<String> {
@@ -77,6 +82,14 @@ impl Plan {
             None
         }
         let b = &review.binding;
+        if local
+            && ((b.read.is_none() && b.save.is_none())
+                || b.read.as_ref().is_some_and(|r| r.file_bytes > 65536)
+                || b.save.as_ref().is_some_and(|r| r.max_bytes > 65536)
+                || b.save.is_some() != code.save.is_some())
+        {
+            return Err(Error::Pairing);
+        }
         let mut routes = BTreeMap::new();
         for (op, steps) in &b.network {
             let port = source
@@ -134,7 +147,15 @@ impl Plan {
             let ops = b.actions.get(action).ok_or(Error::Pairing)?;
             if lower::await_bound(code.actions.get(action).ok_or(Error::Pairing)?) != 1
                 || ops.is_empty()
-                || ops.iter().any(|op| !routes.contains_key(op))
+                || ops.iter().any(|op| {
+                    if local {
+                        !routes.contains_key(op)
+                            && Some(op) != code.read.as_ref()
+                            && Some(op) != code.release.as_ref()
+                    } else {
+                        !routes.contains_key(op)
+                    }
+                })
             {
                 return Err(Error::Pairing);
             }
@@ -144,15 +165,19 @@ impl Plan {
                 label(&review.views, action).ok_or(Error::Pairing)?,
             );
         }
-        if buttons.is_empty()
-            || !covered.iter().copied().eq(routes.keys())
-            || b.read.is_some()
-            || b.save.is_some()
+        if routes.keys().any(|op| !covered.contains(op))
+            || local && code.read.as_ref().is_some_and(|op| !covered.contains(op))
+            || !local
+                && (buttons.is_empty()
+                    || !covered.iter().copied().eq(routes.keys())
+                    || b.read.is_some()
+                    || b.save.is_some())
         {
             return Err(Error::Pairing);
         }
         Ok(Self {
             buttons,
+            local,
             purpose: b.purpose.clone(),
             digest: b.plan,
             routes,

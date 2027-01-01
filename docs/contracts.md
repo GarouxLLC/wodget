@@ -14,6 +14,31 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T5–T7 paired transfer effects (B24).** [Execution and evidence](t5-t7-transfer.md)
+  bind each physical step to one committed invocation. Preserve terminal
+  evidence independently of rendering. Retire stale callbacks, grants,
+  handles and URLs on cancellation, expiry or owner loss as applicable.
+  Approve read, save and upload separately. Charge content provenance at
+  read and check derived payload and control dependencies at each sink.
+  Decode strict bounded UTF-8 in Rust. A trusted save activation permits a
+  temporary plain-text download request only. The browser controls delivery.
+  CLI and MCP review the same inputs without installing authority. Require
+  matching helper, image, shell, profile and CSP on every projection path.
+  Owner loss precedes author work. URL cleanup cannot consume another
+  operation's reply or frame. Require a single terminal observation through
+  recovery, including save requests. Bind save delivery to the original
+  outcome type. Review browser-generated displays, announcements and
+  cancellation dependencies. Reconcile actual File slots after every drop.
+
+- **T4 provider interchange.** The [local provider tests](t4-provider-interchange.md)
+  keep the Wodget source, policy and public result fixed. Bind each test
+  deployment to its approved loopback origins. Independently check observed
+  HTTP disclosures and original PDF bytes. Require the application session
+  and parent authorization, signed storage writes with omitted credentials,
+  and confirmation against a private create-only object. Keep the signing
+  and storage dependencies in the test crate. Service behavior and browser
+  evidence are limited to the named fixtures.
+
 - **T3 binary transport.** Only an explicitly [paired network package](t3-transport.md)
   may issue a reviewed upload. Bind the selected file and approved argument
   projection to a committed action and one live broker ticket. Issue at most

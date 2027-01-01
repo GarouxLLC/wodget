@@ -49,8 +49,8 @@ pub fn aliases() -> String {
  }}
  }
  action discard()"#)
- .replace("match(find(rows,row=>true)){\n        None=>{set message=\"Choose a note\";}\n        Some(row)=>{await settled released", "match(find(prior,row=>true)){\n        None=>{set message=\"Choose a note\";}\n        Some(row)=>{await settled released")
- .replace("set rows=[];","set prior=[];")
+ .replace("match(find(rows,row=>true)){\n        None=>{set message=\"Choose a note\";}\n        Some(row)=>{\n          set before_release=rows;", "match(find(prior,row=>true)){\n        None=>{set message=\"Choose a note\";}\n        Some(row)=>{\n          set before_release=prior;")
+ .replace("set rows=filter(rows,r=>r.selection_id!=row.selection_id);","set prior=[];")
  .replace("Read first</button>",r#"Read first</button><button type="button" on:click={previous()}>Previous</button>"#)
 }
 

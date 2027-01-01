@@ -655,6 +655,17 @@ pub fn hover(
     let sf = SourceFile::new(norm_file.clone(), text);
     let (word, word_span) = word_at_position(&sf, line, column)?;
 
+    if word == "file"
+        && text[..word_span.start_byte]
+            .strip_suffix("local::")
+            .is_some_and(|prefix| prefix.trim_end().ends_with([':', '<', '(', ',', '>']))
+    {
+        return Some(HoverResult{
+            symbol:word,kind:"type".into(),span:word_span,
+            contents:"local::file\nOpaque, actor-local file reference. Selection, reading, upload and export require separate transfer grants. Inspect disclosures with transfer-requirements.".into(),
+            ty:Some("local::file".into()),owner:None,flow_contract_rules:Vec::new()
+        });
+    }
     if let Some((ns, queries)) = super::completion::standard_queries(&text[..word_span.start_byte])
         && let Some(query) = queries.into_iter().find(|q| q.label == word)
     {

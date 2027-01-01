@@ -29,8 +29,10 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
     const image=await (await fetch("/image"+i)).arrayBuffer();
     const nodes=new Map(),events=[],times=[];
     const observedUI=[];
-    let mounting=true,throwObserver=false,rejectFrame=false;
+    let mounting=true,throwObserver=false,rejectFrame=false,partial=false;
+    let remounts=0;
     const render={
+      remount(){remounts++;},
       observe(r){
         events.push(r);
         if(throwObserver&&["settling","finished"].includes(r.status)){
@@ -43,6 +45,7 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
       prepare(value,count){
         if(rejectFrame){rejectFrame=false;throw Error("synthetic frame rejection");}
         return {apply(){
+          if(partial) throw Error("partial selection");
           const target=mounting?document.createElement("section"):out;
           if(typeof value==="string"){
             const p=document.createElement("p");
@@ -207,9 +210,19 @@ export async function selection({plans,module,root,out,bootstrap,applyFrame,asse
     }
     assert(times.length===events.filter(r=>r.status==="open").length,"synchronous input");
     watcher.disconnect();
-    host.close();
+    if(mode==="single"){
+      partial=true;
+      button.focus();data.testFiles="pdf";
+      await key("Enter");
+      await wait(()=>root.querySelector('[role="alert"]'),"remount");
+      assert(document.activeElement.textContent==="Reload view"&&!group.isConnected,"focused remount");
+      await key("Enter");
+      assert(remounts===1,"one keyboard remount request");
+      host.close();
+      root.replaceChildren(out);
+    } else host.close();
     assert(!input()&&!root.querySelector("button"),"teardown");
-    assert(events.filter(r=>r.status==="disposed").length===(mode==="rows"?10:mode==="clear"?3:mode==="disabled-remove"?2:mode==="single"?1:0),"physical disposal");
+    assert(events.filter(r=>r.status==="disposed").length===(mode==="rows"?10:mode==="clear"?3:mode==="disabled-remove"?2:mode==="single"?2:0),"physical disposal");
     assert(events.every(r=>!("selected" in r)&&!JSON.stringify(r).includes("note.txt")),"private observer");
     measurements.push([pins.path,mode,times.map(t=>+t.toFixed(2)),Math.max(...events.map(r=>r.heldBytes??0))]);
   }

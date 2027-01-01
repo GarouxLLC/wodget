@@ -243,7 +243,7 @@ exceptions. A generic statement that "budgets are covered" would be incorrect.
 | H09 | Provider-neutral compilation, worker, compile commands → flow evidence | Missing | Contract checking only on standalone `check` APIs/CLI; most compilation paths have no supplied contract. Standalone checked-IR emission via library API is distinct from CLI wiring. |
 | H10 | Lowering encounters an unexplained value → `Unknown`/`Lost` → relevant rule | Partial | Explicit fallback can yield `unsupported`. A forgotten edge need not touch either place and can still yield `passed`. |
 | H11 | Graph/slice/propagation/witness inconsistency or budget → contract result | Covered | `kernel::closed`, `certifies_within`, witness replay and budget checks fail incomplete; none detects a runtime edge omitted from the input graph. |
-| H12 | New future file/media/map/chart/streaming adapter → browser/native effects | Unassessed | Use the same inventory process when implemented. An exhaustive Rust adapter match demands a classification, not a correct behavioral summary. |
+| H12 | Beyond the paired transfer profile, future file/media/map/chart/streaming adapter → browser/native effects | Unassessed | Use the same inventory process when implemented. An exhaustive Rust adapter match demands a classification, not a correct behavioral summary. |
 
 ## 7. Every current built-in adapter
 
@@ -288,7 +288,7 @@ ID establishes documentary correspondence only, not semantic completeness.
 | B18 drag | S04, U08/U09/U12/U15, F04/F08 |
 | B19 canvas; B20 shortcut/visibility | S03/S11, U07, H04/H05 |
 | B21 editor; B22 reader; B23 document services/retention | S03/S12, K08, P28–30, U17, F03–05 |
-| B24 clipboard/print | K06/K10/K11, F05/F19, H05 |
+| B24 clipboard/print and paired transfers | K06/K10/K11, F05/F19, H05. [Transfer overlay](t5-t7-transfer.md) covers step payload, occurrence, metadata, content and save sinks in the closed profile. Ambient activation and observable browser timing remain host premises. |
 | B25 navigation; B26 navigation initialization/guards | K03–05, P26/P27, F12–14 |
 | B27 timers; B28 media/environment | S11, F13, H04 |
 | B29 runtime clocks/IDs/entropy | S12, P29, F08/F13, H01/H02/H04; other counters/entropy remain F18 |

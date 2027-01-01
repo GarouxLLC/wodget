@@ -65,6 +65,11 @@ They do not authenticate a caller, issue a runtime grant or open a network path.
 6. Keep the latest terminal evidence through failed frame delivery. Outcomes
    on retirement go only to the retiring session's host channel. Destroy
    owner-private state on close and drain outstanding disposal commands.
+   Close takes priority over polling expired author work. Expiring an
+   unrelated download URL cannot shorten a frame or replace a response.
+   Keep the URL charged until cleanup and revoke the host reference before
+   another activation. With no acknowledgement, report the unresolved
+   request to the host once and do not infer that a download completed.
 
 The [decision traces](../crates/transfer-core/tests/lifecycle.rs) record
 commands and model adversarial event ordering. The [integration cases](../tests/transfer_lifecycle.rs)

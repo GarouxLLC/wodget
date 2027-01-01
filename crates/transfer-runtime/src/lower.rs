@@ -231,7 +231,30 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                             p.picker_ui.label = label;
                             p.handler = event.action.clone();
                             p.disabled = guard.clone();
-                        } else if Some(a.operation.as_str()) != save {
+                        } else if Some(a.operation.as_str()) == save && p.save.is_none() {
+                            let [ir::Node::Text { value }] = children.as_slice() else {
+                                return Err(Error::Pairing);
+                            };
+                            let Expr::Text(label) = expr(value)? else {
+                                return Err(Error::Pairing);
+                            };
+                            if label.trim().is_empty() {
+                                return Err(Error::Pairing);
+                            }
+                            if !matches!(event.arguments.as_slice(),[v] if v.ty == event.payload &&
+                                matches!(&v.kind,ir::ExprKind::Source(ir::SourceRef::Interaction{event}) if event == &format!("activation:{}",a.operation)))
+                            {
+                                return Err(Error::Pairing);
+                            }
+                            p.save = Some(author::SaveButton {
+                                label,
+                                operation: a.operation.clone(),
+                                argument: expr(&a.argument)?,
+                                disabled: guard.clone(),
+                                handler: event.action.clone(),
+                                parameter: String::new(),
+                            });
+                        } else {
                             return Err(Error::Pairing);
                         }
                     } else if kind != "click"
@@ -257,6 +280,14 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
                 && dynamic.is_empty()
                 && attributes.iter().all(|(k, v)| k == "role" && v == "status") =>
             {
+                if attributes.contains_key("role") {
+                    let [ir::Node::Text { value }] = children.as_slice() else {
+                        return Err(Error::Pairing);
+                    };
+                    if p.status.replace(expr(value)?).is_some() {
+                        return Err(Error::Pairing);
+                    }
+                }
                 visit(children, p, save)?
             }
             ir::Node::Text { value }
@@ -271,19 +302,23 @@ fn visit(nodes: &[ir::Node], p: &mut Program, save: Option<&str>) -> Result<()> 
 }
 pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
     let b = &r.binding;
-    let picker = b.picker.as_ref().ok_or(Error::Pairing)?;
+    let picker = b.picker.as_ref();
+    if picker.is_none() && (b.save.is_none() || b.read.is_some() || !b.network.is_empty()) {
+        return Err(Error::Pairing);
+    }
     let source =
         digest(&serde_json::to_vec(&(src, &r.actions, &r.views)).map_err(|_| Error::Pairing)?);
     let mut p = Program {
         schema: r.schema_version,
         transport: None,
+        save: None,
         picker_ui: picker::Config {
             native: true,
-            file_field: picker.file_field.clone(),
+            file_field: picker.map(|p| p.file_field.clone()).unwrap_or_default(),
             label: String::new(),
-            multiple: picker.multiple,
-            media: picker.media_types.clone(),
-            max_file: picker.file_bytes,
+            multiple: picker.is_some_and(|p| p.multiple),
+            media: picker.map(|p| p.media_types.clone()).unwrap_or_default(),
+            max_file: picker.map_or(0, |p| p.file_bytes),
             max_files: b.limits.files,
             max_bytes: b.limits.bytes,
             remove: None,
@@ -296,12 +331,13 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
             .collect::<Result<_>>()?,
         actions: Default::default(),
         clicks: Default::default(),
-        picker: picker.operation.clone(),
-        multiple: picker.multiple,
+        picker: picker.map(|p| p.operation.clone()).unwrap_or_default(),
+        multiple: picker.is_some_and(|p| p.multiple),
         handler: String::new(),
         parameter: String::new(),
         disabled: None,
         text: vec![],
+        status: None,
         read: b.read.as_ref().map(|v| v.operation.clone()),
         release: b.release.clone(),
     };
@@ -332,7 +368,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
                 return Err(Error::Pairing);
             };
             if param.ty != ast::Type::Text
-                || !picker.row_ids
+                || !picker.is_some_and(|p| p.row_ids)
                 || await_bound(&ops) != 1
                 || p.clicks.contains_key(&a.name)
                 || !matches!(b.actions.get(&a.name).map(Vec::as_slice),Some([op]) if op==release)
@@ -341,9 +377,23 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
             }
             remove.parameter = param.name.clone();
         }
+        if let Some(button) = &mut p.save
+            && button.handler == a.name
+        {
+            let [parameter] = a.parameters.as_slice() else {
+                return Err(Error::Pairing);
+            };
+            if await_bound(&ops) != 0 {
+                return Err(Error::Pairing);
+            }
+            button.parameter = parameter.name.clone();
+        }
         p.actions.insert(a.name.clone(), ops);
     }
-    if p.parameter.is_empty() || p.text.is_empty() {
+    if (picker.is_some() && p.parameter.is_empty())
+        || p.text.is_empty()
+        || p.save.as_ref().is_some_and(|s| s.parameter.is_empty())
+    {
         return Err(Error::Pairing);
     }
     // Both network and synthetic result adapters decode only {id:text}.

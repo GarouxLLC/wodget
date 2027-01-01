@@ -1,10 +1,11 @@
 # Actor/capability boundary inventory
 
-**T1.1a update to B24.** The [transfer design](t1-file-transfer-design.md)
-exposes only `local::file` at the compiler boundary. The draft can be
-analyzed without emitting a program. No picker, content read, export,
-upload operation, dispatch or new host authority is installed. The
-[transition tables](t1-transfer-lifecycle.md) specify future work.
+**Transfer update to B24.** The [paired runtime](t5-t7-transfer.md) owns
+opaque references, invocation state, upload steps and local operation budgets
+per actor. The host owns native activation, File retention, Fetch, streams
+and temporary download URLs. Operator approval and runtime pins are required
+before installation. Ordinary compiler output remains unchanged. See the
+[transition tables](t1-transfer-lifecycle.md) for lifecycle rules.
 
 For current IFC-FLOW analysis coverage, see the
 [information-flow path inventory](flow-path-inventory.md). Its B01–B33 crosswalk

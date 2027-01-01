@@ -152,6 +152,7 @@ impl Graph {
 }
 
 struct Analysis<'a> {
+    picker_handlers: Inputs,
     policy: &'a Policy,
     plan: &'a Plan,
     ir: &'a Resolved,
@@ -202,6 +203,29 @@ impl Analysis<'_> {
                 }
                 self.graph
                     .sink(&format!("{name}.picker"), &inputs, &condition)?;
+                // Host UI is observable even with a constant author view.
+                let facts = |fields: &[&str]| {
+                    fields
+                        .iter()
+                        .map(|f| format!("{name}.{f}"))
+                        .filter(|f| outcome.contains(f))
+                        .collect::<Inputs>()
+                };
+                self.graph.sink(
+                    "host.selection",
+                    &facts(&["name", "size", "count", "order", "identity"]),
+                    &condition,
+                )?;
+                self.graph.sink(
+                    "host.announcement",
+                    &facts(&["occurrence", "cancel", "count", "outcome"]),
+                    &condition,
+                )?;
+                self.graph.sink(
+                    "host.capacity",
+                    &Inputs::from([format!("{name}.count"), format!("{name}.size")]),
+                    &condition,
+                )?;
             }
             Kind::Save | Kind::Release | Kind::Read => {
                 let mut values = inputs;
@@ -213,7 +237,19 @@ impl Analysis<'_> {
                         outcome.insert(content);
                         "read"
                     }
-                    Kind::Release => "release",
+                    Kind::Release => {
+                        let mut changed = condition.clone();
+                        changed.extend(outcome.clone());
+                        for sink in [
+                            "host.selection",
+                            "host.capacity",
+                            "host.controls",
+                            "host.announcement",
+                        ] {
+                            self.graph.sink(sink, &Inputs::new(), &changed)?;
+                        }
+                        "release"
+                    }
                     _ => "save",
                 };
                 self.graph
@@ -300,6 +336,20 @@ impl Analysis<'_> {
                     ..
                 } => {
                     let state = path.first().ok_or_else(|| unsupported(s.span()))?;
+                    // Retained files are the roots of committed picker state.
+                    // A branch or transform in the handler can remove a row.
+                    if self.picker_handlers.contains(&action.name) {
+                        let mut changed = guard.clone();
+                        changed.extend(deps(value)?);
+                        for sink in [
+                            "host.selection",
+                            "host.capacity",
+                            "host.controls",
+                            "host.announcement",
+                        ] {
+                            self.graph.sink(sink, &Inputs::new(), &changed)?;
+                        }
+                    }
                     self.graph
                         .add(&format!("state:{state}"), &deps(value)?, &guard)?;
                 }
@@ -314,7 +364,10 @@ impl Analysis<'_> {
                         .entry(action.name.clone())
                         .or_default()
                         .insert(operation.clone());
-                    let outcome = self.operation(operation, argument, &guard, false)?;
+                    // Cancellation may suppress later steps within one await.
+                    let mut interruptible = guard.clone();
+                    interruptible.insert(format!("cancel:{}", action.name));
+                    let outcome = self.operation(operation, argument, &interruptible, false)?;
                     if let Some(var) = name {
                         self.graph.add(
                             &format!("result:{}.{var}", action.name),
@@ -402,15 +455,24 @@ impl Analysis<'_> {
                 Node::Text { value } => self.graph.sink("view", &deps(value)?, guard)?,
                 Node::Element {
                     events,
+                    attributes,
                     dynamic,
                     binding,
                     children,
                     ..
                 } => {
                     let mut branch = guard.clone();
+                    if attributes.get("role").is_some_and(|v| v == "status") {
+                        if let [Node::Text { value }] = children.as_slice() {
+                            self.graph.sink("host.announcement", &deps(value)?, guard)?;
+                        } else {
+                            return Err(unsupported(node.span()));
+                        }
+                    }
                     for expr in dynamic.values() {
                         let data = deps(expr)?;
                         self.graph.sink("view", &data, guard)?;
+                        self.graph.sink("host.controls", &data, guard)?;
                         branch.extend(data);
                     }
                     if let Some(b) = binding {
@@ -429,6 +491,28 @@ impl Analysis<'_> {
                         let mut trigger = branch.clone();
                         trigger.insert(format!("event:{key}"));
                         let delivery = if let Some(a) = &event.activation {
+                            if self
+                                .policy
+                                .ports
+                                .get(&a.operation)
+                                .is_some_and(|p| matches!(p.kind, Kind::Select { .. }))
+                            {
+                                self.picker_handlers.insert(event.action.clone());
+                            }
+                            if self
+                                .policy
+                                .ports
+                                .get(&a.operation)
+                                .is_some_and(|p| matches!(p.kind, Kind::Save))
+                                && !matches!(event.arguments.as_slice(), [v] if v.ty == event.payload &&
+                                    matches!(&v.kind,ExprKind::Source(SourceRef::Interaction{event}) if event == &format!("activation:{}",a.operation)))
+                            {
+                                return Err(err(
+                                    "TRANSFER_ACTIVATION",
+                                    "save requires the exact activation outcome argument",
+                                )
+                                .at_span(event.span));
+                            }
                             let result =
                                 self.operation(&a.operation, &a.argument, &trigger, true)?;
                             trigger.extend(result.clone());
@@ -495,6 +579,7 @@ pub(super) fn analyze(
     sites: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Vec<Sink>, Diagnostic> {
     let mut a = Analysis {
+        picker_handlers: Inputs::new(),
         ir,
         policy,
         plan,

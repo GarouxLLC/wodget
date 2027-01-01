@@ -255,6 +255,14 @@ fn editor_completes_qualified_types_in_partial_declarations() {
         .map(|item| item.label)
         .collect();
     assert_eq!(labels, ["file"]);
+    let mut full = WorkspaceSnapshot::new();
+    full.set_file("app.wodget", format!("{source}file; }} }}"))
+        .unwrap();
+    let help = IdeEngine::new(full)
+        .hover("app.wodget", 1, source.len() + 2)
+        .unwrap();
+    assert_eq!(help.ty.as_deref(), Some("local::file"));
+    assert!(help.contents.contains("transfer-requirements"));
     let mut snapshot = WorkspaceSnapshot::new();
     let partial = format!("{source}up");
     snapshot.set_file("app.wodget", &partial).unwrap();

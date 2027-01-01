@@ -14,7 +14,7 @@ installation or change to the default compiler is implied.
    scalar route fields, and a result record containing only `id:text`.
    It rejects mixed read, save and unrelated network operations.
 2. Use `pins.assets(&image)` for the shell and exact CSP. Serve that policy
-   before scripts, pin the image, ABI 5 helper and assets independently, and
+   before scripts, pin the image, ABI 7 helper and assets independently, and
    install with the [trusted loader](../crates/transfer-runtime/assets/bootstrap.mjs).
    Only the network shell includes the [Fetch adapter](../crates/transfer-runtime/assets/transport.mjs).
    Its connect policy adds the exact reviewed HTTPS origins to the existing
@@ -90,5 +90,6 @@ both protocols on all five projection paths and negative transitions.
 The [loopback fixture](../crates/transfer-runtime/tests/common/https.rs)
 uses ephemeral TLS keys and synthetic bytes in Chromium on WebStatic.
 The test browser trusts only the additional ephemeral key for that run.
-T4 still requires actual signer and provider interchange, T5 broader
-lifecycle evidence, and T6 the browser and tooling matrix.
+[T4](t4-provider-interchange.md) adds local provider interchange with
+independent signing and storage implementations. [T5–T7](t5-t7-transfer.md) cover lifecycle evidence, the browser and
+tooling matrix and explicit composition with local operations.

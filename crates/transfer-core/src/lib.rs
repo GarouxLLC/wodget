@@ -358,7 +358,6 @@ impl Broker {
                 .picker
                 .as_ref()
                 .is_some_and(|p| p.until <= self.clock.monotonic)
-            || self.saves.values().any(|s| s.until <= self.clock.monotonic)
             || self.actions.values().any(|a| a.expired(self.clock))
     }
 
@@ -399,10 +398,18 @@ impl Broker {
 
     /// Earliest monotonic wake after draining. Also poll on wall-clock changes.
     pub fn deadline_seconds(&self) -> Option<u64> {
+        self.saves
+            .values()
+            .map(|s| s.until)
+            .chain(self.execution_deadline())
+            .min()
+    }
+    /// Object URL maintenance cannot invalidate an independent render or
+    /// swallow an in-time reply. Expired URLs remain charged until polled.
+    pub fn execution_deadline(&self) -> Option<u64> {
         self.picker
             .iter()
             .map(|p| p.until)
-            .chain(self.saves.values().map(|s| s.until))
             .chain(self.actions.values().map(Execution::deadline))
             .chain(self.jobs.values().filter_map(Job::deadline))
             .min()
@@ -417,15 +424,15 @@ impl Broker {
         {
             return Ok(Some(self.expire_picker()));
         }
+        if let Some(delta) = self.poll_execution()? {
+            return Ok(Some(delta));
+        }
         if let Some((&t, _)) = self
             .saves
             .iter()
             .find(|(t, s)| !self.actors[&t.owner].live || s.until <= now.monotonic)
         {
             return Ok(Some(self.expire_save(t)));
-        }
-        if let Some(delta) = self.poll_execution()? {
-            return Ok(Some(delta));
         }
         if let Some((&file, held)) = self.files.iter_mut().find(|(file, h)| {
             h.state == FileState::Retiring && !self.jobs.values().any(|j| j.file == Some(**file))

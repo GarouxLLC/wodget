@@ -1,0 +1,27 @@
+app "Local notes" {
+  layout workspace;
+  type NoteText=text {max_utf8_bytes:65536;max_utf16_units:65536;};
+  record Save { name:text; content:NoteText; }
+  record Requested { requested:bool; }
+  capability save_note mutation(Save) -> Requested;
+  actor main {
+    uses save_note;
+    state message:text="Export a note";
+    state note:NoteText="Local note";
+    action saved(result:outcome<Requested>){
+      match(result){
+        Returned(info)=>{set message="Save requested";}
+        Failed(problem)=>{set message="Save failed";}
+        Cancelled=>{set message="Cancelled";}
+        Unknown(receipt)=>{set message="Unknown";}
+      }
+    }
+    view {
+      <div>
+        <button type="button" activate:click={save_note(Save{name:"note.txt",content:note})} on:activation={saved(event)}>Save</button>
+        <p role="status">{message}</p>
+        <p>{note}</p>
+      </div>
+    }
+  }
+}

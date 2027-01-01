@@ -337,7 +337,7 @@ fn returned_payload_reaches_checked_tail_only_after_ack() {
                 if upload {
                     "a.pdf\nreceipt"
                 } else {
-                    "Select local notes\nbody"
+                    "Read complete\nbody"
                 }
             );
         }

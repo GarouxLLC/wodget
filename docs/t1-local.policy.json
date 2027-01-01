@@ -35,6 +35,7 @@
     },
     "Row": {
       "file": "local::file",
+      "selection_id": "text",
       "name": "text"
     },
     "Save": {

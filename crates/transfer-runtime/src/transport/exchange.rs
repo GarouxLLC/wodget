@@ -200,9 +200,33 @@ impl Exchange {
     fn request(&self, rt: &Session, t: Ticket, held: &[Physical]) -> Option<(Request, Authority)> {
         let plan = rt.program.transport.as_ref()?;
         let saved = rt.saved.as_ref()?;
-        let route = plan.routes.get(&saved.operation)?.get(self.index)?;
         let slot = held.iter().position(|p| p.file == saved.file)?;
         let physical = &held[slot];
+        if plan.local && rt.program.read.as_ref() == Some(&saved.operation) {
+            if !saved.arguments.is_empty() || physical.bytes > 65536 {
+                return None;
+            }
+            return Some((
+                Request {
+                    url: String::new(),
+                    method: "READ",
+                    credentials: "omit",
+                    headers: BTreeMap::new(),
+                    file: Some(slot),
+                    metadata: None,
+                    limit: physical.bytes,
+                    discard: false,
+                    statuses: vec![],
+                },
+                Authority {
+                    request_bytes: 0,
+                    plan: plan.digest,
+                    step: plan.digest,
+                    context: digest(&saved.arguments),
+                },
+            ));
+        }
+        let route = plan.routes.get(&saved.operation)?.get(self.index)?;
         let put = route.kind == Kind::Put;
         let file = matches!(route.kind, Kind::Direct | Kind::Put);
         let url = match route.kind {
@@ -309,6 +333,46 @@ impl Exchange {
         self.grant = None;
         self.issued = Some(command.ticket);
         Ok((Turn::plain(issued), Some(request)))
+    }
+
+    pub fn read_reply(
+        &mut self,
+        rt: &mut Session,
+        t: Ticket,
+        now: Clock,
+        raw: &[u8],
+        held: &[Physical],
+    ) -> Result<Turn> {
+        let saved = rt.saved.as_ref().ok_or(Error::Stale)?;
+        if self.issued != Some(t)
+            || !rt.program.transport.as_ref().is_some_and(|p| p.local)
+            || rt.program.read.as_ref() != Some(&saved.operation)
+        {
+            return Err(Error::Stale);
+        }
+        let expected = held
+            .iter()
+            .find(|p| p.file == saved.file)
+            .ok_or(Error::Stale)?
+            .bytes;
+        let text = crate::local::decode(raw, expected);
+        let reply = match text {
+            Some(value) => Reply::Success {
+                status: 0,
+                bytes: expected,
+                evidence: Evidence::Text {
+                    utf8: value.len() as u32,
+                    utf16: value.encode_utf16().count() as u32,
+                },
+            },
+            None => Reply::Malformed,
+        };
+        let delta = rt.apply(now, Event::Reply(t, reply))?;
+        self.issued = None;
+        if matches!(delta.observation, Some(Observation::Settling(_))) {
+            rt.response = text.map(|value| Value::Text(value.to_owned()));
+        }
+        Ok(Turn::plain(delta))
     }
 
     pub fn reply(

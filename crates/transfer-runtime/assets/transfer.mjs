@@ -1,5 +1,7 @@
 // Classic script so the SRI-checked element owns its exact installer.
 (()=>{
+const createLocal = document.currentScript.createLocal;
+delete document.currentScript.createLocal;
 const createTransport = document.currentScript.createTransport;
 delete document.currentScript.createTransport;
 const nativePicker = document.currentScript.createPicker;
@@ -23,7 +25,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   pins = JSON.parse(decode.decode(init));
   await Promise.all([pinned(module,pins.module),pinned(image,pins.image)]);
   const {instance:{exports:w}} = await WebAssembly.instantiate(module,{});
-  if (w.transfer_version() !== 5) deny();
+  if (w.transfer_version() !== 7) deny();
   function write(bytes, rest) {
     const n = bytes.length + (rest?.length || 0);
     const p = w.transfer_buffer(n);
@@ -47,9 +49,18 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
 
   const steps = new WeakMap();
   const files = [];
-  const io = createTransport?.(files, (step, status, body) => {
-    if (live && !closed) turn({op:"NetworkReply", status, body}, step);
+  let outstanding, retiring = false;
+  const local = createLocal?.(files, (step, bytes) => {
+    if (step !== outstanding || !live || closed) return;
+    outstanding = undefined;
+    turn({op:"ReadReply",bytes}, step);
   });
+  const network = createTransport?.(files, (step, status, body) => {
+    if (step !== outstanding || !live || closed) return;
+    outstanding = undefined;
+    turn({op:"NetworkReply", status, body}, step);
+  });
+  const io = local || network;
   let ui, config, offered;
   let live = false, closed = false, busy = false, picking = null;
   let sequence = 0, timer, adoptedAt = Infinity;
@@ -58,7 +69,8 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     if (closed && !["Poll","Dropped","Aborted"].includes(message.op)) deny();
     const previous = step === undefined ? 0n : steps.get(step);
     if (previous === undefined) deny();
-    write(encode.encode(JSON.stringify(message)));
+    if (message.op === "ReadReply") write(Uint8Array.of(0), message.bytes);
+    else write(encode.encode(JSON.stringify(message)));
     const epoch = Math.floor(Date.now() / 1000);
     const n = w.transfer_step(BigInt(Math.floor(performance.now() / 1000)), previous,
       Number.isSafeInteger(epoch) && epoch > 0 ? BigInt(epoch) : 0n);
@@ -71,15 +83,29 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
       offered.length = 0;
     }
     live = result.live;
+    if (result.closed && !closed && message.op !== "Close" && config) retiring = true;
     closed = result.closed;
     if (closed || ["candidate", "cancelled", "failed"].includes(result.status)) picking = null;
     if (result.cursor) steps.set(result, BigInt(result.cursor));
     delete result.cursor;
+    const download = result.export;
+    delete result.export;
+    if (download) {
+      const requested = local.save(download);
+      return send({op:"SaveIssued",serial:download.serial,requested});
+    }
+    if (result.revoke !== null) local.revoke(result.revoke);
+    delete result.revoke;
     const request = result.dispatch;
     delete result.dispatch;
-    if (request) io.issue(request, result);
+    if (request) {
+      outstanding = result;
+      (request.method === "READ" ? local : network).issue(request, result);
+    }
     if (result.abort) {
-      io.abort();
+      outstanding = undefined;
+      local?.abort();
+      network?.abort();
       send({op:"Aborted"});
     }
     clearTimeout(timer);
@@ -106,9 +132,13 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     } catch {
       // Failure after entering apply is partial, even with zero reported patches.
     }
+    let acknowledged = false;
     try {
       const ack = send({op:"Ack", key, result, applied});
-      if (turn.evidence) {
+      acknowledged = ack.status === "finished";
+      // A rejected terminal frame is followed by the single recovery
+      // observation. Do not publish two terminal notifications.
+      if (turn.evidence && (turn.phase === "save" || (!ack.closed && ack.status !== "recovering"))) {
         ack.evidence = turn.evidence;
         ack.phase = turn.phase;
       }
@@ -119,7 +149,10 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
       else tx?.rollback?.();
       return ack;
     } catch (error) {
-      if (turn.evidence) notices.push({phase:turn.phase, evidence:turn.evidence, status:"retired"});
+      if (config && !closed) retiring = true;
+      // An outstanding recovery still owns the observation. Closing will
+      // drain it through retirement even if the rollback hook threw.
+      if (turn.evidence && (turn.phase === "save" || acknowledged)) notices.push({phase:turn.phase, evidence:turn.evidence, status:"retired"});
       if (!closed) send({op:"Close"});
       throw error;
     }
@@ -136,7 +169,9 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
           if (next.dropIndex >= files.length) deny();
           files.splice(next.dropIndex, 1);
         }
-        send({op:"Dropped"});
+        const receipt = send({op:"Dropped"}).cleanup;
+        if (receipt.held !== files.length) deny();
+        next.cleanup = {physical:files.length, idle:receipt.idle};
       }
       advance(next, true);
     }
@@ -149,17 +184,35 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     try {
       // Reconcile once from the final state, after all physical drops.
       const snapshot = drain();
-      if (!closed) ui?.update(snapshot, notices);
+      if (!closed) ui?.update(snapshot, notices, !!outstanding);
     } finally {
       try {
         if (closed) {
           ui?.destroy();
           files.length = 0;
+          local?.close();
+          if (retiring && root.isConnected) {
+            retiring = false;
+            const alert = document.createElement("p");
+            alert.setAttribute("role", "alert");
+            alert.textContent = "The view could not be updated. Check the result before trying again.";
+            const restart = document.createElement("button");
+            restart.type = "button";
+            restart.textContent = "Reload view";
+            restart.addEventListener("click", e => {
+              if (e.isTrusted && restart.parentNode === root) {
+                if (render.remount) render.remount();
+                else location.reload();
+              }
+            });
+            root.replaceChildren(alert, restart);
+            restart.focus();
+          }
         }
         for (const notice of notices.splice(0)) {
           try {
             if (config) {
-              const {selected, config: settings, capacity, follow, uploads, ...summary} = notice;
+              const {announcement, selected, config: settings, capacity, follow, uploads, canSave, ...summary} = notice;
               if (!io && steps.has(notice)) steps.set(summary, steps.get(notice));
               // A rejected observer promise must never expose the original
               // exception through unhandledrejection or delay the gesture.
@@ -200,7 +253,9 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     if (busy || closed || (!live && message.op !== "Mount" && message.op !== "Close")) deny();
     busy = true;
     try {
-      if (message.op !== "NetworkReply") drain();
+      // Rust arbitrates a deadline against the matching reply atomically.
+      // Polling first would retire the ticket and then deliver a stale reply.
+      if (message.op !== "Close" && message.op !== "NetworkReply" && message.op !== "ReadReply") drain();
       return advance(send(message, step));
     } finally {
       finishTurn();
@@ -237,6 +292,15 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     claim(event, owner);
     turn({op:"Upload", action});
   }
+  function save(event, owner) {
+    claim(event, owner);
+    turn({op:"Save",serial:++sequence,active:navigator.userActivation.isActive,trusted:event.isTrusted});
+  }
+  function cancelTransfer(event, owner) {
+    if (!outstanding) return;
+    claim(event, owner);
+    turn({op:"Cancel"}, outstanding);
+  }
   function open(event, owner) {
     claim(event, owner);
     const result = turn({op:"Pick", serial:++sequence, trusted:true, active:true});
@@ -271,7 +335,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
       if (result.live) {
         try {
           if (config) {
-            ui = nativePicker(root, config, open, remove, close, upload);
+            ui = nativePicker(root, config, open, remove, close, upload, cancelTransfer, save);
             ui.update(result, []);
           }
           adoptedAt = performance.now();

@@ -1,0 +1,65 @@
+app "Local notes" {
+  layout workspace;
+  type NoteText=text {max_utf8_bytes:65536;max_utf16_units:65536;};
+  record PickOptions { multiple:bool; }
+  record Row { file:local::file; name:text; selection_id:text; }
+  record Empty {}
+  capability choose_notes mutation(PickOptions) -> list<Row>;
+  capability read_note mutation(local::file) -> NoteText;
+  capability release_note mutation(local::file) -> Empty;
+  actor main {
+    uses choose_notes,read_note,release_note;
+    state rows:list<Row>=[];
+    state before_release:list<Row>=[];
+    state note:NoteText="";
+    state message:text="Select local notes";
+    action picked(result:outcome<list<Row>>) {
+      match(result) {
+        Returned(items)=>{set rows=items; set before_release=[];}
+        Failed(problem)=>{set message="Selection failed";}
+        Cancelled=>{set message="Cancelled";}
+        Unknown(receipt)=>{set message="Unknown";}
+      }
+    }
+    action read_first() concurrency drop lifetime actor {
+      match(find(rows,row=>true)){
+        None=>{set message="Choose a note";}
+        Some(row)=>{
+          await settled result=read_note(row.file);
+          match(result){
+            Returned(body)=>{set note=body; set message="Read complete";}
+            Failed(problem)=>{set message="Read failed";}
+            Cancelled=>{set message="Cancelled";}
+            Unknown(receipt)=>{set message="Unknown";}
+          }
+        }
+      }
+    }
+    action discard() concurrency drop lifetime actor {
+      match(find(rows,row=>true)){
+        None=>{set message="Choose a note";}
+        Some(row)=>{
+          set before_release=rows;
+          set rows=filter(rows,r=>r.selection_id!=row.selection_id);
+          await settled released=release_note(row.file);
+          match(released){
+            Returned(info)=>{set message="File released";}
+            Failed(problem)=>{set rows=before_release; set message="Release failed";}
+            Cancelled=>{set rows=before_release; set message="Cancelled";}
+            Unknown(receipt)=>{set message="Check selection";}
+          }
+          set before_release=[];
+        }
+      }
+    }
+    view {
+      <div>
+        <button type="button" activate:click={choose_notes(PickOptions{multiple:true})} on:activation={picked(event)}>Choose</button>
+        <button type="button" on:click={read_first()}>Read first</button>
+        <button type="button" on:click={discard()}>Release first</button>
+        <p role="status">{message}</p>
+        <p>{note}</p>
+      </div>
+    }
+  }
+}

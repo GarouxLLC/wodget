@@ -97,6 +97,12 @@ attachment listing for the lifetime of a published attachment. An expired grant 
 
 ### T4 · S3 reference binding
 
+The [local T4 fixture](t4-provider-interchange.md) exercises this binding
+with the two-capability upload example and a single synthetic record.
+The fixture's confirmation and status checks run inside the application
+service. D1 adds the user-facing status and recovery operations and
+durable attachment history.
+
 - Use an AWS SDK server-side presigner for **PutObject** with an exact
   regional endpoint, unique server-generated staging key and short lifetime.
   Keep AWS credentials on the server. Scope the signing principal to the

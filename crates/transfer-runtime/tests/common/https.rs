@@ -25,13 +25,14 @@ pub struct Fixture {
     app: String,
     storage: String,
     delegated: bool,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
     log: Log,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.drain();
     }
 }
 
@@ -55,6 +56,7 @@ impl Fixture {
             app: format!("https://{}", app.local_addr().unwrap()),
             storage: format!("https://{}", store.local_addr().unwrap()),
             delegated,
+            workers: Mutex::default(),
             log: Log::default(),
             stop: Arc::default(),
         };
@@ -66,18 +68,23 @@ impl Fixture {
                 config.clone(),
                 fx.storage.clone(),
             );
-            thread::spawn(move || {
+            fx.workers.lock().unwrap().push(thread::spawn(move || {
+                let mut jobs = Vec::new();
                 while !stop.load(std::sync::atomic::Ordering::Acquire) {
                     if let Ok((tcp, _)) = listener.accept() {
                         let (log, config, origin) = (log.clone(), config.clone(), origin.clone());
-                        thread::spawn(move || {
+                        assert!(jobs.len() < 64);
+                        jobs.push(thread::spawn(move || {
                             let _ = serve(tcp, storage, config, origin, log);
-                        });
+                        }));
                     } else {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
-            });
+                for job in jobs {
+                    job.join().unwrap();
+                }
+            }));
         }
         fx
     }
@@ -92,7 +99,32 @@ impl Fixture {
             .replace("https://app.example.invalid", &self.app)
             .replace("https://objects.example.invalid", &self.storage)
     }
+    fn drain(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let workers = std::mem::take(&mut *self.workers.lock().unwrap());
+        for worker in workers {
+            while !worker.is_finished() && std::time::Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !std::thread::panicking() {
+                assert!(worker.is_finished(), "HTTPS shutdown timeout");
+                worker.join().unwrap();
+            }
+        }
+    }
+    pub fn check_text(&self) {
+        self.drain();
+        let log = self.log.lock().unwrap();
+        let [r] = &log[..] else {
+            panic!("expected one upload")
+        };
+        assert!(!r.storage && r.line == "POST /documents/upload?document_id=document-17 HTTP/1.1");
+        assert_eq!(r.headers["content-type"], "text/plain");
+        assert_eq!(r.body, "\u{feff}first\r\nsecond 🌊\n".as_bytes());
+    }
     pub fn check(&self) {
+        self.drain();
         let log = self.log.lock().unwrap();
         assert_eq!(log.len(), if self.delegated { 3 } else { 1 });
         for r in log.iter() {
@@ -111,14 +143,14 @@ impl Fixture {
                 "POST /documents/prepare?document_id=document-17 HTTP/1.1"
             );
             let p: Value = serde_json::from_slice(&prepare.body).unwrap();
-            assert!(p["request_id"].is_string());
+            assert_eq!(p["request_id"], "request-1-0-1");
             assert_eq!(
                 p,
                 json!({"request_id":p["request_id"],"size":4,"purpose":"review","media_type":"application/pdf"})
             );
-            assert_eq!(
-                put.line,
-                "PUT /staging/obj-1?opaque=synthetic%2Fkey&n=1 HTTP/1.1"
+            assert!(
+                put.line == "PUT /staging/obj-1?opaque=synthetic%2Fkey&n=1 HTTP/1.1",
+                "unexpected staging target"
             );
             assert_eq!(put.headers["if-none-match"], "*");
             assert_eq!(confirm.line, "POST /documents/confirm HTTP/1.1");
@@ -148,6 +180,7 @@ fn serve(
     log: Log,
 ) -> io::Result<()> {
     tcp.set_nonblocking(false)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut s = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
     let mut reader = BufReader::new(&mut s);

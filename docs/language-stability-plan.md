@@ -21,8 +21,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — T4 exercises [T3 transport](t3-transport.md)
-against interchangeable local providers and independent signers.
+**Next on integration** — T5 exercises cancellation, uncertainty,
+teardown and recovery using [T4's local providers](t4-provider-interchange.md).
 Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
 C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
@@ -237,7 +237,7 @@ See the [implementation spec](file-binary-transfer-spec.md) and
   destination, credential policy, disclosure and control dependency, including
   hidden adapter steps. Reject unmodeled paths and automatic effects from
   picker delivery. Derive diagnostics and operator reports from the same plan.
-  Unmodeled compositions fail closed. Installation and dispatch remain pending.
+  Unmodeled compositions fail closed. The paired profile handles installation and dispatch.
 - [x] **T1.3 · Ownership and dispatch.** The [Rust core](../crates/transfer-core/src/lib.rs)
   implements both [state machines](t1-transfer-lifecycle.md), private attempt
   authority, accounting, revocation and bounded cleanup. [Decision traces](../crates/transfer-core/tests/lifecycle.rs)
@@ -277,24 +277,80 @@ See the [implementation spec](file-binary-transfer-spec.md) and
     remaining count and byte capacity, including recovery at full capacity.
     Exercise trusted pointer and keyboard input during streaming and delayed
     adoption, then require a fresh gesture after adoption or fallback.
-- [x] **T3 · Binary transport.** [Reviewed network packages](t3-transport.md)
+- [ ] **T3 · Binary transport.** [Reviewed network packages](t3-transport.md)
   bind a committed action to one file and either direct POST or bounded
   prepare, PUT and confirm. Keep descriptors private. Check both protocols
   on five Rust projection paths and in WebStatic Chromium over loopback TLS.
   Reject unsupported input types and malformed result shapes, enforce public
   ID and URL limits, and serialize selection during the upload.
-- [ ] **T4 · Integration evidence.** Run A1 against local direct HTTP and
-  S3-compatible adapters with identical author source. Verify actual bytes,
-  routes and disclosures. Keep signing and object semantics provider-owned.
-- [ ] **T5 · Effect safety.** Check dispatch count, cancellation, timeout,
+- [x] **T4 · Integration evidence.** [A1 transport evidence](t4-provider-interchange.md)
+  covers direct HTTP, S3-compatible storage and a second signed PUT service
+  with identical author source. Compare bytes, routes, disclosures and public
+  outcomes across the five paired paths in Chromium. Keep signing and object semantics provider-owned.
+  - [x] **T4.1 · Complete request evidence.** Reject duplicate JSON fields,
+    unauthorized headers and mismatched preflight targets. Mutate each
+    independently and check that no additional disclosure is accepted.
+  - [x] **T4.2 · Selection isolation.** Count every request start from
+    selection through the trusted Upload event, including asset fetches
+    and delayed starts. Keep only bounded, sanitized evidence.
+  - [x] **T4.3 · Public projections and disposal.** Check observer and text
+    shapes at delivery, reject unexpected fields and binary values, require
+    one physical drop and check post-acknowledgement resource counts.
+- [x] **T5 · Effect safety.** [Effect traces](t5-t7-transfer.md#t5--effects-and-recovery)
+  check dispatch count, cancellation, timeout,
   uncertainty, rollback, late events, teardown and recovery after a failed
   view. Leave durable resolution and retry decisions to D1.
-- [ ] **T6 · Conformance and tooling.** Run A1–A9 across retained backends,
-  including SSR/hydration where supported. Cover LSP, MCP, CLI, flow reports,
-  browser evidence, migration and rollback. Update L3, S1, C2/C3 and B2.
-- [ ] **T7 · Independent local operations.** Admit bounded UTF-8 reading and
+- [x] **T6 · Conformance and tooling.** [A1–A9](t5-t7-transfer.md#evidence-map)
+  distinguish the paired evaluator, browser projections and shipping paths.
+  Maintain LSP, MCP, CLI, flow review and migration guidance. Require
+  explicit Chromium runs with shutdown and independent request evidence.
+  Shipping actors and general streaming SSR remain separate deployment gates.
+- [x] **T7 · Independent local operations.** [Reviewed local profiles](t5-t7-transfer.md#t7--independent-local-operations)
+  admit bounded UTF-8 reading and
   user-activated export separately. Check provenance through derived text and
   ordinary network calls. An upload-only deployment gains neither permission.
+
+### Transfer remediation after full-family review
+
+The full-family review reopened T1.2–T1.4, T2, T4, T5 and T7, with T6
+still open. The following remediation tasks track the resulting 15 findings.
+[Regression requirements](t5-t7-transfer.md#full-family-regression-requirements)
+define the acceptance checks. The independent follow-up review added
+retention and release flow controls, release rollback, stricter projection
+checks, keyboard remount, cancellation reuse and combined request counting.
+
+- [x] **T5.1** (1, 3) Preserve live events across URL cleanup. Retire before
+  polling and test simultaneous deadlines and owner loss.
+- [x] **T5.2** (4, 5) Publish each terminal result once across frameless
+  failures, rejected views, recovery and retirement, including save.
+- [x] **T7.1** (2) Reconcile expired save acknowledgements with physical
+  revocation and URL capacity. Exercise delayed and duplicate replies.
+- [x] **T1.5** (6, 7) Check save activation types and require review of
+  native displays, announcements and cancellation-dependent protocol steps.
+- [x] **T2.4** (8, 9) Restore focused remount and committed status feedback
+  for all native profiles. Test rejection and keyboard recovery.
+- [x] **T7.2** (10, 15) Preserve surviving identities on release and run
+  combined local and network cases with independent request counts.
+- [x] **T4.4** (11, 12) Sanitize network evidence, validate correlation
+  independently and observe starts through trusted activation.
+- [x] **T4.5** (13, 14) Validate frames before delivery, measure physical
+  disposal and abort and exercise delayed callbacks and reuse.
+- [x] **T6.1** (15) Separate core, paired, browser and shipping evidence,
+  bound teardown and add an explicit CI gate for the isolated suites.
+
+**Paired-profile closeout.** The final Windows Chromium runs passed all
+eight explicit runtime browser tests, all five projections, the 30
+provider success cases and 88 failure cases, including teardown. The
+[validation record](t5-t7-transfer.md#evidence-map) separates the local
+results from remote CI and release qualification. This closes the nine
+remediation tasks for the opt-in profile. Ordinary backend emission,
+general SSR, B3 and the D3 release demonstration remain open.
+
+**Release handoff.** [Transfer evidence](t5-t7-transfer.md) contributes
+to L3 and B2 for the paired profile. S1 tracks the B24 inventory and the
+nine assurance targets. C2/C3 include the keyboard and editor cases.
+Shipping admission, human review, B3 browser coverage, D1 reconciliation
+and the D3–D4 demonstration remain separate gates.
 
 ## D. Wodget reference application
 

@@ -262,10 +262,14 @@ const fn assessment_for(id: &str) -> Assessment {
         ),
         b"B24" => assessment!(
             Device,
-            "Public clipboard/print activation; shared-document rejects print",
+            "Clipboard/print activation and opt-in paired transfer operations",
             PlannedStrictExclusion("whole-page print in every strict target"),
-            "activation services",
-            ["tests/uix_activation.rs"]
+            "activation and paired transfer services",
+            [
+                "tests/uix_activation.rs",
+                "tests/transfer_admission.rs",
+                "crates/transfer-runtime/tests/browser.rs"
+            ]
         ),
         b"B25" => assessment!(
             Navigation,
@@ -385,7 +389,7 @@ boundaries! {
     "B21", "native editor and clipboard paste", ["src/backends/web/document_editor.rs", "src/backends/wasm/dom_shell/documents.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
     "B22", "document reader and links", ["src/backends/web/host_adapters.rs", "src/backends/web/assets.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
     "B23", "document codec and retention", ["src/runtime/documents.rs", "src/runtime/document_wire.rs"], [A], [Local,Request,Result,Cleanup], ["BC06","BC09"];
-    "B24", "app clipboard and print", ["src/backends/web/activation.rs", "src/backends/web/host_adapters.rs", "src/backends/web/embed.rs"], [A], [Request,Result,Present], ["BC09"];
+    "B24", "app activation and paired file transfer", ["src/backends/web/activation.rs", "src/backends/web/host_adapters.rs", "src/backends/web/embed.rs", "crates/transfer-runtime/src/abi.rs", "crates/transfer-runtime/src/local.rs", "crates/transfer-runtime/src/transport/exchange.rs"], [A], [Input,Local,Request,Result,Present,Cleanup], ["BC09"];
     "B25", "navigation", ["src/backends/web/navigation_runtime.rs", "src/backends/web/dom.rs", "src/backends/web/services.rs"], [A,C], [Request,Result,Observe,Control], ["BC10"];
     "B26", "history initialization and guards", ["src/backends/web/navigation_runtime.rs", "src/backends/web/services.rs"], [C,A], [Request,Observe,Input,Control], ["BC04","BC10"];
     "B27", "timers and clocks", ["src/backends/web/timers.rs", "src/backends/web/countdown.rs", "src/backends/web/services.rs"], [A], [Request,Input,Observe,Cleanup], ["BC07"];

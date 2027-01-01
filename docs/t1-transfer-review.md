@@ -62,6 +62,14 @@ Deployment must authenticate its inputs.
 
 ## Reading flows
 
+Review the native host as well as the authored view. The selection,
+capacity, controls and announcement sinks cover implicit filename and
+size display, picker delivery and the control effects of retaining and
+releasing rows. A cancellation can also suppress steps inside a delegated
+operation. Include those edges when reviewing PUT and confirmation.
+For paired saves, pass the unmodified activation outcome to the handler.
+Earlier approvals missing these edges require a new review.
+
 The [analysis](../src/language/transfer/flow.rs) walks resolved dependencies
 backwards, tracking payload and control separately through local bindings,
 state assignments, action results, pending flags and view events. It stops at
