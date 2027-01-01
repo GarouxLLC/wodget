@@ -49,7 +49,14 @@ pub(crate) fn focusable_view(binding: &crate::providers::Binding, kind: Operatio
         && binding.path.is_empty()
         && matches!(
             binding.adapter.as_deref(),
-            Some("canvas_points" | "canvas_board" | "force_graph" | "tile_map" | "document_editor",)
+            Some(
+                "canvas_points"
+                    | "canvas_board"
+                    | "force_graph"
+                    | "tile_map"
+                    | "document_editor"
+                    | "document_preview",
+            )
         )
 }
 
@@ -155,6 +162,7 @@ pub(crate) fn validate(
     // The closed registry and this exhaustive dispatch must change together.
     // Individual signature/effect validators remain the authority boundary.
     match binding.adapter.as_deref().and_then(H::parse) {
+        Some(H::DocumentPreview) => return super::document_preview::admit(program, op, binding),
         Some(H::DocumentEditor) => {
             return super::document_editor::admit(program, op, binding);
         }

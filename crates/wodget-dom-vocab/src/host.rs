@@ -17,11 +17,11 @@ pub fn host_replay(adapter: &str) -> Option<HostReplay> {
     Some(match adapter {
         "history_watch" => HostReplay::History,
         "session_info" => HostReplay::Session,
-        "document_editor" | "clipboard_write" | "print_page" | "focus" | "scroll_to"
-        | "shortcut" | "visibility" | "session_end" | "relative_clock" | "navigation_guard"
-        | "external_open" | "preference_read" | "preference_write" | "timer_once"
-        | "timer_countdown" | "history_push" | "history_replace" | "canvas_points"
-        | "canvas_board" | "force_graph" | "tile_map" => HostReplay::Never,
+        "document_preview" | "document_editor" | "clipboard_write" | "print_page" | "focus"
+        | "scroll_to" | "shortcut" | "visibility" | "session_end" | "relative_clock"
+        | "navigation_guard" | "external_open" | "preference_read" | "preference_write"
+        | "timer_once" | "timer_countdown" | "history_push" | "history_replace"
+        | "canvas_points" | "canvas_board" | "force_graph" | "tile_map" => HostReplay::Never,
         _ => return None,
     })
 }

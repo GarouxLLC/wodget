@@ -1277,6 +1277,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "transfer-core"
+version = "0.1.0"
+
+[[package]]
 name = "wodget"
 version = "0.3.0"
 dependencies = [
@@ -1298,6 +1302,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "transfer-core",
  "wasmparser",
  "wodget-dom-vocab",
 ]

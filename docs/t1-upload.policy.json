@@ -1,0 +1,47 @@
+{
+  "schema_version": 4,
+  "actor": "main",
+  "purpose": "review",
+  "ports": {
+    "choose_file": {
+      "input": "PickOptions",
+      "output": "SelectedFile",
+      "kind": {
+        "select": {
+          "file": "file",
+          "multiple": false
+        }
+      }
+    },
+    "upload_document": {
+      "input": "UploadRequest",
+      "output": "UploadResult",
+      "kind": {
+        "upload": {
+          "file": "file",
+          "send_name": false
+        }
+      }
+    }
+  },
+  "records": {
+    "PickOptions": {
+      "multiple": "bool"
+    },
+    "SelectedFile": {
+      "file": "local::file",
+      "name": "text",
+      "size": "number",
+      "media_type": "text"
+    },
+    "UploadRequest": {
+      "file": "local::file",
+      "document_id": "text"
+    },
+    "UploadResult": {
+      "id": "text"
+    }
+  },
+  "scalars": {},
+  "unions": {}
+}

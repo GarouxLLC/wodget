@@ -1,0 +1,7 @@
+.wodget-picker { font: inherit; display: grid; gap: .75rem; max-inline-size: 48rem; }
+.wodget-picker button { font: inherit; min-block-size: 2.75rem; padding: .5rem 1rem; }
+.wodget-picker button:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; }
+.wodget-picker li { overflow-wrap: anywhere; margin-block: .5rem; }
+.wodget-picker li button { margin-inline-start: .75rem; }
+.wodget-picker [role=status] { min-block-size: 1.5em; }
+.wodget-picker [hidden] { display: none; }

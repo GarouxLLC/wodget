@@ -1,0 +1,50 @@
+app "Upload syntax trial" {
+  layout workspace;
+  record PickOptions { multiple:bool; }
+  record SelectedFile { file:local::file; name:text; size:number; media_type:text; }
+  record UploadRequest { file:local::file; document_id:text; }
+  record UploadResult { id:text; }
+
+  capability choose_file mutation(PickOptions) -> SelectedFile;
+  capability upload_document mutation(UploadRequest) -> UploadResult;
+
+  actor main {
+    uses choose_file,upload_document;
+    state selection:option<SelectedFile>=null;
+    state message:text="Choose a file";
+
+    action picked(result:outcome<SelectedFile>) {
+      match(result) {
+        Returned(item)=>{set selection=item; set message="Ready";}
+        Failed(problem)=>{set message="Selection failed";}
+        Cancelled=>{set message="Selection cancelled";}
+        Unknown(receipt)=>{set message="Check selection";}
+      }
+    }
+
+    action send() concurrency drop lifetime actor {
+      match(selection) {
+        None=>{set message="Choose a file";}
+        Some(item)=>{
+          await settled result=upload_document(UploadRequest{file:item.file,document_id:"document-17"});
+          match(result) {
+            Returned(upload)=>{set message=upload.id;}
+            Failed(problem)=>{set message="Upload refused";}
+            Cancelled=>{set message="Upload cancelled";}
+            Unknown(receipt)=>{set message="Upload outcome uncertain";}
+          }
+        }
+      }
+    }
+
+    view {
+      <div>
+        <button type="button" disabled={send.pending} activate:click={choose_file(PickOptions{multiple:false})}
+                on:activation={picked(event)}>Choose file</button>
+        <p>{match(selection){Some(item)=>item.name; None=>"No file selected";}}</p>
+        <button type="button" disabled={send.pending || !has_value(selection)} on:click={send()}>Upload</button>
+        <p role="status">{message}</p>
+      </div>
+    }
+  }
+}

@@ -247,7 +247,17 @@ pub fn tool_definitions(enable_browser_preview: bool) -> Vec<Value> {
                 "properties": {
                     "policy": { "type": "string", "description": "Optional workspace-relative policy JSON path or inline JSON." },
                     "operation": { "type": "string", "description": "Optional operation name filter (expands full input/output schemas)." },
-                    "adapter": { "type": "string", "description": "Optional host adapter name filter." }
+                    "adapter": { "type": "string", "description": "Optional host adapter name filter." },
+                    "transfer": {
+                        "description": "Review inline Wodget transfer source, policy and plan. Supply approval to check the exact requested grants. No execution.",
+                        "type":"object","additionalProperties":false,
+                        "properties":{
+                            "source":{"type":"string","maxLength":1048576},
+                            "policy":{"type":"string","maxLength":1048576},
+                            "plan":{"type":"string","maxLength":1048576},
+                            "approval":{"type":"string","maxLength":1048576}
+                        },"required":["source","policy","plan"]
+                    }
                 },
                 "additionalProperties": false
             }
@@ -849,6 +859,32 @@ fn tool_describe_policy(
     let policy_arg = optional_str(args, "policy")?;
     let operation = optional_str(args, "operation")?;
     let adapter = optional_str(args, "adapter")?;
+    if let Some(value) = args.get("transfer") {
+        let invalid = || IdeError::new("INVALID_PARAMS", "expected only an inline transfer review");
+        let input = value.as_object().ok_or_else(invalid)?;
+        if args.len() != 1
+            || input.iter().any(|(k, v)| {
+                !matches!(k.as_str(), "source" | "policy" | "plan" | "approval")
+                    || v.as_str().is_none_or(|s| s.len() > 1_048_576)
+            })
+        {
+            return Err(invalid());
+        }
+        let src = required_str(input, "source")?;
+        let policy = required_str(input, "policy")?;
+        let plan = required_str(input, "plan")?;
+        let approval = optional_str(input, "approval")?;
+        let source = crate::parser::parse(src)
+            .map_err(|_| IdeError::new("TRANSFER_SOURCE", "invalid transfer source"))?;
+        use crate::language::transfer;
+        let report = if let Some(a) = approval {
+            transfer::check(&source, policy, plan, a)
+        } else {
+            transfer::requirements(&source, policy, plan)
+        }
+        .map_err(|e| IdeError::new("TRANSFER_REVIEW", format!("review rejected ({})", e.code)))?;
+        return to_json(report);
+    }
 
     validate_optional_json_arg(policy_arg, workspace)?;
     refresh_workspace_snapshot(workspace, engine)?;

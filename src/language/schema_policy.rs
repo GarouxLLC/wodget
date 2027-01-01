@@ -20,6 +20,7 @@ pub(crate) fn type_name(ty: &Type, names: &BTreeMap<String, String>) -> String {
     match ty {
         Type::Record(name) => preferred(name, names),
         Type::Text => "text".into(),
+        Type::Local(kind) => kind.spelling().into(),
         Type::Anchor => "anchor".into(),
         Type::Number => "number".into(),
         Type::Bool => "bool".into(),

@@ -51,7 +51,7 @@ fn closed_transports_and_real_host_dispatch_have_catalog_entries() {
         assert_eq!(HostAdapter::parse(adapter.name()), Some(*adapter));
         catalog::check_coverage(catalog::ALL, adapter.boundaries()).unwrap();
     }
-    assert_eq!(HostAdapter::ALL.len(), 23);
+    assert_eq!(HostAdapter::ALL.len(), 24);
     assert_eq!(HostAdapter::parse("custom_unapproved"), None);
     assert!(serde_json::from_str::<Transport>("\"unclassified\"").is_err());
 }
@@ -208,9 +208,9 @@ fn legacy_artifacts() -> BTreeMap<&'static str, BTreeMap<String, String>> {
 
 #[test]
 fn legacy_artifact_baseline() {
-    // L4 changed app.js in all five fixtures. Both Web modes embed the
-    // shared value helpers for bounded collections and JSON conversion.
-    // The other tracked artifact hashes remain unchanged.
+    // D2 and D3 change app.js in all five fixtures. Both Web modes share
+    // navigation, session retirement, keyed movement and rollback helpers.
+    // The other 31 tracked artifact hashes are unchanged.
     let actual = legacy_artifacts();
     let baseline = Path::new("fixtures/provider-neutral/legacy-artifacts.json");
     let expected: BTreeMap<String, BTreeMap<String, String>> =

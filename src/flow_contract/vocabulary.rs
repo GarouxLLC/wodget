@@ -50,6 +50,7 @@ pub enum AdapterEffect {
 pub const fn host_adapter_effect(adapter: HostAdapter) -> AdapterEffect {
     use AdapterEffect::{NoOutwardEffect, OutsideContract, Selectable};
     match adapter {
+        HostAdapter::DocumentPreview => Selectable(HostEffect::AssetRequest),
         HostAdapter::ExternalOpen => Selectable(HostEffect::ExternalOpen),
         HostAdapter::HistoryPush | HostAdapter::HistoryReplace => {
             Selectable(HostEffect::RoutePublish)

@@ -256,7 +256,7 @@
         }
       }
       if (updateIndex) updateIndex(true);
-      p.insertBefore(c, resolvedBefore);
+      moveRenderedChild(p, c, resolvedBefore);
       if (curPActor >= 0) {
         stampSubtreeActor(c, curPActor);
       }

@@ -1,0 +1,5 @@
+actor ACTOR {
+  state status:text="";
+  action project(content:text) { set status=content; }
+  view {<p>{status}</p>}
+}

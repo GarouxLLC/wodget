@@ -14,6 +14,125 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T5–T7 paired transfer effects (B24).** [Execution and evidence](t5-t7-transfer.md)
+  bind each physical step to one committed invocation. Preserve terminal
+  evidence independently of rendering. Retire stale callbacks, grants,
+  handles and URLs on cancellation, expiry or owner loss as applicable.
+  Approve read, save and upload separately. Charge content provenance at
+  read and check derived payload and control dependencies at each sink.
+  Decode strict bounded UTF-8 in Rust. A trusted save activation permits a
+  temporary plain-text download request only. The browser controls delivery.
+  CLI and MCP review the same inputs without installing authority. Require
+  matching helper, image, shell, profile and CSP on every projection path.
+  Owner loss precedes author work. URL cleanup cannot consume another
+  operation's reply or frame. Require a single terminal observation through
+  recovery, including save requests. Bind save delivery to the original
+  outcome type. Review browser-generated displays, announcements and
+  cancellation dependencies. Reconcile actual File slots after every drop.
+
+- **T4 provider interchange.** The [local provider tests](t4-provider-interchange.md)
+  keep the Wodget source, policy and public result fixed. Bind each test
+  deployment to its approved loopback origins. Independently check observed
+  HTTP disclosures and original PDF bytes. Require the application session
+  and parent authorization, signed storage writes with omitted credentials,
+  and confirmation against a private create-only object. Keep the signing
+  and storage dependencies in the test crate. Service behavior and browser
+  evidence are limited to the named fixtures.
+
+- **T3 binary transport.** Only an explicitly [paired network package](t3-transport.md)
+  may issue a reviewed upload. Bind the selected file and approved argument
+  projection to a committed action and one live broker ticket. Issue at most
+  one File body. Validate private preparation replies in Rust, recheck expiry
+  before use, discard storage replies and expose only the declared portable
+  result or settled outcome. Keep destinations, credentials, headers and
+  grants out of actor authority. Abort on retirement. No automatic retries.
+  Browser enforcement and server authorization remain independent obligations.
+
+- **T2 native selection.** The [reviewed picker](t2-selection.md) is
+  available only on the explicitly paired native path. Bind the actor,
+  current live button, gesture and exact policy before opening the input.
+  The browser privately retains files. Rust admits bounded metadata,
+  computes peak charges and checks live row identity at release. Commit
+  the complete batch or preserve the prior generation. End pending
+  selection on cancellation, dismissal, timeout or teardown. Acknowledge
+  disposal after removing the physical reference. Grant no read, upload,
+  save or server authority through selection alone. Bind static and dynamic
+  disabled guards to both rendering and dispatch. Allow one release per
+  keyed activation, bound to the chosen file. Complete mandatory transitions
+  before observer callbacks. Reconcile controls with the committed keyed
+  list and live registry, and compute replacement capacity including any
+  outstanding physical drops. Pre-adoption gestures cannot be replayed.
+
+- **T1.4 runtime handshake.** The [opt-in adapter](t1-runtime-handshake.md)
+  lowers reviewed actions and text expressions into a pinned Rust program.
+  The trusted bootstrap checks the CSP profile and loads the shell with
+  integrity enforcement. The helper checks the program, owner, IR, plan,
+  renderer and module pairing. Local values stay outside portable frames.
+  Single-use acknowledgements gate candidate retention and segment release.
+  Recovery and retirement preserve host evidence. Closing stops admission
+  while bounded cleanup continues. The simulation path remains separate
+  from native selection. General emission and provider IO remain disabled.
+
+- **T1.3 transfer decisions.** The [pure broker](t1-transfer-lifecycle.md#rust-decision-interface)
+  accepts typed host facts and immutable reviewed bindings. Picker delivery
+  and execution commits are distinct barriers. One-use tickets govern each
+  private step. The actor and mount share the same charged entries.
+  Cancellation preserves evidence for possible writes. Release invalidates
+  aliases immediately and retains the physical charge through disposal.
+  Public counters are separate from private tickets. A matching partial
+  render retires the owner even at expiry. Expected budget and liveness
+  refusals settle only after the segment commits.
+  Tests use synthetic facts and a command recorder. No runtime transport,
+  host authentication, server authorization or proof is supplied here.
+
+- **T1.2 transfer review.** The [non-emitting checker](t1-transfer-review.md)
+  matches resolved operation signatures, local paths, picker delivery, actor
+  grants and finite supplier steps. Each reviewed sink carries possible
+  payload and control dependencies. The complete normalized plan and report
+  must match the separately supplied operator approval. The checker cannot
+  create an installed plan, transfer bytes or issue a runtime grant. It is
+  independent of the existing flow contract and its scoped assurance work.
+- **D1–D4 document review (B24–B26).** The [reference application](d3-viewer-prototype.md)
+  runs on loopback with one synthetic principal. Only the journal publishes a
+  verified revision or fences a replacement. Each delivery checks the document
+  session and exact revision, including range requests. Sign-in rotates both
+  cookies and invalidates cursors, mounts and retry tickets. Each retry names
+  one predecessor revision. The demo worker adds same-origin credentials and
+  the client session generation only on eight fixed JSON POST routes.
+  Attachment and retry pages bind their pin requests to the page generation.
+  Retirement aborts pending setup and closes the paired host before navigation.
+  The attachment page checks its generation on return to the foreground and
+  every three seconds via a same-origin session check. This also detects a
+  sign-in that rotated the server session but never finished loading.
+  The worker forwards prepare and confirm unchanged and signals a 401 to the client.
+  The service checks current access again on mutation and delivery.
+  The separately granted `document_preview` view sends two bounded identifiers
+  to the approved PDF origin. Its input and control dependencies reach the
+  `asset_request` sink. Each actor has its own Rust broker for one live frame
+  and 64 reservations per mount. Only the live shell acknowledges a retained
+  node. Connected moves preserve the browsing context or retire the frame
+  before reinsertion. Web rollback requires the same template site, keyed
+  ancestors, input and installation within the actor. A provisional deletion
+  retains the accepted frame until the patch commits or rolls back. A viewer grants no
+  authority to share data. The [handoff contract](../examples/document-review/handoff.flow.json)
+  tracks the studio input through the write to `workspace.packet` and the
+  audit actor's dispatch argument. It forbids private notes reaching dispatch.
+  Navigation reports requested or unavailable. Rendering, browser PDF parsing,
+  physical disposal and user decisions are outside the Rust model.
+
+- **T1.1a local file type.** Only `local::file` denotes a transfer
+  resource in source. Attempt grants stay private to the proposed broker.
+  The bounded schema walk computes transitive
+  locality through option, list and record fields. Only empty actor-local
+  roots can initialize. Projected metadata is ordinary data. Generic
+  constraints, public schemas, conversion, comparison, presentation and
+  capture cannot consume handles. The [design fixture](t1-upload.wodget.txt)
+  exercises typed actions and templates in a non-emitting pass. Every current
+  target rejects file types before creating a checked artifact. Policy 3
+  cannot deserialize them. The [document review app](document-reference-application.md)
+  is separate R2 evidence. This adds no operation authority, file IO, flow
+  guarantee or runtime representation. See the [transition proposal](t1-transfer-lifecycle.md).
+
 - **Deterministic admission:** Parsing, module linking, type checking, policy
   admission, asset validation, and flow-contract analysis are pure Rust passes
   with no network or browser IO. The CLI and Rust compiler default to no

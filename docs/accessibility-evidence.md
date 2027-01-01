@@ -1,5 +1,12 @@
 # CSS and accessibility evidence for C2 and C3
 
+**C2/C3 transfer supplement.** The [native picker](t2-selection.md)
+and [local operation](t5-t7-transfer.md) tests cover trusted keyboard
+activation, pre-adoption input, focus, status, control availability
+and removal. Editor hover explains opaque local references. CLI and
+MCP expose approval requirements without a browser. Screen reader,
+platform dialog and download behavior still need human assessment.
+
 The [C1 integration review](css-wcag-integration.md) describes the language
 features. This ledger separates compiler results, Chromium observations and
 work that still requires a person. It does not establish WCAG conformance.

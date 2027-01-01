@@ -276,7 +276,10 @@ pub(super) const NO_LAZY: &str = include_str!("assets/core/no_lazy.mjs");
 
 pub(super) const NO_LAZY_CONFIG: &str = include_str!("assets/core/no_lazy_config.mjs");
 
-pub(super) const MOUNT_HOST_VIEW_OPEN: &str = include_str!("assets/core/mount_host_view_open.mjs");
+pub(super) const MOUNT_HOST_VIEW_OPEN: &str = concat!(
+    include_str!("../../web/move_child.mjs"),
+    include_str!("assets/core/mount_host_view_open.mjs")
+);
 
 pub(super) const MOUNT_POPOVERS: &str = include_str!("assets/core/mount_popovers.mjs");
 

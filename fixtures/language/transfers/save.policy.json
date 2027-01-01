@@ -1,0 +1,29 @@
+{
+  "schema_version": 4,
+  "actor": "main",
+  "purpose": "notes",
+  "ports": {
+    "save_note": {
+      "input": "Save",
+      "output": "Requested",
+      "kind": "save"
+    }
+  },
+  "records": {
+    "Save": {
+      "name": "text",
+      "content": "NoteText"
+    },
+    "Requested": {
+      "requested": "bool"
+    }
+  },
+  "scalars": {
+    "NoteText": {
+      "kind": "text",
+      "max_utf8_bytes": 65536,
+      "max_utf16_units": 65536
+    }
+  },
+  "unions": {}
+}

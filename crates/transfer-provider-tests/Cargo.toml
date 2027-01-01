@@ -1,0 +1,29 @@
+[package]
+name = "transfer-provider-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dev-dependencies]
+wodget = { path = "../.." }
+wodget-ssr = { path = "../wodget-ssr" }
+transfer-runtime = { path = "../transfer-runtime" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.151"
+sha2 = "=0.10.9"
+aws-sdk-s3 = { version = "=1.157.0", default-features = false, features = ["rt-tokio"] }
+s3s = "=0.17.0"
+tokio = { version = "1", features = ["rt","time"] }
+async-trait = "0.1"
+futures-util = "0.3"
+http = "1"
+ring = "=0.17.14"
+time = { version = "=0.3.55", features = ["formatting"] }
+rustls = { version = "=0.23.44", default-features = false, features = ["ring","std"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring","crypto"] }
+base64-simd = "=0.8.0"
+png = "0.18"
+
+[profile.dev]
+debug = 0

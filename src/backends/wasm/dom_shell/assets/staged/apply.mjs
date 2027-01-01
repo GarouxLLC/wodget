@@ -73,7 +73,7 @@
         order.splice(pos<0?order.length:pos,0,child);
       }
     }
-    parent.insertBefore(child,before);
+    moveRenderedChild(parent, child, before);
     if(!fresh){
       stampSubtreeActor(child,slot.idx);
       clearPureAncestors(parent);

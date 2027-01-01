@@ -400,6 +400,8 @@ struct WasmServeManifest {
     #[serde(default)]
     img_origins: Vec<String>,
     #[serde(default)]
+    host_ops: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
     artifacts: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     published_files: Vec<String>,
@@ -560,7 +562,15 @@ fn build_wasm_generation_meta(
         .as_ref()
         .map(|manifest| manifest.img_origins.as_slice())
         .unwrap_or(&[]);
-    let wasm_csp = build_wasm_csp(has_fonts, origins, img_origins)?;
+    let mut wasm_csp = build_wasm_csp(has_fonts, origins, img_origins)?;
+    if let Some(m) = &parsed_manifest {
+        wasm_csp.push_str(&crate::web::document_preview::csp(
+            m.host_ops
+                .values()
+                .filter(|v| v["adapter"] == "document_preview")
+                .filter_map(|v| v.get("configuration")),
+        ));
+    }
 
     // Read `application.json` and `routes.json` strictly from this generation's
     // immutable snapshot (never substituting mutable root files for an older pin!).

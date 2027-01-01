@@ -44,6 +44,8 @@ pub const PN_CONVERSION_SCHEMA_VERSION: u32 = 59;
 /// Programs with static layout skeletons, named actor surfaces, or headless actors.
 pub const LAYOUT_SCHEMA_VERSION: u32 = 60;
 pub const PN_LAYOUT_SCHEMA_VERSION: u32 = 61;
+/// Private reviewed transfer IR. Neutral transfer IR (63) remains reserved.
+pub const TRANSFER_SCHEMA_VERSION: u32 = 62;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {

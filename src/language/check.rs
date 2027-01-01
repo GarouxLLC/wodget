@@ -525,7 +525,7 @@ pub(crate) fn unique<'a>(
     }
     Ok(())
 }
-fn field_valid(program: &Program, field: &Field) -> Result<(), Diagnostic> {
+pub(super) fn field_valid(program: &Program, field: &Field) -> Result<(), Diagnostic> {
     field_valid_inner(program, field).map_err(|error| error.with_fallback_span(field.span))
 }
 fn field_valid_inner(program: &Program, field: &Field) -> Result<(), Diagnostic> {
@@ -840,6 +840,7 @@ fn check_target<'a>(
     }
     source.document = policy.document.clone();
     super::formatting::prepare(&mut source, policy.formatting.as_ref())?;
+    super::transfer::gate(&mut source, policy)?;
     let formatting_calls = super::formatting::used_calls(&mut source);
     struct Folds(bool);
     impl super::source_visit::Visitor for Folds {
@@ -5757,6 +5758,10 @@ fn collect_check_diagnostics(
         }
     }
     source.document = configuration.document.clone();
+    if let Err(e) = super::transfer::gate(&mut source, configuration) {
+        push_check_diag(&mut diagnostics, e);
+        return (diagnostics, warnings);
+    }
     if let Err(e) = super::formatting::prepare(&mut source, configuration.formatting.as_ref()) {
         push_check_diag(&mut diagnostics, e);
     }

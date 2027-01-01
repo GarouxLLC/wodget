@@ -65,6 +65,7 @@ macro_rules! adapters {
     }
 }
 adapters! {
+    DocumentPreview => "document_preview", ["B24"];
     DocumentEditor => "document_editor", ["B21"];
     ClipboardWrite => "clipboard_write", ["B24"];
     PrintPage => "print_page", ["B24"];

@@ -17,6 +17,9 @@ impl<F: FnMut(&mut Span)> Visitor for F {
 }
 pub(crate) fn program(program: &mut Program, visit: &mut impl Visitor) {
     visit.span(&mut program.span);
+    if let Some(span) = &mut program.local_type_span {
+        visit.span(span);
+    }
     if let Some(span) = &mut program.host_contract_span {
         visit.span(span);
     }

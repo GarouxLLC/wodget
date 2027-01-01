@@ -1,5 +1,11 @@
 # Language acceptance cases on the integrated tree
 
+**L3 transfer supplement.** [A1–A9](t5-t7-transfer.md#evidence-map) use
+the same reviewed sources on five opt-in projection paths. Run the
+explicit browser commands in that supplement separately. Ordinary
+conformance runs do not include the ignored local HTTPS suites. Keep
+the B3 and R2 gates open for untested shipping combinations.
+
 [L2 through L4](language-stability-plan.md) share one set of inputs for current
 authoring, syntax review and eventual release acceptance. These are synthetic
 local tests starting from `6456ac6`. They cover removing hydrated rows in 6C

@@ -9,6 +9,8 @@ src/backends/wasm/dom_shell/assets/precomputed/*.mjs linguist-generated=true
 
 # Pinned byte snapshots and generated digests must survive checkout unchanged.
 stdlib/**/*.wasm binary
+crates/document-preview/preview.wasm binary
+examples/document-review/survey.docx binary
 LICENSE -text -whitespace
 fixtures/formatting/tables.json -text
 fixtures/uix-assets/RobotoMono-LICENSE.txt -text

@@ -1,0 +1,75 @@
+{
+  "schema_version": 4,
+  "actor": "main",
+  "purpose": "notes",
+  "ports": {
+    "choose_notes": {
+      "input": "PickOptions",
+      "output": "list<Row>",
+      "kind": {
+        "select": {
+          "file": "file",
+          "multiple": true
+        }
+      }
+    },
+    "read_note": {
+      "input": "local::file",
+      "output": "NoteText",
+      "kind": "read"
+    },
+    "release_note": {
+      "input": "local::file",
+      "output": "Empty",
+      "kind": "release"
+    },
+    "save_note": {
+      "input": "Save",
+      "output": "Requested",
+      "kind": "save"
+    },
+    "upload_document": {
+      "input": "UploadRequest",
+      "output": "UploadResult",
+      "kind": {
+        "upload": {
+          "file": "file",
+          "send_name": false
+        }
+      }
+    }
+  },
+  "records": {
+    "PickOptions": {
+      "multiple": "bool"
+    },
+    "Row": {
+      "file": "local::file",
+      "selection_id": "text",
+      "name": "text"
+    },
+    "Save": {
+      "name": "text",
+      "content": "NoteText"
+    },
+    "Requested": {
+      "requested": "bool"
+    },
+    "Empty": {},
+    "UploadRequest": {
+      "file": "local::file",
+      "document_id": "text"
+    },
+    "UploadResult": {
+      "id": "text"
+    }
+  },
+  "scalars": {
+    "NoteText": {
+      "kind": "text",
+      "max_utf8_bytes": 65536,
+      "max_utf16_units": 65536
+    }
+  },
+  "unions": {}
+}

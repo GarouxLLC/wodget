@@ -3348,6 +3348,8 @@ impl Lower<'_> {
                         value = join(value, with(&reference, &[Step::Flatten]));
                     }
                     let request = self.deliver(actor, operation, &value, pc, None);
+                    // Preview is a selectable host request. relays() projects
+                    // its argument and occurrence to the total asset effect.
                     let own = (self.host(operation) == Some(HostAdapter::DocumentEditor))
                         .then(|| self.editor(actor, reference.as_ref()));
                     // What the view was given can come back in what it reports.
@@ -4375,6 +4377,7 @@ impl Lower<'_> {
             Type::Application(_) | Type::Abstract(..) => true,
             Type::Asset(_)
             | Type::ElementRef(_)
+            | Type::Local(_)
             | Type::Anchor
             | Type::Text
             | Type::Number

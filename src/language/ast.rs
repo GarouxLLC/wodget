@@ -20,9 +20,26 @@ impl HostContract {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalKind {
+    File,
+}
+
+impl LocalKind {
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::File => "local::file",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Type {
+    /// Source-only identity. No policy v3 or runtime value representation.
+    #[serde(skip_deserializing)]
+    Local(LocalKind),
     /// Source-only explicit application, eliminated before checked IR construction.
     Application(Box<TypeApplication>),
     /// Compiler-only abstract parameter used while checking a generic body.
@@ -103,6 +120,10 @@ pub struct Program {
     /// of it is reported there.
     #[serde(skip)]
     pub host_contract_span: Option<Span>,
+    #[serde(skip)]
+    pub(crate) local_type_span: Option<Span>,
+    #[serde(skip)]
+    pub(super) local_records: std::collections::BTreeMap<String, super::transfer::Locality>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<Asset>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

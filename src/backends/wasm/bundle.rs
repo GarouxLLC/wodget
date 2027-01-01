@@ -4689,6 +4689,7 @@ fn emit_index_html_with_origins(
         base = base_str,
         connect_src = connect_src,
         img_src = img_src,
+        frames = crate::web::document_preview::frame_policy(checked),
         font_policy = font_policy,
         title = html::escape(&checked.program.title),
         fonts = fonts,

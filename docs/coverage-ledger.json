@@ -142,8 +142,8 @@
     {
       "id": "B24",
       "disposition": "c1_tested",
-      "reference": "tests/uix_activation.rs, tests/wasm_target.rs",
-      "rationale": "User-activated clipboard/print admission and shared-document print denial are verified by C1 activation and WASM tests."
+      "reference": "tests/uix_activation.rs, tests/wasm_target.rs, tests/file_transfer_design.rs, tests/transfer_admission.rs, crates/transfer-runtime/src/transport_tests.rs, crates/transfer-runtime/tests/browser.rs, crates/transfer-provider-tests/tests/interchange.rs",
+      "rationale": "C1 tests cover clipboard/print admission and shared-document print denial. The opt-in paired transfer profile checks activation, ownership, read and export budgets, committed dispatch, exact step disclosure, settlement and retirement. Host IO and production server authorization remain assumptions."
     },
     {
       "id": "B25",
@@ -901,7 +901,7 @@
       "id": "H12",
       "disposition": "explicit_exclusion",
       "reference": "W-A5, G-A3",
-      "rationale": "Future unimplemented file/media/map/chart/streaming adapters require explicit inventory classification before admission."
+      "rationale": "Beyond the paired transfer profile, future file/media/map/chart/streaming adapters require explicit inventory classification before admission."
     }
   ]
 }

@@ -1837,6 +1837,11 @@ fn emit_environment_scoped(
         has_adapter("force_graph"),
         has_adapter("tile_map"),
     );
+    let preview = if has_adapter("document_preview") {
+        super::document_preview::emit(true)
+    } else {
+        String::new()
+    };
     let web_runtime = [
         super::controls::SOURCE,
         super::native_runtime::SOURCE,
@@ -1869,6 +1874,7 @@ fn emit_environment_scoped(
             super::host::SOURCE
         },
         host_adapters.as_str(),
+        preview.as_str(),
         &navigation,
         if has_adapter("timer_once") {
             super::timers::SOURCE
@@ -2099,6 +2105,7 @@ fn layout_runtime(
         r#"function recoverView(a,focus){{
  if(a.config.headless)return;
  if(a.config.surfaces&&a.config.surfaces.length){{
+  parkActorViews(a);
   a.viewLifetime.dispose();for(const r of a.roots.values())r.replaceChildren();a.trees=[];a.tree=[];a.mounted=false;
   a.viewLifetime=lifetime(a.lifetime);
   if(!a.accepted){{referenceDropAttachments(a);return;}}
@@ -2108,7 +2115,7 @@ fn layout_runtime(
    const trees=a.config.surfaces.map((s,i)=>s.template.map(n=>mount(a,n,a.accepted[i],'s'+i)));
    const references=referenceWebPrepare(a);
    a.config.surfaces.forEach((s,i)=>{{a.roots.get(s.slot).append(...flat(trees[i]));}});
-   a.trees=trees;a.tree=trees.flat();a.mounted=true;referenceWebApply(a,references);
+   a.trees=trees;a.tree=trees.flat();a.mounted=true;restoreActorViews(a);referenceWebApply(a,references);
    nativeSync(a);if(!focusManaged(a))for(const r of a.roots.values())restoreFocus(focus,r);
    activateHosts();{activate_images}syncDialogs();syncViewServices();referenceWebPresent(a,references);publishDrags(a);
    if(references)referencePublish(a,references.candidate);

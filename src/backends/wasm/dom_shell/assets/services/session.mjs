@@ -12,6 +12,7 @@
       } else {
         sessionStorage.setItem('interface-signed-out', 'yes');
       }
+      window.dispatchEvent(new Event("wodget:revoke-views"));
       deliverJson(ef.id, {});
       return;
     })();

@@ -170,6 +170,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/document-preview/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/document-preview/lib.rs"
+        )),
+    ),
+    (
         "crates/fetch-boundary-checked/Cargo.lock",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4762,6 +4770,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/document_preview.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/document_preview.rs"
+        )),
+    ),
+    (
         "src/backends/web/dom.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4834,6 +4850,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/move_child.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/move_child.mjs"
+        )),
+    ),
+    (
         "src/backends/web/navigation.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4850,6 +4874,30 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/navigation_service.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/navigation_service.mjs"
+        )),
+    ),
+    (
+        "src/backends/web/page.html",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/page.html"
+        )),
+    ),
+    (
+        "src/backends/web/patch.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/patch.mjs"
+        )),
+    ),
+    (
         "src/backends/web/patch.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -4858,11 +4906,43 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/preview.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/preview.mjs"
+        )),
+    ),
+    (
+        "src/backends/web/preview_vm.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/preview_vm.mjs"
+        )),
+    ),
+    (
+        "src/backends/web/preview_web.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/preview_web.mjs"
+        )),
+    ),
+    (
         "src/backends/web/services.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/web/services.rs"
+        )),
+    ),
+    (
+        "src/backends/web/session_service.mjs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/session_service.mjs"
         )),
     ),
     (

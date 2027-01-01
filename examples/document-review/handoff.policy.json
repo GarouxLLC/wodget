@@ -1,0 +1,111 @@
+{
+  "schema_version": 3,
+  "scalars": {
+    "PreviewState": {
+      "kind": "enum",
+      "values": [
+        "requested",
+        "unavailable"
+      ]
+    }
+  },
+  "data": {
+    "workspace": {
+      "fields": {
+        "packet": "text"
+      }
+    }
+  },
+  "capabilities": {
+    "handoff": {
+      "store": "workspace",
+      "field": "packet"
+    }
+  },
+  "actors": {
+    "studio": {
+      "reads": [],
+      "uses": [
+        "handoff",
+        "preview_document"
+      ]
+    },
+    "audit": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "dispatch_packet",
+        "audit_view"
+      ]
+    }
+  },
+  "records": {
+    "PreviewInput": {
+      "id": "text",
+      "revision": "text"
+    },
+    "PreviewEvent": {
+      "state": {
+        "record": "PreviewState"
+      }
+    }
+  },
+  "unions": {},
+  "operations": {
+    "preview_document": {
+      "kind": "view",
+      "input": {
+        "record": "PreviewInput"
+      },
+      "output": {
+        "record": "PreviewEvent"
+      },
+      "binding": "preview_document"
+    },
+    "audit_view": {
+      "kind": "view",
+      "input": {
+        "record": "PreviewInput"
+      },
+      "output": {
+        "record": "PreviewEvent"
+      },
+      "binding": "audit_view"
+    },
+    "dispatch_packet": {
+      "kind": "mutation",
+      "input": "text",
+      "output": "text",
+      "binding": "dispatch_packet"
+    }
+  },
+  "providers": {
+    "preview_document": {
+      "transport": "host",
+      "adapter": "document_preview",
+      "configuration": {
+        "version": 1,
+        "origin": "https://documents.wodget.test",
+        "parent_origin": "https://review.wodget.test",
+        "route": "revision_pdf_v1",
+        "max_live_views": 1
+      }
+    },
+    "audit_view": {
+      "transport": "host",
+      "adapter": "document_preview",
+      "configuration": {
+        "version": 1,
+        "origin": "https://documents.wodget.test",
+        "parent_origin": "https://review.wodget.test",
+        "route": "revision_pdf_v1",
+        "max_live_views": 1
+      }
+    },
+    "dispatch_packet": {
+      "transport": "json",
+      "path": "/api/dispatch"
+    }
+  }
+}

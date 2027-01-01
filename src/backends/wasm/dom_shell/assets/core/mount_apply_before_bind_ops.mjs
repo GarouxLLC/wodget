@@ -135,7 +135,7 @@
                 cancelPendingDeferredInsert(expectedActorIdx, cid);
               }
               updateIndex(false);
-              p.insertBefore(c, beforeNode);
+              moveRenderedChild(p, c, beforeNode);
               if (pendingLogicalOrder.size > 0) {
                 const immPKey = pendingInsertKey(expectedActorIdx, pid);
                 const immOrder = pendingLogicalOrder.get(immPKey);

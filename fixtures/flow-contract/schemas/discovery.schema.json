@@ -200,6 +200,7 @@
           "properties": {
             "adapter": {
               "enum": [
+                "document_preview",
                 "document_editor",
                 "clipboard_write",
                 "print_page",

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "mount_limits": {
+    "max_pickers": 1, "max_held_files": 4, "max_held_bytes": 262144,
+    "max_read_bytes": 262144, "max_concurrent_reads": 2,
+    "max_urls": 2, "max_save_bytes": 65536
+  },
+  "profiles": [
+    {
+      "profile": "selection-v1", "actor": "main", "purpose": "notes",
+      "picker": "choose_notes", "release": "release_note",
+      "multiple": true, "media_types": ["text/plain"],
+      "limits": { "max_held_files": 2, "max_held_bytes": 131072,
+        "max_file_bytes": 65536, "picker_timeout_seconds": 90 }
+    },
+    {
+      "profile": "read-utf8-v1", "actor": "main", "purpose": "notes",
+      "picker": "choose_notes", "read": "read_note", "text_type": "NoteText",
+      "limits": { "max_file_bytes": 65536, "max_read_bytes": 131072,
+        "max_concurrent_reads": 1, "read_timeout_seconds": 10 }
+    },
+    {
+      "profile": "save-text-v1", "actor": "main", "purpose": "notes",
+      "save": "save_note", "text_type": "NoteText",
+      "limits": { "max_save_bytes": 65536, "max_urls": 1,
+        "cleanup_seconds": 30 }
+    }
+  ]
+}

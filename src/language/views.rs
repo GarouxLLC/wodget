@@ -132,6 +132,7 @@ fn nodes_inner(
                     return Err(err("DUPLICATE", "each variable cannot shadow a field"));
                 }
                 let items = resolver.expression(items)?;
+                super::transfer::portable(resolver.program, &items.ty, items.span, "each rows")?;
                 let Type::List(item) = &items.ty else {
                     return Err(err("TYPE", "each requires list<T>"));
                 };
@@ -141,6 +142,7 @@ fn nodes_inner(
                     crate::ir::ExprKind::Source(crate::ir::SourceRef::Local { name: name.clone() });
                 resolver.locals.insert(name.clone(), local);
                 let key = resolver.expression(key)?;
+                super::transfer::portable(resolver.program, &key.ty, key.span, "each key")?;
                 if !matches!(
                     key.ty,
                     Type::Text | Type::Number | Type::Abstract(_, Constraint::Key)
@@ -174,6 +176,7 @@ fn nodes_inner(
                 unreachable!()
             };
             let value = resolver.expression(value)?;
+            super::transfer::portable(resolver.program, &value.ty, value.span, "rendered text")?;
             if !matches!(value.ty, Type::Text | Type::Number | Type::Bool)
                 && crate::values::scalar(resolver.program, &value.ty).is_none()
             {
@@ -641,6 +644,7 @@ fn nodes_inner(
                     let value = if name == "anchor" {
                         resolver.expression_expected(value, &Type::Anchor)?
                     } else { resolver.expression(value)? };
+                    super::transfer::portable(resolver.program, &value.ty, value.span, "DOM attribute")?;
                     if resolver.target.profile == crate::web::profile::Profile::Uix1
                         && let Some(accepted) =
                             crate::web::native::reference_accepts(tag, attributes, name, &value.ty)
@@ -716,6 +720,9 @@ fn nodes_inner(
                     let mut args = vec![];
                     for (source, parameter) in arguments.iter().zip(&parameters) {
                         let value = resolver.expression(source)?;
+                        if event != "activation" || arguments.len() != 1 || !matches!(&source.kind, ExprKind::Name(n) if n == "event") {
+                            super::transfer::portable(resolver.program, &value.ty, source.span, "event capture")?;
+                        }
                         if !crate::types::assignable(&value.ty, &parameter.ty) {
                             return Err(err(
                                 if a.component { "COMPONENT" } else { "TYPE" },

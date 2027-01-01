@@ -1,0 +1,1 @@
+app "Transfer text projection" { layout workspace; ACTORS }

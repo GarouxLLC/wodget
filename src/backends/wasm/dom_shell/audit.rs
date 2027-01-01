@@ -46,7 +46,7 @@ fn module_globals(source: &str) -> std::collections::BTreeSet<String> {
 
 #[test]
 fn staged_module_globals() {
-    for mask in [0x1000, 0x1800, 0x1200, 0x1400, 0x3fff] {
+    for mask in [0x1000, 0x1800, 0x1200, 0x1400, 0x3fff, 0x5000, 0x7fff] {
         let source = emit_isolated_variant(DomShellFeatures::from_bitmask(mask), true);
         assert!(!source.contains("broker_admit_replay_entry"));
         assert!(!source.contains("broker_replay_input_ptr"));
@@ -125,13 +125,13 @@ fn staged_module_globals() {
 #[test]
 #[ignore = "all isolated masks, including two independent minifications per distinct loader and feature set"]
 fn staged_all_mask_cache_parity() {
-    // Seven independent kernel features, six independent adapter bits.
+    // Eight independent kernel features including preview, six lazy adapter bits.
     // Derive groups from the mask layout without calling the cache.
     let mut visited = std::collections::BTreeSet::new();
     let mut shapes = 0;
-    for kernel in 0..128 {
+    for kernel in 0..256 {
         for lazy in [false, true] {
-            let key = 0x1000 | (kernel << 5) | u16::from(lazy);
+            let key = 0x1000 | ((kernel & 127) << 5) | ((kernel & 128) << 7) | u16::from(lazy);
             let canonical = DomShellFeatures::from_bitmask(key);
             let raw = emit_isolated_variant(canonical, true);
             let globals = module_globals(&raw);
@@ -156,7 +156,7 @@ fn staged_all_mask_cache_parity() {
             shapes += 1;
         }
     }
-    assert_eq!((visited.len(), shapes), (8192, 256));
+    assert_eq!((visited.len(), shapes), (16384, 512));
 }
 
 /// Count source lines before minification, including nested declarations.

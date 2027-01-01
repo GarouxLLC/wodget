@@ -19,6 +19,7 @@ minify-js = ["dep:oxc_codegen", "dep:oxc_minifier"]
 wasm-validate = ["dep:wasmparser"]
 
 [dependencies]
+transfer-core = { path = "crates/transfer-core" }
 num-bigint = "=0.4.8"
 flow-kernel-checked = { path = "crates/flow-kernel-checked" }
 flow-lower-checked = { path = "crates/flow-lower-checked" }

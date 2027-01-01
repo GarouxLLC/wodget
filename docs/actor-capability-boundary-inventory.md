@@ -1,5 +1,12 @@
 # Actor/capability boundary inventory
 
+**Transfer update to B24.** The [paired runtime](t5-t7-transfer.md) owns
+opaque references, invocation state, upload steps and local operation budgets
+per actor. The host owns native activation, File retention, Fetch, streams
+and temporary download URLs. Operator approval and runtime pins are required
+before installation. Ordinary compiler output remains unchanged. See the
+[transition tables](t1-transfer-lifecycle.md) for lifecycle rules.
+
 For current IFC-FLOW analysis coverage, see the
 [information-flow path inventory](flow-path-inventory.md). Its B01–B33 crosswalk
 distinguishes modeled dependencies, missing paths and environmental assumptions

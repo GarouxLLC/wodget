@@ -1,0 +1,242 @@
+{
+  "schema_version": 3,
+  "feature": "transfer.local.v1",
+  "policy": {
+    "schema_version": 4,
+    "actor": "main",
+    "purpose": "notes",
+    "ports": {
+      "choose_notes": {
+        "input": "PickOptions",
+        "output": "list<Row>",
+        "kind": {
+          "select": {
+            "file": "file",
+            "multiple": true
+          }
+        }
+      },
+      "release_note": {
+        "input": "local::file",
+        "output": "Empty",
+        "kind": "release"
+      }
+    },
+    "records": {
+      "Empty": {},
+      "PickOptions": {
+        "multiple": "bool"
+      },
+      "Row": {
+        "file": "local::file",
+        "name": "text",
+        "selection_id": "text",
+        "size": "number"
+      }
+    },
+    "scalars": {},
+    "unions": {}
+  },
+  "plan_sha256": "f419e2686756cedfeed173cd36519c87fcb8deb91803a05ee01c47215c825633",
+  "plan": {
+    "schema_version": 3,
+    "local": {
+      "schema_version": 1,
+      "mount_limits": {
+        "max_pickers": 1,
+        "max_held_files": 4,
+        "max_held_bytes": 262144,
+        "max_read_bytes": 1,
+        "max_concurrent_reads": 1,
+        "max_urls": 1,
+        "max_save_bytes": 1
+      },
+      "profiles": [
+        {
+          "profile": "selection-v1",
+          "actor": "main",
+          "purpose": "notes",
+          "picker": "choose_notes",
+          "release": "release_note",
+          "multiple": true,
+          "media_types": [
+            "text/plain"
+          ],
+          "limits": {
+            "max_held_files": 4,
+            "max_held_bytes": 131072,
+            "max_file_bytes": 65536,
+            "picker_timeout_seconds": 5
+          }
+        }
+      ]
+    },
+    "network": {}
+  },
+  "connect_src": [],
+  "flows": [
+    {
+      "to": "choose_notes.picker",
+      "payload": [],
+      "control": [
+        "event:activation"
+      ]
+    },
+    {
+      "to": "host.announcement",
+      "payload": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.occurrence",
+        "choose_notes.outcome",
+        "state:message"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.capacity",
+      "payload": [
+        "choose_notes.count",
+        "choose_notes.size"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.controls",
+      "payload": [],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "host.selection",
+      "payload": [
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.order",
+        "choose_notes.size"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "release_note.release",
+      "payload": [
+        "projection:Row.file"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    },
+    {
+      "to": "view",
+      "payload": [
+        "state:message"
+      ],
+      "control": [
+        "choose_notes.cancel",
+        "choose_notes.count",
+        "choose_notes.identity",
+        "choose_notes.name",
+        "choose_notes.occurrence",
+        "choose_notes.order",
+        "choose_notes.outcome",
+        "choose_notes.selection_id",
+        "choose_notes.size",
+        "event:activation",
+        "event:activation:choose_notes",
+        "event:click",
+        "projection:Row.file",
+        "projection:Row.selection_id",
+        "release_note.outcome",
+        "state:rows"
+      ]
+    }
+  ],
+  "actions": {
+    "remove": [
+      "release_note"
+    ]
+  }
+}

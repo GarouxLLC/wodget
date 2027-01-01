@@ -18,62 +18,62 @@ pub(super) struct PrecomputedShellVariant {
 pub(super) static PRECOMPUTED_SHELL_VARIANTS: &[PrecomputedShellVariant] = &[
     PrecomputedShellVariant {
         bitmask: 0x0000,
-        raw_sha256: "2c551ea9b546ee4c1e182bf3fd92d7d871cc30b6a0a0bbd1b182d8d105e10878",
+        raw_sha256: "dd8586e8cc56e9e551857e4dfdf42aa899774f8a61c708dc279aedcc9ae229c3",
         minified: include_str!("assets/precomputed/0000.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x0600,
-        raw_sha256: "f65af8aa64ff52e5c4a404bf1c9b1da7e776803e57e17695d4091c154e6b1290",
+        raw_sha256: "153b3195d212a6c84453cd3507910b0299e9a6ab9f5938c764e5b81d01ca1ad1",
         minified: include_str!("assets/precomputed/0600.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x0680,
-        raw_sha256: "5afa5b08f3cb91ce93942dd540c8c4c75d93b3fd4ec3d918ebc43deee0c84eb4",
+        raw_sha256: "4fa61eb01c0ed5ed36b5b7623f3a23ab228bd499f0a4e0fa3c63e56d4f727c41",
         minified: include_str!("assets/precomputed/0680.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x06a0,
-        raw_sha256: "0837168259cb7a0cc1b1c2ba170c4e75f73aadc9492b13a9bd43df0238635258",
+        raw_sha256: "6ced4b8e28576373a87e97c0ef3e38387413af26e516c528757b3c891b54586c",
         minified: include_str!("assets/precomputed/06a0.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x0760,
-        raw_sha256: "b57913462fedb673d6038baf81fb25b02d53a191cbfb2f004230ec83426df2c4",
+        raw_sha256: "6044f11462692048039301644560d4a2a853d6f77ffe95f9f379b19cee152366",
         minified: include_str!("assets/precomputed/0760.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x0800,
-        raw_sha256: "0abb6c5af0708e5b0c67e5420974da865781caaf05f450a64b875741dd03da21",
+        raw_sha256: "b67651e5081ed5ead86f9df1a3231d4e411da06c5675166599d5818b0807c32a",
         minified: include_str!("assets/precomputed/0800.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x1000,
-        raw_sha256: "cd9489cc60dbf541b83671002260589e6567f4e8b0148e0dcf6ab2bbca192858",
+        raw_sha256: "f2b312bd4fa350aca6ad28ea5dfedfa304d8be887c371a113586b1d59801622f",
         minified: include_str!("assets/precomputed/1000.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x1600,
-        raw_sha256: "acdb1a953c5436cb84da6286fcd3c6436f17919114aadb9440d224bc13060d30",
+        raw_sha256: "fa25bf69915b340e67e2b18cd9fe9e1b56d78cc617bda48575f02d03632cf668",
         minified: include_str!("assets/precomputed/1600.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x1680,
-        raw_sha256: "4caf8190ffecaf82edbeb1d14b12a4dfcd75c4daf2c4f59a5525cea667ed549c",
+        raw_sha256: "b3cfd699178d9ee3fab2e106a91aa92da78de4a2ac87a2aa96e87213e4ba0c9c",
         minified: include_str!("assets/precomputed/1680.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x16a0,
-        raw_sha256: "94d1144539c7479cf623b3eb82fad7393d5c84f5ad78d2102ea0015979c9cf78",
+        raw_sha256: "1a3d9a377aac2a82163e4d0e906f7a57236f48fdd32b434f5cab0a8a5f5c4ce6",
         minified: include_str!("assets/precomputed/16a0.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x1760,
-        raw_sha256: "499d3f1e9c3ca33c17a2e21a2806bacf45455f2acce2a1aaca1ee01dfd9ce2df",
+        raw_sha256: "c6db07a007133c582f2b880ff36aae7360f09f2458c6fc972ecba325d8329a62",
         minified: include_str!("assets/precomputed/1760.mjs"),
     },
     PrecomputedShellVariant {
         bitmask: 0x1800,
-        raw_sha256: "3130f71b148caa5ccb053c03392096d69f7917ed9a34d28e04d210a45a0dc36f",
+        raw_sha256: "61dc4b17ef8178d542bfe90ab3e5a311a25b16fda75fc15d9ad5df5b2c2b2971",
         minified: include_str!("assets/precomputed/1800.mjs"),
     },
 ];

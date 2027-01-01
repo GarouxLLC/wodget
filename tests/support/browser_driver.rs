@@ -18,7 +18,7 @@ impl Drop for BrowserCleanup {
         let _ = close_browser(&self.0);
     }
 }
-fn close_browser(active: &Path) -> Result<(), Error> {
+pub(crate) fn browser_socket(active: &Path) -> Result<(u16, Socket), Error> {
     let active = fs::read_to_string(active)?;
     let mut lines = active.lines();
     let port: u16 = lines.next().ok_or("missing debugger port")?.parse()?;
@@ -26,22 +26,75 @@ fn close_browser(active: &Path) -> Result<(), Error> {
     if !path.starts_with("/devtools/browser/") {
         return Err("invalid browser endpoint".into());
     }
-    let mut browser = Socket::connect(&format!("ws://127.0.0.1:{port}{path}"))?;
+    Ok((
+        port,
+        Socket::connect(&format!("ws://127.0.0.1:{port}{path}"))?,
+    ))
+}
+pub fn close_browser(active: &Path) -> Result<(), Error> {
+    let (_, mut browser) = browser_socket(active)?;
     browser.call("Browser.close", json!({}))?;
     Ok(())
 }
-struct Socket {
+// Never retain request URLs from a transfer session. Only named loopback
+// fixture assets may survive classification. Unknown routes stay anonymous.
+fn transfer_start(base: &str, p: &Value) -> Value {
+    let path = p["request"]["url"]
+        .as_str()
+        .and_then(|s| s.strip_prefix(base));
+    let asset = path.filter(|s| {
+        matches!(
+            *s,
+            "" | "picker.css"
+                | "stream.js"
+                | "stream-complete"
+                | "test.mjs"
+                | "projection.mjs"
+                | "selection.mjs"
+                | "local.mjs"
+                | "bootstrap.mjs"
+                | "ses.js"
+                | "pins"
+                | "helper"
+                | "shell.mjs"
+                | "favicon.ico"
+                | "upload.mjs"
+                | "check.mjs"
+                | "image"
+        ) || s
+            .strip_prefix("image")
+            .is_some_and(|i| i.parse::<usize>().is_ok() && i.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let method = p["request"]["method"]
+        .as_str()
+        .filter(|m| matches!(*m, "GET" | "OPTIONS" | "POST" | "PUT"))
+        .unwrap_or("other");
+    json!({"asset":asset,"method":method,"start":p["wallTime"].as_f64().map(|s|s*1000.)})
+}
+fn selection_quiet(events: &[Value], from: f64, until: f64) -> bool {
+    !events.is_empty()
+        && from > 0.
+        && until > from
+        && events
+            .iter()
+            .all(|r| r["start"].as_f64().is_some_and(|t| t < from || t >= until))
+}
+pub(crate) struct Socket {
     stream: TcpStream,
     next: u64,
     // Opt-in synthetic conformance evidence, independent of page JS/performance.
     // Never record headers, cookies, credentials or request/response bodies.
+    transfer_base: Option<String>,
     network: Option<Vec<Value>>,
     network_bytes: usize,
+    pub(crate) preview_navigations: usize,
+    pub(crate) chooser: Option<u64>,
+    download_complete: bool,
     effects: Option<Vec<Value>>,
     effect_bytes: usize,
 }
 impl Socket {
-    fn connect(url: &str) -> Result<Self, Error> {
+    pub(crate) fn connect(url: &str) -> Result<Self, Error> {
         let url = url
             .strip_prefix("ws://127.0.0.1:")
             .ok_or("non-loopback debugger")?;
@@ -69,8 +122,12 @@ impl Socket {
         Ok(Self {
             stream,
             next: 0,
+            transfer_base: None,
             network: None,
             network_bytes: 0,
+            preview_navigations: 0,
+            chooser: None,
+            download_complete: false,
             effects: None,
             effect_bytes: 0,
         })
@@ -135,7 +192,7 @@ impl Socket {
             }
         }
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
         self.next += 1;
         let id = self.next;
         self.send(&serde_json::to_vec(
@@ -143,12 +200,34 @@ impl Socket {
         )?)?;
         loop {
             let response = self.receive().map_err(|e| format!("CDP {method}: {e}"))?;
+            if response["method"] == "Browser.downloadProgress" {
+                match response["params"]["state"].as_str() {
+                    Some("completed") => self.download_complete = true,
+                    Some("canceled") => return Err("local download cancelled".into()),
+                    _ => {}
+                }
+            }
+            if response["method"] == "Network.requestWillBeSent"
+                && response["params"]["type"] == "Document"
+                && response["params"]["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/preview.pdf"))
+            {
+                self.preview_navigations += 1;
+            }
+            if response["method"] == "Page.fileChooserOpened" {
+                self.chooser = response["params"]["backendNodeId"].as_u64();
+            }
             if let (true, Some(network)) = (
                 response["method"] == "Network.requestWillBeSent",
                 &mut self.network,
             ) {
                 let p = &response["params"];
-                let event = json!({"request":p["requestId"],"url":p["request"]["url"],"method":p["request"]["method"],"type":p["type"],"redirect_from":p["redirectResponse"]["url"],"redirect_status":p["redirectResponse"]["status"]});
+                let event = if let Some(base) = &self.transfer_base {
+                    transfer_start(base, p)
+                } else {
+                    json!({"request":p["requestId"],"url":p["request"]["url"],"method":p["request"]["method"],"type":p["type"],"redirect_from":p["redirectResponse"]["url"],"redirect_status":p["redirectResponse"]["status"]})
+                };
                 self.network_bytes += serde_json::to_vec(&event)?.len();
                 if network.len() >= 100_000 || self.network_bytes > 64 * 1024 * 1024 {
                     return Err("browser network observation budget".into());
@@ -210,7 +289,7 @@ impl Socket {
     }
 }
 
-fn targets(port: u16) -> Result<Value, Error> {
+pub(crate) fn targets(port: u16) -> Result<Value, Error> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     write!(
@@ -273,7 +352,7 @@ pub fn collect(
     dark: bool,
     viewport: (u16, u16),
 ) -> Result<String, Error> {
-    collect_with_options(root, capture, url, dark, viewport, 1.0, false)
+    collect_with_options(root, capture, url, dark, viewport, 1.0, (false, false))
 }
 
 #[allow(dead_code)]
@@ -292,7 +371,7 @@ pub fn collect_with_zoom(
         dark,
         viewport,
         device_scale_factor,
-        false,
+        (false, false),
     )
 }
 
@@ -308,7 +387,15 @@ pub fn collect_with_network(
     viewport: (u16, u16),
     observe_network: bool,
 ) -> Result<String, Error> {
-    collect_with_options(root, capture, url, dark, viewport, 1.0, observe_network)
+    collect_with_options(
+        root,
+        capture,
+        url,
+        dark,
+        viewport,
+        1.0,
+        (observe_network, false),
+    )
 }
 
 fn evaluation_navigated(error: &str) -> bool {
@@ -317,6 +404,126 @@ fn evaluation_navigated(error: &str) -> bool {
     })
 }
 
+// Only called for a test-owned profile created with create_dir. Chromium
+// helpers may release their last handles after the browser process exits.
+#[allow(dead_code)]
+pub fn clean_transfer_profile(profile: &Path) -> std::io::Result<()> {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        match fs::remove_dir_all(profile) {
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(32 | 145 | 5))
+                    && Instant::now() < end =>
+            {
+                thread::sleep(Duration::from_millis(250))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            other => return other,
+        }
+    }
+}
+
+/// Intercept the real native chooser only in the dedicated loopback suite.
+/// Fixture names and bytes are fixed by Rust. The page cannot supply paths.
+#[allow(dead_code)]
+pub fn collect_picker(
+    profile: &Path,
+    root: &Path,
+    url: &str,
+    picker: bool,
+) -> Result<String, Error> {
+    if !url.starts_with("http://127.0.0.1:") {
+        return Err("picker fixture origin".into());
+    }
+    if !picker {
+        return isolated(profile, root, url, (false, false));
+    }
+    let dir = root.join("synthetic");
+    fs::create_dir(&dir)?;
+    for (name, len) in [
+        ("note.txt", 4),
+        ("second.txt", 8),
+        ("exact.txt", 65536),
+        ("over.txt", 65537),
+        ("invalid.png", 8),
+        ("test.pdf", 4),
+    ] {
+        fs::write(dir.join(name), vec![b'x'; len])?;
+    }
+    fs::create_dir(dir.join("other"))?;
+    fs::write(dir.join("other/note.txt"), "second identity")?;
+    fs::write(dir.join("unicode.txt"), "\u{feff}first\r\nsecond 🌊\n")?;
+    fs::write(dir.join("broken.txt"), [0x61u8, 0xc3])?;
+    isolated(profile, root, url, (true, true))
+}
+// One local browser process can run several independent fixtures. Each
+// target has its own browser context, cookies, storage and network cache.
+// Keep fixture URLs out of the event capture path used by ordinary tests.
+#[allow(dead_code)]
+pub fn collect_upload(profile: &Path, root: &Path, port: u16, pdf: &[u8]) -> Result<String, Error> {
+    let dir = root.join("synthetic");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("test.pdf"), pdf)?;
+    isolated(
+        profile,
+        root,
+        &format!("https://127.0.0.1:{port}/"),
+        (false, true),
+    )
+}
+fn isolated(
+    profile: &Path,
+    root: &Path,
+    url: &str,
+    options: (bool, bool),
+) -> Result<String, Error> {
+    let start = Instant::now();
+    let active = profile.join("DevToolsActivePort");
+    let (debug_port, mut browser) = loop {
+        if start.elapsed() > Duration::from_secs(90) {
+            return Err("browser startup timeout".into());
+        }
+        if let Ok(endpoint) = browser_socket(&active) {
+            break endpoint;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+    browser
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(90)))?;
+    let context = browser.call(
+        "Target.createBrowserContext",
+        json!({"disposeOnDetach":true}),
+    )?;
+    let id = context["browserContextId"]
+        .as_str()
+        .ok_or("missing isolated context")?;
+    let target = browser.call(
+        "Target.createTarget",
+        json!({"url":"about:blank","browserContextId":id}),
+    )?;
+    let page = target["targetId"].as_str().ok_or("missing isolated tab")?;
+    let endpoint = format!("ws://127.0.0.1:{debug_port}/devtools/page/{page}");
+    let mut socket = Socket::connect(&endpoint)?;
+    if options.0 && root.join("downloads").is_dir() {
+        socket.call("Browser.setDownloadBehavior",json!({"behavior":"allow","browserContextId":id,"downloadPath":root.join("downloads"),"eventsEnabled":true}))?;
+    }
+    let result = drive(
+        socket,
+        root,
+        false,
+        url,
+        (false, (960, 720), 1.0),
+        options,
+        start,
+    );
+    browser.call(
+        "Target.disposeBrowserContext",
+        json!({"browserContextId":id}),
+    )?;
+    result
+}
 fn collect_with_options(
     root: &Path,
     capture: bool,
@@ -324,13 +531,16 @@ fn collect_with_options(
     dark: bool,
     viewport: (u16, u16),
     device_scale_factor: f64,
-    observe_network: bool,
+    (observe_network, picker): (bool, bool),
 ) -> Result<String, Error> {
     let start = Instant::now();
+    // The isolated transfer tests start a fresh browser for each case.
+    // Keep cold process startup separate from the interaction deadline.
+    let launch_limit = Duration::from_secs(if picker { 90 } else { 15 });
     let active = root.join("profile/DevToolsActivePort");
     let _cleanup = BrowserCleanup(active.clone());
-    let mut socket = loop {
-        if start.elapsed() > Duration::from_secs(15) {
+    let socket = loop {
+        if start.elapsed() > launch_limit {
             return Err("debugger startup timeout".into());
         }
         // Also compiled by opt-in browser harnesses.
@@ -346,6 +556,30 @@ fn collect_with_options(
         }
         thread::sleep(Duration::from_millis(25));
     };
+    drive(
+        socket,
+        root,
+        capture,
+        url,
+        (dark, viewport, device_scale_factor),
+        (observe_network, picker),
+        start,
+    )
+}
+fn drive(
+    mut socket: Socket,
+    root: &Path,
+    capture: bool,
+    url: &str,
+    (dark, viewport, device_scale_factor): (bool, (u16, u16), f64),
+    (observe_network, picker): (bool, bool),
+    start: Instant,
+) -> Result<String, Error> {
+    if picker {
+        socket
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(90)))?;
+    }
     let version = socket.call("Browser.getVersion", json!({}))?;
     for key in ["product", "revision", "jsVersion", "protocolVersion"] {
         if version[key]
@@ -368,15 +602,40 @@ fn collect_with_options(
         "Emulation.setDeviceMetricsOverride",
         json!({"width":viewport.0,"height":viewport.1,"deviceScaleFactor":device_scale_factor,"mobile":false}),
     )?;
-    if observe_network {
+    if picker {
+        socket.transfer_base = Some(url.into());
+    }
+    if observe_network || picker {
         socket.network = Some(Vec::new());
-        socket.effects = Some(Vec::new());
+        if !picker {
+            socket.effects = Some(Vec::new());
+        }
         socket.call("Network.enable", json!({"maxPostDataSize":0}))?;
         socket.call("Page.enable", json!({}))?;
         socket.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}))?;
         socket.call("DOMStorage.enable", json!({}))?;
     }
+    if picker {
+        socket.call(
+            "Page.setInterceptFileChooserDialog",
+            json!({"enabled":true}),
+        )?;
+    }
+    let loopback = url.starts_with("http://127.0.0.1:") || url.starts_with("https://127.0.0.1:");
+    if loopback && !picker {
+        // Allow a cold renderer to start on loaded CI hosts. Keep the
+        // ordinary per-command limit for the actual interaction sequence.
+        socket
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(30)))?;
+    }
     socket.call("Page.navigate", json!({"url":url}))?;
+    if loopback {
+        socket
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
+    let start = if picker { Instant::now() } else { start };
     let mut key_requests = 0;
     let mut current_motion = "no-preference".to_owned();
     let mut current_media = "".to_owned();
@@ -404,6 +663,50 @@ fn collect_with_options(
             .to_owned();
         if dom.contains("data-test-result=\"pass\"") || dom.contains("data-test-result=\"fail\"") {
             break dom;
+        }
+        if picker
+            && dom.contains("data-test-download=")
+            // A final filename can exist transiently before Chrome has
+            // finished the download. Closing then can delete the file.
+            && socket.download_complete
+            && root.join("downloads/note.txt").is_file()
+        {
+            socket.call(
+                "Runtime.evaluate",
+                json!({"expression":"delete document.documentElement.dataset.testDownload"}),
+            )?;
+        }
+        if picker && let Some(node) = socket.chooser.take() {
+            let request=socket.call("Runtime.evaluate",json!({"expression":"document.documentElement.dataset.testFiles","returnByValue":true}))?;
+            let names: &[&str] = match request["result"]["value"].as_str() {
+                Some("two") => &["note.txt", "second.txt"],
+                Some("same") => &["note.txt", "note.txt"],
+                Some("one") => &["note.txt"],
+                Some("exact") => &["exact.txt"],
+                Some("peak") => &["exact.txt", "exact.txt"],
+                Some("over") => &["over.txt"],
+                Some("mixed") => &["note.txt", "invalid.png"],
+                Some("twins") => &["note.txt", "other/note.txt"],
+                Some("unicode") => &["unicode.txt"],
+                Some("broken") => &["broken.txt"],
+                Some("pdf") => &["test.pdf"],
+                Some("hold") => &[],
+                _ => return Err("unexpected native file chooser".into()),
+            };
+            if !names.is_empty() {
+                let files: Vec<_> = names
+                    .iter()
+                    .map(|name| root.join("synthetic").join(name))
+                    .collect();
+                socket.call(
+                    "DOM.setFileInputFiles",
+                    json!({"backendNodeId":node,"files":files}),
+                )?;
+            }
+            socket.call(
+                "Runtime.evaluate",
+                json!({"expression":"delete document.documentElement.dataset.testFiles"}),
+            )?;
         }
         // Bounded native keyboard input requested by isolated test pages only.
         if dom.contains("data-test-media=") {
@@ -660,7 +963,11 @@ fn collect_with_options(
             )?;
         }
         if start.elapsed() > Duration::from_secs(45) {
-            fs::write(root.join("result.html"), &dom)?;
+            // The provider fixture deliberately disables capture. Keep a
+            // failing page containing private data out of its artifacts too.
+            if !picker {
+                fs::write(root.join("result.html"), &dom)?;
+            }
             return Err("browser test wall-clock timeout".into());
         }
         thread::sleep(Duration::from_millis(25));
@@ -675,7 +982,38 @@ fn collect_with_options(
             base64(result["data"].as_str().ok_or("missing screenshot")?)?,
         )?;
     }
-    if let Some(network) = socket.network {
+    if picker
+        && (!observe_network || dom.contains("data-transfer-start="))
+        && dom.contains("data-test-result=\"pass\"")
+    {
+        let bounds=socket.call("Runtime.evaluate",json!({"expression":"[+document.documentElement.dataset.transferStart,+document.documentElement.dataset.transferEnd]","returnByValue":true}))?;
+        let times = &bounds["result"]["value"];
+        if observe_network {
+            let end = times[1].as_f64().ok_or("missing activation timestamp")?;
+            let methods = socket
+                .network
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r["start"].as_f64().is_some_and(|t| t >= end))
+                .map(|r| r["method"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            if methods != ["POST"]
+                && methods != ["OPTIONS", "POST"]
+                && methods != ["POST", "OPTIONS"]
+            {
+                return Err("unexpected combined request count".into());
+            }
+        }
+        if !selection_quiet(
+            socket.network.as_deref().unwrap_or_default(),
+            times[0].as_f64().unwrap_or_default(),
+            times[1].as_f64().unwrap_or_default(),
+        ) {
+            return Err("unexpected request before trusted upload or missing observation".into());
+        }
+    }
+    if observe_network && let Some(network) = socket.network {
         fs::write(
             root.join("network.json"),
             serde_json::to_vec_pretty(&network)?,
@@ -694,6 +1032,19 @@ fn collect_with_options(
 mod framing_tests {
     use super::*;
 
+    #[test]
+    fn transfer_evidence_drops_private_values_and_counts_unfinished_assets() {
+        let base = "https://127.0.0.1:1234/";
+        for suffix in ["staging/private?private", "helper?private", "helper"] {
+            let e = transfer_start(
+                base,
+                &json!({"wallTime":1.5,"request":{"method":"GET","url":format!("{base}{suffix}"),"headers":{"private":1}},"redirectResponse":{"url":"private"}}),
+            );
+            assert!(!e.to_string().contains("private"));
+            assert!(!selection_quiet(std::slice::from_ref(&e), 1000., 2000.));
+            assert!(selection_quiet(&[e], 1550., 2000.));
+        }
+    }
     #[test]
     fn only_the_observed_navigation_error_is_retryable() {
         assert!(evaluation_navigated(
