@@ -122,7 +122,30 @@ fn invalid(reason: &str) -> Diagnostic {
     err("TRANSFER_PROTOCOL", reason)
 }
 
+/// Route facts retained after independent review. Method, body, headers
+/// and result are fixed by the corresponding broker step kind.
+pub struct ReviewedRoute {
+    pub origin: String,
+    pub path: String,
+    pub fields: Vec<String>,
+    pub same_origin: bool,
+    pub send_name: bool,
+}
+
 impl Protocol {
+    pub(super) fn routes(&self) -> Vec<ReviewedRoute> {
+        self.steps
+            .iter()
+            .map(|step| ReviewedRoute {
+                origin: step.origin.clone(),
+                path: step.path.clone(),
+                fields: step.route_fields.clone(),
+                same_origin: step.credentials == "same_origin",
+                send_name: step.discloses.iter().any(|v| v == "name"),
+            })
+            .collect()
+    }
+
     pub(super) fn decisions(&self, query: bool) -> Result<Vec<transfer_core::Step>, Diagnostic> {
         use sha2::{Digest, Sha256};
         use transfer_core::Kind;

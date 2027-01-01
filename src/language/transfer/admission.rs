@@ -314,6 +314,7 @@ mod model;
 /// explicit operation grants and currently installs no neutral resolutions.
 pub struct ReviewedProgram {
     pub binding: transfer_core::Binding,
+    pub routes: BTreeMap<String, Vec<super::transport::ReviewedRoute>>,
     pub schema_version: u32,
     pub actions: Vec<crate::ir::Action>,
     pub views: Vec<crate::ir::Node>,
@@ -334,6 +335,12 @@ pub fn reviewed_program(
         ));
     }
     Ok(ReviewedProgram {
+        routes: report
+            .plan
+            .network
+            .iter()
+            .map(|(operation, remote)| (operation.clone(), remote.protocol.routes()))
+            .collect(),
         binding: model::lower(report)?,
         schema_version: crate::ir::TRANSFER_SCHEMA_VERSION,
         actions: ir.actions,

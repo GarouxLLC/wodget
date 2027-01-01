@@ -50,6 +50,15 @@ enum Input {
         id: String,
     },
     Dropped,
+    Upload {
+        action: String,
+    },
+    Dispatch,
+    NetworkReply {
+        status: u16,
+        body: Option<String>,
+    },
+    Aborted,
     Begin {
         action: String,
     },
@@ -69,7 +78,9 @@ struct Host {
     caller: Caller,
     // The browser mirrors this order. A transient disposal index never
     // identifies a file to an actor or authorizes any operation.
-    held: Vec<File>,
+    held: Vec<transport::Physical>,
+    exchange: Option<transport::Exchange>,
+    aborting: Option<Ticket>,
     dropping: Option<File>,
     action: Option<Ticket>,
     removing: bool,
@@ -103,6 +114,9 @@ impl Host {
             Input::Resume => "resumed",
             _ => "retired",
         };
+        let mut offered = None;
+        let mut dispatch = None;
+        let mut abort = false;
         let turn = match input {
             Input::Mount => Turn {
                 batch: Some(rt.mount(c, now)?),
@@ -171,21 +185,71 @@ impl Host {
                         media_type: &v.media,
                     })
                     .collect::<Vec<_>>();
-                rt.turn(
+                let turn = rt.turn(
                     c,
                     now,
                     Event::Picked(
                         rt.picker.ok_or(Error::Stale)?,
                         PickResult::Files(&candidates),
                     ),
-                )?
+                )?;
+                offered = Some(rows);
+                turn
             }
             Input::Fail => rt.turn(
                 c,
                 now,
                 Event::Picked(rt.picker.ok_or(Error::Stale)?, PickResult::Failed),
             )?,
+            Input::Upload { action } => {
+                if self.action.is_some()
+                    || rt.picker.is_some()
+                    || !rt
+                        .program
+                        .transport
+                        .as_ref()
+                        .is_some_and(|p| p.buttons.contains_key(&action))
+                {
+                    return Err(Error::Busy);
+                }
+                let turn = rt.turn(c, now, Event::Begin(&action))?;
+                self.exchange = Some(transport::Exchange::default());
+                turn
+            }
+            Input::Dispatch | Input::NetworkReply { .. } => {
+                if self.pending.is_some() || rt.saved.is_none() {
+                    return Err(Error::Stale);
+                }
+                let exchange = self.exchange.as_mut().ok_or(Error::Stale)?;
+                let ticket = action()?;
+                let result = if let Input::NetworkReply { status, body } = input {
+                    exchange.reply(rt, ticket, now, status, body, &self.held)
+                } else {
+                    exchange
+                        .dispatch(rt, ticket, now, &self.held)
+                        .map(|(turn, request)| {
+                            dispatch = request;
+                            turn
+                        })
+                };
+                // A grant or job can expire between two synchronous calls.
+                // Process that expiry instead of retrying the old effect.
+                match result {
+                    Err(Error::Refused(Refusal::Drain)) => rt.poll(now)?.ok_or(Error::Stale)?,
+                    other => other?,
+                }
+            }
+            Input::Aborted => {
+                rt.acknowledge_cleanup(
+                    now,
+                    Event::Aborted(self.aborting.take().ok_or(Error::Stale)?),
+                )?;
+                Turn::plain(Delta::default())
+            }
             Input::Begin { action } => {
+                if rt.program.transport.is_some() {
+                    return Err(Error::Stale);
+                }
                 if self.action.is_some() {
                     return Err(Error::Busy);
                 }
@@ -206,9 +270,22 @@ impl Host {
         let mut follow = None;
         let mut status = match delta.command {
             Some(Command::Open(_)) => "open",
+            Some(Command::Issue(command)) => {
+                if dispatch.is_none() {
+                    return Err(Error::Stale);
+                }
+                self.action = Some(command.ticket);
+                self.cursor = self.cursor.checked_add(1).ok_or(Error::Closed)?;
+                cursor = Some(self.cursor.to_string());
+                "issued"
+            }
+            Some(Command::DiscardDescriptor(_)) => {
+                self.exchange = None;
+                "discarded"
+            }
             Some(Command::Dispose(f)) => {
                 if native {
-                    if let Some(i) = self.held.iter().position(|v| *v == f) {
+                    if let Some(i) = self.held.iter().position(|v| v.file == f) {
                         self.held.remove(i);
                         drop_index = Some(i);
                     }
@@ -219,7 +296,12 @@ impl Host {
                 "disposed"
             }
             Some(Command::Abort(t)) => {
-                rt.acknowledge_cleanup(now, Event::Aborted(t))?;
+                if rt.program.transport.is_some() {
+                    self.aborting = Some(t);
+                    abort = true;
+                } else {
+                    rt.acknowledge_cleanup(now, Event::Aborted(t))?;
+                }
                 "aborted"
             }
             Some(Command::Remount(_) | Command::ClosePicker(_)) => "retired",
@@ -232,7 +314,19 @@ impl Host {
                     Selection::Candidate(rows) => {
                         if native {
                             admitted = rows.len();
-                            self.held.extend(rows.into_iter().map(|r| r.file));
+                            let facts = offered.ok_or(Error::Stale)?;
+                            if facts.len() != admitted {
+                                return Err(Error::Stale);
+                            }
+                            self.held
+                                .extend(rows.into_iter().zip(facts).map(|(row, f)| {
+                                    transport::Physical {
+                                        file: row.file,
+                                        bytes: f.bytes as u32,
+                                        media: f.media,
+                                        name: f.name,
+                                    }
+                                }));
                         }
                         "candidate"
                     }
@@ -252,15 +346,20 @@ impl Host {
                 o => {
                     let (t, label) = match o {
                         Observation::AwaitingCommit(t) => (t, "awaiting"),
-                        Observation::Ready(t) => (t, "ready"),
+                        Observation::Ready(t) => {
+                            if self.exchange.is_some() {
+                                follow = Some("Dispatch")
+                            }
+                            (t, "ready")
+                        }
                         Observation::Settling(t) => {
-                            if self.removing {
+                            if self.removing || rt.program.transport.is_some() {
                                 follow = Some("Resume");
                             }
                             (t, "settling")
                         }
                         Observation::Recovering(t) => {
-                            if self.removing {
+                            if self.removing || rt.program.transport.is_some() {
                                 follow = Some("Recover");
                             }
                             (t, "recovering")
@@ -289,10 +388,12 @@ impl Host {
         });
         if self.action.is_none() || rt.closed {
             self.removing = false;
+            self.exchange = None;
         }
         let config = (mounting && native).then(|| {
             let ui = &rt.program.picker_ui;
             json!({"label": ui.label, "multiple": ui.multiple, "media": ui.media,
+                   "uploads":rt.program.transport.as_ref().map(|p|&p.buttons),
                    "remove": ui.remove.is_some()})
         });
         let rows = if native && rt.adopted() {
@@ -300,8 +401,23 @@ impl Host {
         } else {
             vec![]
         };
+        let uploads = rt.program.transport.as_ref().map(|plan| {
+            plan.buttons
+                .keys()
+                .filter(|name| {
+                    rt.adopted()
+                        && !rt.executing
+                        && rt.picker.is_none()
+                        && rt
+                            .program
+                            .enabled(&rt.program.clicks[*name], &rt.state, None)
+                            .is_ok()
+                })
+                .collect::<Vec<_>>()
+        });
         let allowed = rt.adopted() && rt.picker_enabled().is_ok();
         serde_json::to_vec(&json!({
+            "dispatch": dispatch, "abort":abort, "uploads":uploads,
             "follow": follow, "capacity": rt.capacity(),
             "config": config, "selected": rows, "enabled": allowed,
             "dropIndex": drop_index, "admitted": admitted, "heldBytes": rt.usage().bytes,
@@ -372,6 +488,8 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
         runtime,
         caller,
         held: vec![],
+        exchange: None,
+        aborting: None,
         dropping: None,
         action: None,
         removing: false,
@@ -382,11 +500,12 @@ pub extern "C" fn transfer_install(split: usize) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn transfer_step(seconds: u64, predecessor: u64) -> i32 {
+pub extern "C" fn transfer_step(seconds: u64, predecessor: u64, unix: u64) -> i32 {
     let Ok(mut b) = BRIDGE.try_lock() else {
         return -1;
     };
-    if b.buf.len() > 65536 {
+    // Bounded UTF-8 replies may expand when escaped in the private envelope.
+    if b.buf.len() > 6 * 32768 + 1024 {
         return -1;
     }
     let Ok(input) = serde_json::from_slice::<Input>(&b.buf) else {
@@ -396,7 +515,7 @@ pub extern "C" fn transfer_step(seconds: u64, predecessor: u64) -> i32 {
     match host.step(
         Clock {
             monotonic: seconds,
-            unix: None,
+            unix: (unix != 0).then_some(unix),
         },
         input,
         predecessor,
@@ -408,3 +527,7 @@ pub extern "C" fn transfer_step(seconds: u64, predecessor: u64) -> i32 {
         Err(_) => -1,
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod transport_tests;

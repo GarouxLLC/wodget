@@ -157,8 +157,10 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub(super) fn deadline(&self) -> u64 {
-        self.until
+    pub(super) fn deadline(&self) -> Option<u64> {
+        // Pending aborts are drained immediately. Their old network deadline
+        // cannot also be the deadline for the settled continuation's frame.
+        (self.state != JobState::Pending).then_some(self.until)
     }
     pub(super) fn timed_out(&self, clock: Clock) -> bool {
         self.state == JobState::Active && self.until <= clock.monotonic
@@ -327,7 +329,13 @@ impl Broker {
         } else {
             return Err(Refusal::Denied);
         };
-        if kind.file() != v.file.is_some() || v.argument_bytes > request.min(32768) {
+        let upload = matches!(kind, Kind::Direct | Kind::Prepare);
+        let argument_limit = if kind == Kind::Direct {
+            32768
+        } else {
+            request.min(32768)
+        };
+        if kind.file() != v.file.is_some() || (!upload && v.argument_bytes > argument_limit) {
             return Err(Refusal::Denied);
         }
         if let Some(f) = v.file
@@ -363,6 +371,8 @@ impl Broker {
         // segment and resumes its settled continuation. Reserve nothing.
         i.refusal = if kind != Kind::Release && i.file.is_some_and(|f| !self.live(o, f)) {
             Some(Refusal::Unavailable)
+        } else if v.argument_bytes > argument_limit {
+            Some(Refusal::Budget)
         } else {
             self.check_capacity(o, &i, true).err()
         };
@@ -588,6 +598,7 @@ impl Broker {
             Stage(t, _)
             | Finish(t)
             | Commit(t, _)
+            | RouteOverflow(t)
             | Reserve(t, _)
             | Issue(t, _)
             | Reply(t, _)
@@ -664,6 +675,11 @@ impl Broker {
                     a.phase = Ready;
                     Delta::observe(Observation::Ready(next))
                 }
+            }
+            (Ready, RouteOverflow(_))
+                if matches!(a.intent().kind, Kind::Direct | Kind::Prepare) =>
+            {
+                self.settle(&mut a, Outcome::Failed(Refusal::Budget), next)
             }
             (Ready, Reserve(_, guard)) | (Reserved, Issue(_, guard)) => {
                 let acquire = a.phase == Ready && a.intent().index != 0;

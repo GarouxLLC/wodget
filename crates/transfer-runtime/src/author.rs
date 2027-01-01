@@ -7,6 +7,7 @@ use std::collections::BTreeMap as Map;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Program {
     pub schema: u32,
+    pub transport: Option<transport::Plan>,
     pub picker_ui: picker::Config,
     pub source: Digest,
     pub initial: Map<String, Expr>,

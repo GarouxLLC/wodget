@@ -13,6 +13,7 @@ pub use admission::{
     Requirements, ReviewedProgram, check, requirements, reviewed_binding, reviewed_program,
 };
 pub use transfer_core as model;
+pub use transport::ReviewedRoute;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Locality(bool);

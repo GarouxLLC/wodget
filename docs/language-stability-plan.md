@@ -21,8 +21,8 @@ the cases run and any scope exclusions. Use local synthetic examples.
 | Consider retiring either backend | Real Safari, Firefox and Opera 6C coverage plus a replacement for that backend's supported use cases, migration and an explicit decision | The language stays frozen |
 | Extend security proofs | Frozen rules for the property, registered scope, authorization and executable correspondence | Unrelated language semantics remain outside the proof |
 
-**Next on integration** — T3 connects the [T2 picker](t2-selection.md)
-to explicitly authorized binary transport.
+**Next on integration** — T4 exercises [T3 transport](t3-transport.md)
+against interchangeable local providers and independent signers.
 Use the [D3 prototype](d3-viewer-prototype.md) to scope host support at R1.
 C4 joined `main` at `cec550c`. Continue the [human accessibility review](accessibility-evidence.md#human-review-still-open)
 in parallel. Use the [workflows and L4 conformance cases](language-conformance.md)
@@ -277,9 +277,12 @@ See the [implementation spec](file-binary-transfer-spec.md) and
     remaining count and byte capacity, including recovery at full capacity.
     Exercise trusted pointer and keyboard input during streaming and delayed
     adoption, then require a fresh gesture after adoption or fallback.
-- [ ] **T3 · Binary transport.** Mediate an explicit upload from one file
-  to an approved destination. Support bounded provider protocols, including
-  direct HTTP and delegated PUT. Keep descriptors private throughout.
+- [x] **T3 · Binary transport.** [Reviewed network packages](t3-transport.md)
+  bind a committed action to one file and either direct POST or bounded
+  prepare, PUT and confirm. Keep descriptors private. Check both protocols
+  on five Rust projection paths and in WebStatic Chromium over loopback TLS.
+  Reject unsupported input types and malformed result shapes, enforce public
+  ID and URL limits, and serialize selection during the upload.
 - [ ] **T4 · Integration evidence.** Run A1 against local direct HTTP and
   S3-compatible adapters with identical author source. Verify actual bytes,
   routes and disclosures. Keep signing and object semantics provider-owned.

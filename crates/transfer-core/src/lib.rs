@@ -89,6 +89,8 @@ pub enum Event<'a> {
     Stage(Ticket, Invocation<'a>),
     Finish(Ticket),
     Commit(Ticket, Frame),
+    /// The committed application's encoded upload route exceeds the URL budget.
+    RouteOverflow(Ticket),
     Reserve(Ticket, Authority),
     Issue(Ticket, Authority),
     Reply(Ticket, Reply<'a>),
@@ -288,6 +290,7 @@ impl Broker {
             | Stage(t, _)
             | Finish(t)
             | Commit(t, _)
+            | RouteOverflow(t)
             | Reserve(t, _)
             | Issue(t, _)
             | Reply(t, _)
@@ -401,7 +404,7 @@ impl Broker {
             .map(|p| p.until)
             .chain(self.saves.values().map(|s| s.until))
             .chain(self.actions.values().map(Execution::deadline))
-            .chain(self.jobs.values().map(Job::deadline))
+            .chain(self.jobs.values().filter_map(Job::deadline))
             .min()
     }
 

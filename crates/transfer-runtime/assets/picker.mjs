@@ -2,7 +2,7 @@
 (() => {
   const mounted = new WeakSet();
   let sequence = 0;
-  document.currentScript.createPicker = function(root, config, open, remove, close) {
+  document.currentScript.createPicker = function(root, config, open, remove, close, upload) {
     if (mounted.has(root) || !root.isConnected || root.closest("form")) throw Error("TRANSFER_OWNER");
     const group = document.createElement("div");
     group.className = "wodget-picker";
@@ -28,6 +28,16 @@
     list.setAttribute("aria-label", "Selected files");
     cancel.hidden = true;
     let active = null, closed = false, removingIndex = null;
+    const uploads = Object.entries(config.uploads ?? {}).map(([action, label]) => {
+      const button = make("button", label);
+      button.disabled = true;
+      button.addEventListener("click", event => {
+        if (active || closed || !event.isTrusted || button.parentNode !== group ||
+            group.parentNode !== root || root.closest("form")) return;
+        upload(event, button, action);
+      });
+      return {action, button};
+    });
     function announce(text, error = false) {
       if (error) {
         choose.setAttribute("aria-invalid", "true");
@@ -91,6 +101,7 @@
       // Use the committed projection even for failed and cancelled handlers.
       // Disposal affects capacity, so use the final poll after acknowledgement.
       rows(items);
+      for (const {action, button} of uploads) button.disabled = !snapshot.uploads.includes(action);
       const canRemove = items.some(item => item.remove_enabled);
       if (!files) {
         hint.textContent = "No capacity for another selection. " +

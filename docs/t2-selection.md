@@ -36,7 +36,7 @@ entry or provider transport is enabled by this opt-in route.
    effect checks. The ordinary file input and generic host adapter remain
    unavailable to authors.
 2. The paired program binds the native or simulation mode, label, guard,
-   limits and optional keyed action. ABI 4 requires a matching helper and
+   limits and optional keyed action. ABI 5 requires a matching helper and
    shell. The native path offers no synthetic delivery callback. Create
    controls only after live adoption. Require an original trusted click
    on the bound button, active transient activation, a connected owner,

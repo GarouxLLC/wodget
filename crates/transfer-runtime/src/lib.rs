@@ -1,13 +1,14 @@
 //! Private, opt-in transfer handshake. This host API is never an actor import.
 //! A portable view and opaque local roots commit under one synchronous frame.
 use transfer_core::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod abi;
 mod author;
 #[cfg(not(target_arch = "wasm32"))]
 mod lower;
 mod package;
 mod picker;
+mod transport;
 use author::{State, Suspension, Value};
 pub use picker::{Capacity, Selected, display_name};
 mod view;

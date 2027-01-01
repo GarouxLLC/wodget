@@ -123,7 +123,7 @@ fn button_guard(
 
 // The permission set deduplicates operation names. Count actual sites along
 // a path, adding sequential statements and taking the longest match arm.
-fn await_bound(ops: &[Op]) -> usize {
+pub(crate) fn await_bound(ops: &[Op]) -> usize {
     ops.iter()
         .map(|op| match op {
             Op::Await(..) => 1,
@@ -276,6 +276,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
         digest(&serde_json::to_vec(&(src, &r.actions, &r.views)).map_err(|_| Error::Pairing)?);
     let mut p = Program {
         schema: r.schema_version,
+        transport: None,
         picker_ui: picker::Config {
             native: true,
             file_field: picker.file_field.clone(),
@@ -345,8 +346,7 @@ pub fn compile(src: &ast::Program, r: &ReviewedProgram) -> Result<Program> {
     if p.parameter.is_empty() || p.text.is_empty() {
         return Err(Error::Pairing);
     }
-    // The synthetic response adapter only understands {id:text}, bounded
-    // read text and empty releases. Other transport schemas require T3.
+    // Both network and synthetic result adapters decode only {id:text}.
     for name in b.network.keys() {
         let op = src
             .operations

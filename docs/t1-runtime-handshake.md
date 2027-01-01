@@ -7,6 +7,7 @@ projection and host-chosen arguments could pass its tests. This revision
 executes the checked selection handler, click action and continuation. It
 uses synthetic input through `reviewed_simulation`. The
 [T2 extension](t2-selection.md) uses `reviewed_image` for native input.
+Only [T3](t3-transport.md) opts into uploads with `reviewed_transport`.
 Ordinary builds still reject `local::file`.
 
 ## T1.4a · Checked author execution
@@ -90,7 +91,7 @@ scripts. SES uses its evaluation profile. Static Web and the VM paths permit
 WebAssembly compilation without general JavaScript evaluation. Additional
 HTTP policy and the bootstrap itself remain deployment responsibilities.
 
-Header schema 3 now binds transfer ABI 4 (ABI 3 before T2.1), the
+Header schema 3 now binds transfer ABI 5 (ABI 4 at T2.1), the
 compiled program digest (including native or simulated input mode and
 the resolved source identity), owner slot order, binding, plan, shell,
 renderer, CSP profile and helper. The transfer checker emits IR 62 for

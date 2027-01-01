@@ -1,6 +1,18 @@
 #[path = "../../../tests/support/browser_driver.rs"]
 mod browser_driver;
 mod common;
+#[path = "common/https.rs"]
+mod https;
+
+#[test]
+#[ignore = "explicit local Chromium upload suite"]
+fn binary_transport() {
+    for delegated in [false, true] {
+        let server = https::Fixture::new(delegated);
+        exercise(&[Path::WebStatic], true, Some(&server));
+        server.check();
+    }
+}
 
 use common::*;
 use std::{
@@ -33,15 +45,28 @@ fn native_selection() {
     }
 }
 fn run(paths: &[Path], native: bool) {
+    exercise(paths, native, None);
+}
+fn exercise(paths: &[Path], native: bool, server: Option<&https::Fixture>) {
+    let mut policy_csp = None;
+    let mut shell = SHELL;
     let ses = paths == [Path::WebSes];
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = here.join("../../test-output").join(format!(
-        "handshake-{}",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    // Chromium on Windows may select a path with parent components and
+    // then reject that same file when its network process opens the body.
+    let root = here
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("test-output")
+        .join(format!(
+            "handshake-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
     fs::create_dir_all(&root).unwrap();
     let bytes =
         fs::read(here.join("target/wasm32-unknown-unknown/release/transfer_runtime.wasm")).unwrap();
@@ -49,7 +74,9 @@ fn run(paths: &[Path], native: bool) {
     let mut files = BTreeMap::new();
     let mut pins = vec![];
     for &path in paths {
-        let cases = if native {
+        let cases = if server.is_some() {
+            vec![("network", UPLOAD.to_owned())]
+        } else if native {
             vec![
                 (
                     "rows",
@@ -71,7 +98,7 @@ fn run(paths: &[Path], native: bool) {
             ]
         };
         let mut cases = cases;
-        if native && path == Path::WebStatic {
+        if server.is_none() && native && path == Path::WebStatic {
             let source = include_str!("../../../docs/t2-selection.wodget.txt");
             cases.push((
                 "clear",
@@ -94,7 +121,8 @@ fn run(paths: &[Path], native: bool) {
                 continue;
             }
             let i = pins.len();
-            let (source, policy, plan, approval) = if native && case != "single" {
+            let (source, policy, plan, approval) = if server.is_none() && native && case != "single"
+            {
                 let p = wodget::parser::parse(&src).unwrap();
                 let policy = include_str!("../../../docs/t2-selection.policy.json");
                 let plan = include_str!("../../../docs/t2-selection.plan.json");
@@ -109,7 +137,20 @@ fn run(paths: &[Path], native: bool) {
                 slots: vec!["main".into()],
                 module,
             };
-            let (p, image) = if case == "single" {
+            let (p, image) = if let Some(server) = server {
+                let plan = server.plan(plan);
+                let approval = serde_json::to_string(
+                    &wodget::language::transfer::requirements(&source, policy, &plan).unwrap(),
+                )
+                .unwrap();
+                let (p, image) = d
+                    .reviewed_transport(&source, policy, &plan, &approval)
+                    .unwrap();
+                let (js, csp) = p.assets(&image).unwrap();
+                policy_csp = Some(csp);
+                shell = js;
+                (p, image)
+            } else if case == "single" {
                 package(path, module, &src)
             } else if native {
                 d.reviewed_image(&source, policy, &plan, &approval).unwrap()
@@ -146,6 +187,13 @@ fn run(paths: &[Path], native: bool) {
         ),
     );
     files.insert(
+        "/upload.mjs".into(),
+        (
+            "text/javascript",
+            include_bytes!("common/upload.mjs").to_vec(),
+        ),
+    );
+    files.insert(
         "/pins".to_string(),
         ("application/json", serde_json::to_vec(&pins).unwrap()),
     );
@@ -173,7 +221,9 @@ fn run(paths: &[Path], native: bool) {
                 )
                 .replace(
                     "CSP_POLICY",
-                    csp(if ses { Path::WebSes } else { Path::WebStatic }),
+                    policy_csp
+                        .as_deref()
+                        .unwrap_or_else(|| csp(if ses { Path::WebSes } else { Path::WebStatic })),
                 )
                 .replace(
                     "SES_SCRIPT",
@@ -195,7 +245,7 @@ fn run(paths: &[Path], native: bool) {
     );
     files.insert(
         "/shell.mjs".to_string(),
-        ("text/javascript", SHELL.as_bytes().to_vec()),
+        ("text/javascript", shell.as_bytes().to_vec()),
     );
     files.insert(
         "/ses.js".to_string(),
@@ -299,6 +349,7 @@ fn run(paths: &[Path], native: bool) {
             "--user-data-dir={}",
             root.join("profile").display()
         ))
+        .args(server.map(|s| format!("--ignore-certificate-errors-spki-list={}", s.pin)))
         .arg("about:blank")
         .stdout(Stdio::null())
         .stderr(fs::File::create(root.join("stderr.log")).unwrap())
@@ -319,7 +370,7 @@ fn run(paths: &[Path], native: bool) {
     }
     let dom = result.unwrap_or_else(|e| panic!("{paths:?} at {}: {e}", root.display()));
     fs::write(root.join("result.html"), &dom).unwrap();
-    if native {
+    if native && server.is_none() {
         println!(
             "Helper {} bytes, shell {}, loader {}, CSS {}. {}",
             fs::metadata(here.join("target/wasm32-unknown-unknown/release/transfer_runtime.wasm"))

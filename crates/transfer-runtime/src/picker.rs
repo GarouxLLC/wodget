@@ -83,6 +83,11 @@ impl Session {
     }
 
     pub(crate) fn picker_enabled(&self) -> Result<()> {
+        // An upload owns its selection until settlement. A concurrent
+        // picker deadline must never displace an outstanding network reply.
+        if self.program.transport.is_some() && self.executing {
+            return Err(Error::Busy);
+        }
         if self.program.picker_ui.native && self.capacity().files == 0 {
             return Err(Error::Busy);
         }
@@ -127,7 +132,8 @@ impl Session {
             }
             let locals = State::from([(removal.key.clone(), Value::Text(id.clone()))]);
             let mut row = meta.clone();
-            row.remove_enabled = self.picker.is_none()
+            row.remove_enabled = !self.executing
+                && self.picker.is_none()
                 && self
                     .program
                     .enabled_with_locals(

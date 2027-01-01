@@ -48,6 +48,9 @@ They do not authenticate a caller, issue a runtime grant or open a network path.
    disclosures. Only the issued command releases work. The host must keep
    the checked arguments immutable and use that exact step. The broker
    rechecks the live owner, file, remaining budgets and deadlines.
+   If the fully encoded direct or preparation route exceeds 8 KiB,
+   report `RouteOverflow` on that Ready ticket. The broker settles a
+   budget refusal before reservation. Later steps cannot use this event.
 5. A delegated preparation ticket indexes one private descriptor. Keep
    signed material outside the model. Report the decoded staging key,
    approved target fingerprint, file length, echoed request ID and expiry.

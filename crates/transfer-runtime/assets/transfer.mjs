@@ -1,5 +1,7 @@
 // Classic script so the SRI-checked element owns its exact installer.
 (()=>{
+const createTransport = document.currentScript.createTransport;
+delete document.currentScript.createTransport;
 const nativePicker = document.currentScript.createPicker;
 delete document.currentScript.createPicker;
 // Trusted shell only. Never endow an actor with the helper, port or buffers.
@@ -21,7 +23,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
   pins = JSON.parse(decode.decode(init));
   await Promise.all([pinned(module,pins.module),pinned(image,pins.image)]);
   const {instance:{exports:w}} = await WebAssembly.instantiate(module,{});
-  if (w.transfer_version() !== 4) deny();
+  if (w.transfer_version() !== 5) deny();
   function write(bytes, rest) {
     const n = bytes.length + (rest?.length || 0);
     const p = w.transfer_buffer(n);
@@ -45,16 +47,21 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
 
   const steps = new WeakMap();
   const files = [];
+  const io = createTransport?.(files, (step, status, body) => {
+    if (live && !closed) turn({op:"NetworkReply", status, body}, step);
+  });
   let ui, config, offered;
   let live = false, closed = false, busy = false, picking = null;
   let sequence = 0, timer, adoptedAt = Infinity;
 
   function send(message, step) {
-    if (closed && !["Poll","Dropped"].includes(message.op)) deny();
+    if (closed && !["Poll","Dropped","Aborted"].includes(message.op)) deny();
     const previous = step === undefined ? 0n : steps.get(step);
     if (previous === undefined) deny();
     write(encode.encode(JSON.stringify(message)));
-    const n = w.transfer_step(BigInt(Math.floor(performance.now() / 1000)), previous);
+    const epoch = Math.floor(Date.now() / 1000);
+    const n = w.transfer_step(BigInt(Math.floor(performance.now() / 1000)), previous,
+      Number.isSafeInteger(epoch) && epoch > 0 ? BigInt(epoch) : 0n);
     if (n < 0) deny();
     const result = JSON.parse(decode.decode(new Uint8Array(w.memory.buffer, w.transfer_buffer(0), n)));
     if (result.config) config = result.config;
@@ -68,6 +75,13 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     if (closed || ["candidate", "cancelled", "failed"].includes(result.status)) picking = null;
     if (result.cursor) steps.set(result, BigInt(result.cursor));
     delete result.cursor;
+    const request = result.dispatch;
+    delete result.dispatch;
+    if (request) io.issue(request, result);
+    if (result.abort) {
+      io.abort();
+      send({op:"Aborted"});
+    }
     clearTimeout(timer);
     if (!result.frame && result.deadline !== null && !closed) {
       timer = setTimeout(pump, Math.max(0, result.deadline * 1000 - performance.now()));
@@ -124,7 +138,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
         }
         send({op:"Dropped"});
       }
-      notices.push(apply(next));
+      advance(next, true);
     }
   }
   function reportObserverFailure() {
@@ -145,8 +159,8 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
         for (const notice of notices.splice(0)) {
           try {
             if (config) {
-              const {selected, config: settings, capacity, follow, ...summary} = notice;
-              if (steps.has(notice)) steps.set(summary, steps.get(notice));
+              const {selected, config: settings, capacity, follow, uploads, ...summary} = notice;
+              if (!io && steps.has(notice)) steps.set(summary, steps.get(notice));
               // A rejected observer promise must never expose the original
               // exception through unhandledrejection or delay the gesture.
               const result = render.observe?.(summary);
@@ -173,20 +187,21 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     busy = true;
     finishTurn();
   }
+  function advance(first, polling = false) {
+    let result = apply(first);
+    if (polling || result.evidence || config) notices.push(result);
+    while (result.follow) {
+      result = apply(send({op:result.follow}, result));
+      notices.push(result);
+    }
+    return result;
+  }
   function turn(message, step) {
     if (busy || closed || (!live && message.op !== "Mount" && message.op !== "Close")) deny();
     busy = true;
     try {
-      drain();
-      let result = apply(send(message, step));
-      if (result.evidence || config) notices.push(result);
-      // Rust requests each remaining frame for a keyed action. No external
-      // observer runs between the release commit and its continuation.
-      while (result.follow) {
-        result = apply(send({op:result.follow}, result));
-        notices.push(result);
-      }
-      return result;
+      if (message.op !== "NetworkReply") drain();
+      return advance(send(message, step));
     } finally {
       finishTurn();
     }
@@ -210,13 +225,20 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
     }
     return {op:"Fail"};
   }
-  function open(event, owner) {
+  function claim(event, owner) {
     if (!live || busy || picking || !root.isConnected || !(event instanceof Event) ||
         !event.isTrusted || event.timeStamp <= adoptedAt || event.type !== "click" ||
         !event.currentTarget || !root.contains(event.currentTarget) ||
         (config && (!owner || event.currentTarget !== owner || owner.disabled)) ||
         !navigator.userActivation.isActive || gestures.has(event)) deny();
     gestures.add(event);
+  }
+  function upload(event, owner, action) {
+    claim(event, owner);
+    turn({op:"Upload", action});
+  }
+  function open(event, owner) {
+    claim(event, owner);
     const result = turn({op:"Pick", serial:++sequence, trusted:true, active:true});
     if (result.status !== "open") deny();
     const request = {};
@@ -249,7 +271,7 @@ document.currentScript.installReviewedTransfer=async function installTransfer(pi
       if (result.live) {
         try {
           if (config) {
-            ui = nativePicker(root, config, open, remove, close);
+            ui = nativePicker(root, config, open, remove, close, upload);
             ui.update(result, []);
           }
           adoptedAt = performance.now();

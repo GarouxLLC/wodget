@@ -14,6 +14,15 @@ noninterference claim.
 
 ## Core compiler and policy boundary
 
+- **T3 binary transport.** Only an explicitly [paired network package](t3-transport.md)
+  may issue a reviewed upload. Bind the selected file and approved argument
+  projection to a committed action and one live broker ticket. Issue at most
+  one File body. Validate private preparation replies in Rust, recheck expiry
+  before use, discard storage replies and expose only the declared portable
+  result or settled outcome. Keep destinations, credentials, headers and
+  grants out of actor authority. Abort on retirement. No automatic retries.
+  Browser enforcement and server authorization remain independent obligations.
+
 - **T2 native selection.** The [reviewed picker](t2-selection.md) is
   available only on the explicitly paired native path. Bind the actor,
   current live button, gesture and exact policy before opening the input.
