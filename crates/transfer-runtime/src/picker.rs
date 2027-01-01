@@ -132,7 +132,12 @@ impl Session {
             }
             let locals = State::from([(removal.key.clone(), Value::Text(id.clone()))]);
             let mut row = meta.clone();
-            row.remove_enabled = !self.executing
+            // A local release keeps the last committed projection until
+            // its ACK. Only a committed network await parks the controls.
+            row.remove_enabled = !self
+                .saved
+                .as_ref()
+                .is_some_and(|s| self.program.transport.is_some() && s.removal.is_none())
                 && self.picker.is_none()
                 && self
                     .program
